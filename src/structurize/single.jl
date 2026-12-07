@@ -19,6 +19,12 @@
 #   exit edge becomes a `break`. The loop's results are the values defined in it that
 #   are used after it, which every exit dominates (the latch made them its arguments if
 #   the loop had several exits), and the uses after the loop read the results.
+# - a block whose terminator installs a handler becomes a `try` (see `exceptions.jl`):
+#   its body is the walk of the protected body's blocks, its handler that of the
+#   handler region's, and its results the arguments of its continuation, where the walk
+#   goes on. An edge into the continuation from the protected body is a `yield` to the
+#   try, or a `break` to it from an `if` arm or an inner try's handler; the handler
+#   region ends where it reaches the continuation, as an `if` arm does.
 #
 # A block with one predecessor edge has its arguments replaced by that edge's values
 # where the layer allows it (`aliasable`), else defined by a `block` that yields them,

@@ -14,6 +14,9 @@
 #   shape): the edges into the continuation, through one multiplexer;
 # - a loop header with two or more entry edges: those, through a pre-header.
 #
+# With exception handling, every try first gets a continuation of its own
+# (`exceptions.jl`); the rounds then treat a loop around a try as holding all of it, and
+# an edge out of a protected body as a `break` to its try rather than a continuation.
 # Afterwards, block arguments that every incoming edge leaves absent and nothing uses
 # are dropped (a multiplexer leaves them).
 
