@@ -4,7 +4,7 @@ using RegionIR: IR, Op, Value, Region, Kind, Use, Edge, Slot, Literal, Absent, T
                 ROOT, NO_REGION, arguments, operands, results, regions, kind, attributes,
                 owner, ops, terminator, def, ResultOf, ArgumentOf, type, unpack, literal,
                 globalref, isvalue, isliteral, isbinding, isabsent, istoken, value,
-                edges, target, source, signature, binding, incoming, Incoming,
+                edges, target, source, signature, binding, incoming, transfers, Transfer,
                 entry, completion, function_exit, isentry, entry_successors, region_successors,
                 register_kind!, OperandRole, RegionOwner, EXPLICIT, OWNER_DIRECTED,
                 EDGE_BLOCK, EDGE_COMPLETION, @k_str,
@@ -263,8 +263,19 @@ end
     inc = incoming(ir, completion(lp))
     @test length(inc) == 1 && inc[1].source == only(edges(ir, brk))
     # an if's arms are entered by the if, with nothing forwarded
-    @test incoming(ir, entry(then_r)) == [Incoming(ifop, Union{Use, Nothing}[])]
+    @test incoming(ir, entry(then_r)) == [Transfer(ifop, entry(then_r), Union{Use, Nothing}[])]
     @test length(incoming(ir, function_exit)) == 1
+    # all of them in one walk, those without slots included
+    ret = terminator(ir, ROOT)
+    @test transfers(ir) == [
+        Transfer(lp, entry(body), Union{Use, Nothing}[Use(lp, 1), Use(lp, 2)]),
+        Transfer(ifop, entry(then_r), Union{Use, Nothing}[]),
+        Transfer(ifop, entry(else_r), Union{Use, Nothing}[]),
+        Transfer(only(edges(ir, cont)), entry(body), Union{Use, Nothing}[Use(cont, 1), Use(cont, 2)]),
+        Transfer(only(edges(ir, brk)), completion(lp), Union{Use, Nothing}[Use(brk, 1)]),
+        Transfer(only(edges(ir, ret)), function_exit, Union{Use, Nothing}[])]
+    # an operation that owns no regions completes when it ran: nothing transfers there
+    @test isempty(incoming(ir, completion(first(ops(ir, body)))))
 
     # an arm that leaves early contributes nothing to the if's results
     ir = IR([Bool, Int])
@@ -324,7 +335,24 @@ end
     @test isempty(problems(ir))
     r1, r2, r3, r4 = regions(ir, cfg)
     @test length(incoming(ir, entry(r4))) == 2
-    @test incoming(ir, entry(r1)) == [Incoming(cfg, Union{Use, Nothing}[])]
+
+    # both edges of a branch to one block: two transfers
+    ir = IR([Bool])
+    c, = arguments(ir, ROOT)
+    b = Builder(ir)
+    cfg = cfg!(b, [Type[], Type[]]) do (b1, b2), cfg
+        r2 = regions(ir, cfg)[2]
+        condbr!(b1, c, r2 => (), r2 => ())
+        yield!(b2)
+    end
+    unreachable!(b)
+    @test isempty(problems(ir))
+    r1, r2 = regions(ir, cfg)
+    cb = terminator(ir, r1)
+    @test filter(tr -> tr.target == entry(r2), transfers(ir)) == incoming(ir, entry(r2)) ==
+          [Transfer(Edge(cb, 1), entry(r2), Union{Use, Nothing}[]),
+           Transfer(Edge(cb, 2), entry(r2), Union{Use, Nothing}[])]
+    @test incoming(ir, entry(r1)) == [Transfer(cfg, entry(r1), Union{Use, Nothing}[])]
 
     # the entry block takes the island's operands, and may be branched back to
     ir = IR([Int])
@@ -341,7 +369,7 @@ end
     @test isempty(problems(ir))
     r1 = first(regions(ir, cfg))
     inc = incoming(ir, entry(r1))
-    @test inc[1] == Incoming(cfg, Union{Use, Nothing}[Use(cfg, 1)])
+    @test inc[1] == Transfer(cfg, entry(r1), Union{Use, Nothing}[Use(cfg, 1)])
     @test length(inc) == 2
     # and the arity is checked
     ir = IR([Int])
@@ -844,11 +872,11 @@ end end
     y = terminator(ir, body)
     @test [target(ir, e) for e in edges(ir, y)] == [entry(body), completion(fo)]
     inc = incoming(ir, entry(body))
-    @test inc[1] == Incoming(fo, Union{Use, Nothing}[nothing, Use(fo, 3)])
-    @test inc[2] == Incoming(Edge(y, 1), Union{Use, Nothing}[nothing, Use(y, 1)])
+    @test inc[1] == Transfer(fo, entry(body), Union{Use, Nothing}[nothing, Use(fo, 3)])
+    @test inc[2] == Transfer(Edge(y, 1), entry(body), Union{Use, Nothing}[nothing, Use(y, 1)])
     inc = incoming(ir, completion(fo))
-    @test inc[1] == Incoming(fo, Union{Use, Nothing}[Use(fo, 3)])         # zero trips
-    @test inc[2] == Incoming(Edge(y, 2), Union{Use, Nothing}[Use(y, 1)])
+    @test inc[1] == Transfer(fo, completion(fo), Union{Use, Nothing}[Use(fo, 3)])  # zero trips
+    @test inc[2] == Transfer(Edge(y, 2), completion(fo), Union{Use, Nothing}[Use(y, 1)])
     # a yield with the wrong number of carries fails for both successors
     ir2 = IR([Int])
     lb, = arguments(ir2, ROOT)
@@ -858,6 +886,10 @@ end end
     yield!(Builder(ir2, only(regions(ir2, fo))))
     unreachable!(b)
     @test count(m -> occursin("carries 0 values", m), problems(ir2)) == 2
+    # and neither is a transfer, which the owner's own still are
+    body2 = only(regions(ir2, fo))
+    @test transfers(ir2) == [Transfer(fo, entry(body2), Union{Use, Nothing}[nothing, Use(fo, 3)]),
+                             Transfer(fo, completion(fo), Union{Use, Nothing}[Use(fo, 3)])]
 
     # a while loop whose before and after signatures differ
     ir = IR([Int])
@@ -936,6 +968,35 @@ end
     unreachable!(b)
     @test has_problem(ir, "not visible")
 end end
+
+@testset "a terminator that owns a region" begin
+    # `ext.guard %x -> ^b { ... }`: jumps to its one successor, and enters its region
+    # (which never completes) with `x` on the way
+    k = register_kind!(:ext, :guard; operands = [:x], terminator = EXPLICIT,
+                       edges = [EDGE_BLOCK], regions = 1,
+                       owner = RegionOwner(entry_successors = (ir, op) -> [entry(only(regions(ir, op)))],
+                                           entry_operands = (ir, op, t) -> [1]))
+    ir = IR([Int])
+    x, = arguments(ir, ROOT)
+    b = Builder(ir)
+    local g, inner
+    cfg = cfg!(b, [Type[], Type[]]) do (b1, b2), cfg
+        r2 = regions(ir, cfg)[2]
+        g = add!(b1, k, x; edges = ((entry(r2), ()),), regions = 1, region_args = ((Int,),))
+        inner = only(regions(ir, g))
+        unreachable!(Builder(ir, inner))
+        yield!(b2)
+    end
+    unreachable!(b)
+    @test isempty(problems(ir))
+    r2 = regions(ir, cfg)[2]
+    trs = transfers(ir)
+    @test Transfer(g, entry(inner), Union{Use, Nothing}[Use(g, 1)]) in trs
+    @test Transfer(Edge(g, 1), entry(r2), Union{Use, Nothing}[]) in trs
+    for t in (entry(inner), entry(r2))
+        @test filter(tr -> tr.target == t, trs) == incoming(ir, t)
+    end
+end
 
 @testset "the core does not depend on the compiler" begin
     for (root, _, files) in walkdir(joinpath(pkgdir(RegionIR), "src", "core")), f in files

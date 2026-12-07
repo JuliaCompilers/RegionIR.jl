@@ -56,7 +56,7 @@ end
 
 # A transfer into a target, from output block `from` (0: the function's entry), with one
 # operand per phi.
-struct Transfer
+struct ExportTransfer
     from::Int
     target::Target
     args::Vector{Operand}
@@ -67,7 +67,7 @@ mutable struct Exporter
     info::JuliaInfo
     blocks::Vector{OutBlock}
     start::Dict{Target, Int}            # the block each target starts
-    transfers::Vector{Transfer}
+    transfers::Vector{ExportTransfer}
     reached::Set{Target}                # targets of the transfers laid out
     live::Set{Region}                   # the blocks of `cfg`s that are laid out
     # the statement stream
@@ -82,7 +82,7 @@ mutable struct Exporter
 end
 
 Exporter(ir::IR, info::JuliaInfo) =
-    Exporter(ir, info, OutBlock[], Dict{Target, Int}(), Transfer[], Set{Target}(),
+    Exporter(ir, info, OutBlock[], Dict{Target, Int}(), ExportTransfer[], Set{Target}(),
              Set{Region}(), Any[], Any[], UInt32[], Any[], Loc[], UnitRange{Int}[],
              Dict{Value, Int}(), used_values(ir))
 
@@ -108,7 +108,7 @@ function goto!(ex::Exporter, bi::Int, t::Target, op::Op; explicit::Bool = false)
 end
 
 function transfer!(ex::Exporter, from::Int, t::Target, args)
-    push!(ex.transfers, Transfer(from, t, collect(Operand, args)))
+    push!(ex.transfers, ExportTransfer(from, t, collect(Operand, args)))
     push!(ex.reached, t)
 end
 
@@ -318,8 +318,9 @@ end
 
 value_type(ex::Exporter, v::Value) = something(ex.info.lattice[v], ex.ir.val_type[v.id])
 
-function export_operand(ex::Exporter, o::Operand)
-    x = unpack(ex.ir, o)
+export_operand(ex::Exporter, o::Operand) = export_value(ex, unpack(ex.ir, o))
+
+function export_value(ex::Exporter, @nospecialize(x))
     if x isa Value
         d = ex.ir.val_def[x.id]
         d == -ROOT.id && return Core.Argument(Int(ex.ir.val_index[x.id]))
@@ -419,35 +420,22 @@ end
 
 function export_stmt(ex::Exporter, op::Op, k::Kind)
     ir = ex.ir
-    args = Any[export_operand(ex, o) for o in operands(ir, op) if !istoken(o)]
-    if k == K_JL_VALUE
-        return only(args)
-    elseif k == K_JL_PI
-        return Core.PiNode(only(args), attributes(ir, op).type)
-    elseif k == K_JL_UPSILON
-        return isempty(args) ? Core.UpsilonNode() : Core.UpsilonNode(only(args))
-    elseif k == K_JL_PHIC
+    if k == K_JL_PHIC
         # an upsilon in code that is not exported never runs
         vals = Any[Core.SSAValue(ex.ssa[v]) for o in operands(ir, op)
                    for v in (only(results(ir, token(o))),) if haskey(ex.ssa, v)]
         return Core.PhiCNode(vals)
-    elseif k == K_JL_INVOKE
-        return Expr(:invoke, attributes(ir, op).target, args...)
-    elseif k == K_JL_INVOKE_MODIFY
-        return Expr(:invoke_modify, attributes(ir, op).target, args...)
     end
-    head = get(HEAD_OF, k, nothing)
-    head === nothing && throw(ArgumentError("cannot export $k to Julia IR"))
-    return Expr(head, args...)
+    return statement(x -> export_value(ex, x), ir, op)
 end
 
 # Each phi gets one input per transfer into its target. An absent input is left out,
 # which means the same as listing the edge with an unassigned value.
 function fill_phis!(ex::Exporter)
     ir = ex.ir
-    preds = Dict{Target, Vector{Transfer}}()
+    preds = Dict{Target, Vector{ExportTransfer}}()
     for tr in ex.transfers
-        push!(get!(Vector{Transfer}, preds, tr.target), tr)
+        push!(get!(Vector{ExportTransfer}, preds, tr.target), tr)
     end
     for (t, trs) in preds
         haskey(ex.start, t) || continue     # an exit

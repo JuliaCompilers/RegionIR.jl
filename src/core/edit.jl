@@ -730,7 +730,7 @@ end
 
 # The coupled edits `add_input!` and `remove_input!` cannot make generically. `hook` is
 # the owner's edit they need: `:grow_entry` or `:shrink_entry`.
-function check_signature_editable(ir::IR, incs::Vector{Incoming}, t::Target, hook::Symbol)
+function check_signature_editable(ir::IR, incs::Vector{Transfer}, t::Target, hook::Symbol)
     for inc in incs
         src = inc.source
         if src isa Op

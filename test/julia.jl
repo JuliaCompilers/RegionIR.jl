@@ -102,6 +102,12 @@ const JL_SV_TEST = ScopedValue(1)
 @noinline jl_readsv_test() = JL_SV_TEST[]
 
 # A value that is defined on only one path into a catch: the upsilon sits in one arm.
+# a call inlined into the function: two frames, in different methods and lines
+@noinline jl_loc_leaf(x) = Base.inferencebarrier(x)::Int
+const JL_LOC_LINE = @__LINE__
+@inline jl_loc_inner(x) = jl_loc_leaf(x) + 1
+jl_loc_outer(x) = 2 * jl_loc_inner(x)
+
 function conditional_upsilon(x::Int)
     y = 0
     try
@@ -573,10 +579,161 @@ end
     @test isempty(verify(r; throw = false))
     call = only(ops_of(r, K_JL_CALL))
     @test julia_info(r).info[call] === info
-    @test julia_info(r).info[only(ops_of(r, RegionIR.codec_kind(:(=))))] === CC.NoCallInfo()
+    assign = only(ops_of(r, RegionIR.codec_kind(:(=))))
+    @test julia_info(r).info[assign] === CC.NoCallInfo()
+    # both came from the statement, whose value is the assignment's
+    @test RegionIR.imported_statement(r, call) == RegionIR.imported_statement(r, assign) == 1
+    @test RegionIR.imported_statement(r, only(results(r, assign))) == 1
+    @test RegionIR.imported_statement(r, only(results(r, call))) === nothing
     execute(CC.IRCode(r), 41)
     @test jl_assigned == 42
 end
+end
+
+@testset "the statements operations and values came from" begin
+    imported_statement = RegionIR.imported_statement
+    checked = 0
+    for (f, tt) in corpus()
+        codes = try
+            Base.code_ircode(f, tt)
+        catch
+            continue
+        end
+        for (code, _) in codes
+            stmts = code.stmts
+            ir = IR(code)
+            ok = true
+            seen = Dict{Int, RegionIR.Value}()
+            # each value names a statement once, and has its type
+            check_value(v) = (i = imported_statement(ir, v)) === nothing ||
+                (!haskey(seen, i) && (seen[i] = v; true) &&
+                 RegionIR.type(ir, v) == CC.widenconst(stmts.type[i]))
+            walk(ir) do op
+                i = imported_statement(ir, op)
+                if i === nothing
+                    ok &= kind(ir, op) in (K_CFG, K_BR, RegionIR.K_UNREACHABLE)
+                else
+                    x = stmts.stmt[i]
+                    k = kind(ir, op)
+                    ok &= x isa GotoNode ? k == K_BR : x isa GotoIfNot ? k == K_CONDBR :
+                          x isa ReturnNode ? k in (K_RETURN, RegionIR.K_UNREACHABLE) :
+                          x isa Core.EnterNode ? k == K_JL_ENTER : !RegionIR.isterminator(k)
+                end
+                foreach(v -> (ok &= check_value(v)), results(ir, op))
+                for r in regions(ir, op), a in arguments(ir, r)
+                    ok &= check_value(a) && stmts.stmt[imported_statement(ir, a)] isa PhiNode
+                end
+            end
+            ok &= all(a -> imported_statement(ir, a) === nothing, arguments(ir, ROOT))
+            # every statement of a reachable block that defines a value has one
+            ok &= normalized(code) ||
+                all(i -> stmts.stmt[i] isa Union{GotoNode, GotoIfNot, ReturnNode} ||
+                         haskey(seen, i), 1:length(stmts))
+            # a lift keeps what is left
+            lifted = structurize(code; profile = :single_exit, islands = :allow)
+            walk(lifted) do op
+                for v in results(lifted, op)
+                    i = imported_statement(lifted, v)
+                    ok &= i === nothing || RegionIR.type(lifted, v) == CC.widenconst(stmts.type[i])
+                end
+            end
+            @test ok
+            checked += 1
+        end
+    end
+    @test checked > 100
+    # the operations of a branch, a phi and a call, and what import adds
+    f(x) = x > 0 ? x + 1 : x - 1
+    code, _ = only(Base.code_ircode(f, (Int,)))
+    ir = IR(code)
+    @test imported_statement(ir, first(ops(ir, ROOT))) === nothing
+    @test code.stmts.stmt[imported_statement(ir, only(ops_of(ir, K_CONDBR)))] isa GotoIfNot
+    # a statement that is not in place yet: the numbers would be the compacted copy's
+    code2 = CC.copy(code)
+    CC.insert_node!(code2, SSAValue(1), CC.NewInstruction(Expr(:call, GlobalRef(Base, :add_int), 1, 2), Int))
+    ir2 = IR(code2)
+    @test all(op -> imported_statement(ir2, op) === nothing, all_ops(ir2))
+    @test all(op -> all(v -> imported_statement(ir2, v) === nothing, results(ir2, op)),
+              all_ops(ir2))
+    # what a lift keeps keeps its statement: the call of %2, the phi of %5 and the return
+    # of %6
+    code = build_ir([
+        (stmts = [(GotoIfNot(Argument(2), 3), Any)], succs = [2, 3]),
+        (stmts = [(Expr(:call, GlobalRef(Base, :add_int), Argument(3), 1), Int),
+                  (GotoNode(4), Any)], succs = [4]),
+        (stmts = [(Expr(:call, GlobalRef(Base, :sub_int), Argument(3), 1), Int)], succs = [4]),
+        (stmts = [(PhiNode(Int32[2, 3], Any[SSAValue(2), SSAValue(4)]), Int),
+                  (ReturnNode(SSAValue(5)), Any)], succs = Int[]),
+    ], Any[Tuple{}, Bool, Int])
+    entry_preds!(code)
+    for profile in (:exits, :single_exit)
+        lifted = structurize(code; profile)
+        add = only(op for op in ops_of(lifted, K_JL_CALL)
+                   if globalref(lifted, operands(lifted, op)[1]) == GlobalRef(Base, :add_int))
+        @test imported_statement(lifted, add) == 2
+        @test imported_statement(lifted, only(results(lifted, add))) == 2
+        ret = only(ops_of(lifted, K_RETURN))
+        @test imported_statement(lifted, ret) == 6
+        @test imported_statement(lifted, unpack(lifted, operands(lifted, ret)[1])) == 5
+        @test execute(CC.IRCode(lifted), true, 1) == 2
+    end
+end
+
+@testset "operations as Julia statements" begin
+    statement, imported_statement = RegionIR.statement, RegionIR.imported_statement
+    # with the values named as in the imported code, each operation reads back as the
+    # statement it came from
+    compared = 0
+    for (f, tt) in corpus()
+        codes = try
+            Base.code_ircode(f, tt)
+        catch
+            continue
+        end
+        for (code, _) in codes
+            normalized(code) && continue
+            ir = IR(code)
+            ssa(v) = (d = RegionIR.def(ir, v); d isa RegionIR.ArgumentOf && d.region == ROOT ?
+                      Argument(d.k) : SSAValue(imported_statement(ir, v)))
+            name(x::RegionIR.Value) = ssa(x)
+            name(x::Literal) = x.value
+            name(x::GlobalRef) = x
+            name(x::RegionIR.Token) = ssa(only(results(ir, x.op)))
+            ok = true
+            walk(ir) do op
+                k = kind(ir, op)
+                (RegionIR.isterminator(k) || RegionIR.ownsregions(k)) && return
+                i = imported_statement(ir, only(results(ir, op)))
+                i === nothing && return     # the expression a 1.11 global assignment assigns
+                ok &= same_stmt(statement(name, ir, op), code.stmts.stmt[i])
+                compared += 1
+            end
+            @test ok
+        end
+    end
+    @test compared > 10_000
+
+    f(x) = x > 0 ? x + 1 : Base.inferencebarrier(x)::Int
+    ir = only(code_structured(f, Tuple{Int})).first
+    x = arguments(ir, ROOT)[2]
+    call = first(ops_of(ir, K_JL_CALL))
+    s = statement(ir, call)
+    @test s.head === :call && s.args[3] === x && !(s.args[1] isa RegionIR.Value)
+    @test statement(o -> o isa Literal ? o : nothing, ir, call).args[2] == Literal(0)
+    # control flow has no statement form, and `f` is not called for it
+    calls = Ref(0)
+    count_f = o -> (calls[] += 1; o)
+    for op in all_ops(ir)
+        k = kind(ir, op)
+        RegionIR.isterminator(k) || RegionIR.ownsregions(k) || continue
+        @test_throws ArgumentError statement(count_f, ir, op)
+    end
+    @test calls[] == 0
+    # nor have the operations of other dialects
+    t = IR([Int])
+    b = RegionIR.Builder(t)
+    a = RegionIR.add!(b, RegionIR.K_TEST_ADD, arguments(t, ROOT)[1], Literal(1); types = (Int,))
+    @test_throws ArgumentError statement(t, a)
 end
 
 @testset "source locations" begin
@@ -586,6 +743,19 @@ end
     stack = source_location(r, op)
     @test !isempty(stack)
     @test any(n -> endswith(string(n.file), "julia.jl"), stack)
+    # outermost first, each frame with its method
+    name(m) = m isa Core.MethodInstance ? m.def.name : m isa Method ? m.name : m
+    code, _ = only(Base.code_ircode(jl_loc_outer, (Int,)))
+    r = IR(code)
+    leaf = only(op for op in all_ops(r) if kind(r, op) in (K_JL_INVOKE, K_JL_CALL) &&
+                something(callee(r, op), nothing) === jl_loc_leaf)
+    stack = source_location(r, leaf)
+    @test [name(f.method) for f in stack] == [:jl_loc_outer, :jl_loc_inner]
+    @test [f.line for f in stack] == [JL_LOC_LINE + 2, JL_LOC_LINE + 1]
+    @test all(f -> endswith(string(f.file), "julia.jl"), stack)
+    @test stack[1] isa RegionIR.SourceLocation
+    # what import adds has no location
+    @test source_location(r, first(ops(r, ROOT))) == RegionIR.SourceLocation[]
 end
 
 end

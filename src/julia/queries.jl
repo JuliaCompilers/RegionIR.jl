@@ -112,15 +112,33 @@ function callee(ir::IR, op::Op)
 end
 
 """
-    source_location(ir, op) -> Vector{LineNumberNode}
+    SourceLocation(method, file::Symbol, line::Int32)
 
-Where `op` comes from, innermost first: one entry per inlined frame.
+One frame of where an operation comes from: line `line` of `file`, in `method`, which is
+what Julia's debug information names: usually a `MethodInstance` (or a `Method`), a
+`Symbol` where it names no method (`Symbol("macro expansion")`, a top-level thunk), or
+`nothing`.
+"""
+struct SourceLocation
+    method::Any
+    file::Symbol
+    line::Int32
+end
+Base.show(io::IO, loc::SourceLocation) = print(io, loc.method, " at ", loc.file, ":", loc.line)
+
+"""
+    source_location(ir, op) -> Vector{SourceLocation}
+
+Where `op` comes from: one frame per level of inlining, outermost first, so the first is
+in the function `ir` was imported from and the last is the code that holds the statement.
+Empty if `op` has no location (operations a lift creates get their anchor's, see
+[`insert!`](@ref)).
 """
 function source_location(ir::IR, op::Op)
     info = julia_info(ir)
     loc = location(ir, op)
     @static if VERSION >= v"1.12-"
-        loc == NO_LOC && return LineNumberNode[]
+        loc == NO_LOC && return SourceLocation[]
         # `buildLineInfoNode` reads a statement's location from a stream; give it one
         # that holds just this location
         di = info.debuginfo
@@ -130,17 +148,109 @@ function source_location(ir::IR, op::Op)
         tmp.edges = di.edges
         tmp.firstline = di.firstline
         stack = Base.IRShow.buildLineInfoNode(tmp, nothing, 1)
-        return [LineNumberNode(Int(n.line), n.file) for n in stack]
+        return SourceLocation[SourceLocation(n.method, n.file, n.line) for n in stack]
     else
-        loc[1] == 0 && return LineNumberNode[]
-        out = LineNumberNode[]
+        loc[1] == 0 && return SourceLocation[]
+        out = SourceLocation[]
         lt = info.debuginfo
         i = Int(loc[1])
-        while i != 0
+        while i != 0            # from the innermost frame out
             n = lt[i]
-            push!(out, LineNumberNode(Int(n.line), n.file))
+            push!(out, SourceLocation(n.method, n.file, n.line))
             i = Int(n.inlined_at)
         end
-        return out
+        return reverse!(out)
     end
+end
+
+# The operand as the statements of the default `statement` hold it: a literal's object
+# (quoted as it was found), everything else as `unpack` gives it.
+julia_operand(@nospecialize(x)) = x isa Literal ? x.value : x
+
+"""
+    statement(f, ir, op)
+    statement(ir, op)
+
+The Julia IR statement `op`, an operation of the `julia` dialect, stands for: what an
+emitter written for `IRCode` statements takes. Each operand `x`, as [`unpack`](@ref) gives
+it (a `Value`, a `Literal`, a `GlobalRef` for a binding reference, `Absent()`, or a
+`Token`), is replaced by `f(x)`, in order. Without `f`, a literal is replaced by the
+object it holds (quoted as it was found) and every other operand stays as it is, so the
+statement holds `Value`s where `IRCode` has `SSAValue`s and `Argument`s; an `f` that maps
+a function argument (`def(ir, v) == ArgumentOf(ROOT, n)`) to `Core.Argument(n)` and
+other values to the emitter's names for them gives a statement of the original shape.
+
+The statement is built anew: an `Expr` for a call, `invoke` (its target, an attribute,
+first, as Julia has it), `new`, `foreigncall` and every other `Expr` head, including the
+heads whose operands are data (`static_parameter`, `boundscheck`, `meta`, ...), which `f`
+gets as literals too; a `PiNode` for `julia.pi` (with its type attribute); an
+`UpsilonNode` for `julia.upsilon`; a `PhiCNode` of `f` of the upsilons' `Token`s for
+`julia.phic`; and for `julia.value`, a statement that is just a value (a global read, a
+literal, a copy), `f(x)` itself. Literal objects and attributes are not copied. The
+statement's type, flags and location are the operation's: [`type`](@ref) of its result,
+[`lattice`](@ref), [`flags`](@ref), [`source_location`](@ref).
+
+Terminators (`return`, the branches, `julia.enter`) and operations that own regions
+(`if`, `loop`, `cfg`, ...) have no statement form: they are control flow, which an
+emitter reads from the regions, [`edges`](@ref) and [`transfers`](@ref). For them, and for
+kinds of other dialects, `statement` throws an `ArgumentError` without calling `f`.
+"""
+function statement(f, ir::IR, op::Op)
+    k = kind(ir, op)
+    if isterminator(k) || ownsregions(k)
+        throw(ArgumentError("$k is control flow, which has no Julia statement form"))
+    end
+    head = k == K_JL_INVOKE ? :invoke : k == K_JL_INVOKE_MODIFY ? :invoke_modify :
+           get(HEAD_OF, k, nothing)
+    head === nothing && !(k in (K_JL_VALUE, K_JL_PI, K_JL_UPSILON, K_JL_PHIC)) &&
+        throw(ArgumentError("$k does not stand for a Julia statement"))
+    args = Any[f(unpack(ir, o)) for o in operands(ir, op)]
+    if k == K_JL_VALUE
+        return only(args)
+    elseif k == K_JL_PI
+        return Core.PiNode(only(args), attributes(ir, op).type)
+    elseif k == K_JL_UPSILON
+        return isempty(args) ? Core.UpsilonNode() : Core.UpsilonNode(only(args))
+    elseif k == K_JL_PHIC
+        return Core.PhiCNode(args)
+    elseif k == K_JL_INVOKE || k == K_JL_INVOKE_MODIFY
+        return Expr(head, attributes(ir, op).target, args...)
+    end
+    return Expr(head, args...)
+end
+statement(ir::IR, op::Op) = statement(julia_operand, ir, op)
+
+"""
+    imported_statement(ir, x::Union{Op, Value}) -> Union{Int, Nothing}
+
+The index of the statement of the `IRCode` that `ir` was imported from (by
+[`IR(::IRCode)`](@ref IR), [`structurize`](@ref) or [`code_structured`](@ref)) that
+operation or value `x` came from, or `nothing` if it did not come from one. A key for
+results of an analysis of that `IRCode`.
+
+What came from statement `%i`: the value `%i` defined (a phi's is the argument of its
+block, which a lift keeps as a region argument or the result of an operation, unless it
+replaces it by its one input; the answer goes with the value), the
+operation that became, the `br`, `condbr`, `return` or `unreachable` of a `GotoNode`,
+`GotoIfNot` or `ReturnNode`, and the `enter` of an `EnterNode` with its token. On Julia
+1.11, both operations of an assignment of an expression to a global (the expression and
+the assignment) came from its statement, whose value is the assignment's. Function
+arguments, the `cfg` operation and the jumps import adds where a block falls through, and
+everything created after import (by a lift or an edit, including an operation that
+replaced one) came from no statement.
+
+This is a record of the import, not kept up to date: since ids are never reused, the
+answer for `x` stays what it was for as long as `x` exists, and an operation that moved
+or a value whose uses were replaced still answers the statement it came from, though it
+may no longer compute what that statement did.
+
+Import compacts a copy of `IRCode` that holds new nodes not yet inserted, whose statement
+numbers the caller does not have: then the answer is always `nothing`. To use the
+indices, compact first (`Compiler.compact!`) and analyze the IR that is imported.
+"""
+function imported_statement(ir::IR, x::Union{Op, Value})
+    o = julia_info(ir).origins
+    o === nothing && return nothing
+    i = x isa Op ? (o::Origins).op[x] : (o::Origins).value[x]
+    return i == 0 ? nothing : Int(i)
 end
