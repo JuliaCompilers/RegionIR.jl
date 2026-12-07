@@ -1,0 +1,84 @@
+# Operands are tagged 64-bit words in a pool shared by all operations. The tag sits in the
+# top bits; the payload is a value id, an index into the literal or binding pool, or an
+# operation id. The encoding is private: the public view is `unpack`.
+
+struct Operand
+    bits::UInt64
+end
+
+const TAG_SHIFT = 61
+const PAYLOAD_MASK = (UInt64(1) << TAG_SHIFT) - 1
+
+const TAG_VALUE = 0x1
+const TAG_LITERAL = 0x2
+const TAG_BINDING = 0x3
+const TAG_ABSENT = 0x4
+const TAG_TOKEN = 0x5
+
+@inline Operand(tag::UInt8, payload::Integer) =
+    Operand((UInt64(tag) << TAG_SHIFT) | (UInt64(payload) & PAYLOAD_MASK))
+@inline tag(o::Operand) = UInt8(o.bits >> TAG_SHIFT)
+@inline payload(o::Operand) = Int32(o.bits & PAYLOAD_MASK)
+
+isvalue(o::Operand) = tag(o) == TAG_VALUE
+isliteral(o::Operand) = tag(o) == TAG_LITERAL
+isbinding(o::Operand) = tag(o) == TAG_BINDING
+isabsent(o::Operand) = tag(o) == TAG_ABSENT
+istoken(o::Operand) = tag(o) == TAG_TOKEN
+
+"""
+    value(o::Operand) -> Value
+
+The value an operand uses. Throws if the operand is not a value.
+"""
+function value(o::Operand)
+    isvalue(o) || throw(ArgumentError("operand is not a value"))
+    return Value(payload(o))
+end
+
+Operand(v::Value) = Operand(TAG_VALUE, v.id)
+
+const ABSENT_OPERAND = Operand(TAG_ABSENT, 0)
+
+
+## the public spellings of an operand
+
+"""
+    Literal(x)
+
+A literal operand: the Julia object `x`, interned by `===`. Any object can be a literal,
+including a `GlobalRef` or an `SSAValue`, which as literals are data and never a binding
+reference or a use.
+"""
+struct Literal
+    value::Any
+end
+Base.:(==)(a::Literal, b::Literal) = a.value === b.value
+Base.hash(a::Literal, h::UInt) = hash(objectid(a.value), h)
+
+"""
+    Absent()
+
+An input that no path defines.
+"""
+struct Absent end
+
+"""
+    Token(op)
+
+A reference to an operation that is not an SSA use: it is not subject to visibility and
+is not in the use index, but traversal, cloning and erasure see it. Only operand roles
+declared as tokens accept one.
+"""
+struct Token
+    op::Op
+end
+
+# What `insert!` and the builder accept as an operand. `GlobalRef` is a binding reference;
+# anything that is neither a handle nor one of these wrappers is rejected rather than
+# silently taken as a literal, so that a stray `SSAValue` cannot turn into data.
+const OperandSpec = Union{Value, Literal, GlobalRef, Absent, Token}
+
+Base.show(io::IO, l::Literal) = (print(io, "Literal("); show(io, l.value); print(io, ")"))
+Base.show(io::IO, ::Absent) = print(io, "Absent()")
+Base.show(io::IO, t::Token) = print(io, "Token(", t.op, ")")

@@ -8,4 +8,5 @@ import IRStructurizer
     @testset "oracle loads" begin
         @test pkgversion(IRStructurizer) >= v"0.8"
     end
+    include("core.jl")
 end
