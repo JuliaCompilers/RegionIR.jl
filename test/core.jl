@@ -298,6 +298,32 @@ end
     @test length(incoming(ir, entry(r4))) == 2
     @test incoming(ir, entry(r1)) == [Incoming(cfg, Union{Use, Nothing}[])]
 
+    # the entry block takes the island's operands, and may be branched back to
+    ir = IR([Int])
+    x, = arguments(ir, ROOT)
+    b = Builder(ir)
+    cfg = cfg!(b, [Type[Int], Type[]], x) do (b1, b2), cfg
+        r1, r2 = regions(ir, cfg)
+        i = only(arguments(ir, r1))
+        c = value!(b1, K_TEST_LT, i, Literal(10); type = Bool)
+        condbr!(b1, c, r1 => (value!(b1, K_TEST_ADD, i, Literal(1); type = Int),), r2 => ())
+        yield!(b2)
+    end
+    unreachable!(b)
+    @test isempty(problems(ir))
+    r1 = first(regions(ir, cfg))
+    inc = incoming(ir, entry(r1))
+    @test inc[1] == Incoming(cfg, Union{Use, Nothing}[Use(cfg, 1)])
+    @test length(inc) == 2
+    # and the arity is checked
+    ir = IR([Int])
+    b = Builder(ir)
+    cfg!(b, [Type[Int]]) do (b1,), _
+        yield!(b1)
+    end
+    unreachable!(b)
+    @test has_problem(ir, "forwards 0 values on entry")
+
     # a value from a sibling block that does not dominate the use
     ir = IR([Bool, Int])
     c, x = arguments(ir, ROOT)
