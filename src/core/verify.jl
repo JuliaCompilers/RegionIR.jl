@@ -58,7 +58,8 @@ function verify(ir::IR; profile::Union{Nothing, Symbol} = nothing, islands::Symb
     v = Verifier(ir, VerifierIssue[], Dict{Op, Dict{Region, Region}}())
     verify_region!(v, ROOT)
     verify_payloads!(v)
-    profile === nothing || verify_profile!(v, profile, islands)
+    # (the profile's predicates assume well-formed IR)
+    profile === nothing || !isempty(v.issues) || verify_profile!(v, profile, islands)
     throw && !isempty(v.issues) && Base.throw(VerifierError(v.issues, ir))
     return v.issues
 end

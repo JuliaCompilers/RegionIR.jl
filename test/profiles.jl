@@ -131,4 +131,19 @@ const PROFILE_TABLE = Any[
     end
     @test !single_exit_ok(ir)
     @test single_exit_ok(ir; islands = :allow)
+
+@testset "malformed IR is reported, not a crash" begin
+    # an `if` arm without a terminator: the profile is not checked on it
+    ir = IR([Any, Bool])
+    c = arguments(ir, ROOT)[2]
+    b = Builder(ir)
+    lp = add!(b, K_LOOP; regions = 1, region_args = ((),))
+    lb = Builder(ir, only(regions(ir, lp)))
+    iff = add!(lb, K_IF, c; regions = 2)
+    add!(Builder(ir, regions(ir, iff)[2]), RegionIR.K_BREAK;
+         edges = ((RegionIR.completion(lp), Any[]),))
+    unreachable!(lb)
+    return!(b, Literal(0))
+    @test !isempty(verify(ir; profile = :single_exit, throw = false))
+end
 end
