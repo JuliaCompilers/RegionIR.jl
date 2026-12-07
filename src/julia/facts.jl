@@ -150,6 +150,11 @@ aliasable(info::JuliaInfo, ir::IR, arg::Value, input::Operand) =
     (isvalue(input) || isliteral(input) && !(literal(ir, input) isa Expr)) &&
     refines(info, ir, input, Operand(arg))
 
+# `gc_preserve_end` must name its `gc_preserve_begin` directly (escape analysis and
+# codegen look for it), so the token cannot become a phi.
+carriable(info::JuliaInfo, ir::IR, v::Value) =
+    !(ir.val_def[v.id] > 0 && ir.op_kind[ir.val_def[v.id]] == K_JL_GC_PRESERVE_BEGIN)
+
 # The multiplexer's dispatch: `d === k`, a builtin call that has no effect and cannot
 # throw.
 discriminator_test!(info::JuliaInfo, b::Builder, d::Value, k::Int) =

@@ -11,7 +11,11 @@ its entry and from which a `continue` to `loop` is reachable without leaving it,
 regions is. Control follows the operations of a region in order, each region owner's
 entry successors, and terminator edges, where completing an operation resumes after it.
 """
-function natural_loop(ir::IR, loop::Op)
+natural_loop(ir::IR, loop::Op) = last(loop_reach(ir, loop))
+
+# The operations inside `loop` that control reaches from its entry, and those of them in
+# its natural loop.
+function loop_reach(ir::IR, loop::Op)
     checkop(ir, loop)
     heads = reentry_regions(ir, loop)
     isempty(heads) && throw(ArgumentError("$loop ($(ir.op_kind[loop.id])) is not a loop"))
@@ -64,5 +68,5 @@ function natural_loop(ir::IR, loop::Op)
             p in result || (push!(result, p); push!(stack, p))
         end
     end
-    return result
+    return seen, result
 end
