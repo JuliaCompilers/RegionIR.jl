@@ -49,6 +49,8 @@ mutable struct IR
     region_lists::Vector{Vector{Region}}
     literals::Vector{Any}
     literal_ids::IdDict{Any, Int32}
+    literal_mutable::BitSet         # literals that reach a mutable object that could hold
+                                    # a handle, which `verify` checks again
     bindings::Vector{GlobalRef}
     binding_ids::Dict{GlobalRef, Int32}
 
@@ -79,7 +81,7 @@ function IR(argtypes::AbstractVector = Any[]; ext = nothing)
             Target[], Int32[], Int32[],
             Any[], Int32[], Int32[],
             Op[], Vector{Value}[], Int32[], Int32[], Bool[],
-            Operand[], Value[], Vector{Region}[], Any[], IdDict{Any, Int32}(),
+            Operand[], Value[], Vector{Region}[], Any[], IdDict{Any, Int32}(), BitSet(),
             GlobalRef[], Dict{GlobalRef, Int32}(),
             ext, nothing, Any[], Dict{Op, Dict{Region, Region}}(), 0, NO_OP, Any[])
     root = new_region!(ir, NO_OP)
@@ -106,10 +108,12 @@ isalive(ir::IR, r::Region) =
 function intern_literal!(ir::IR, @nospecialize(x))
     id = get(ir.literal_ids, x, Int32(0))
     if id == 0
-        embeds_ir(x) && throw(ArgumentError("a literal cannot hold an IR handle: $(repr(x))"))
+        embeds, changeable = scan_payload(x)
+        embeds && throw(ArgumentError("a literal cannot hold an IR handle: $(summary(x))"))
         push!(ir.literals, x)
         id = Int32(length(ir.literals))
         ir.literal_ids[x] = id
+        changeable && push!(ir.literal_mutable, id)
     end
     return Operand(TAG_LITERAL, id)
 end

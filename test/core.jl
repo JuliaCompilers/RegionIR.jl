@@ -87,6 +87,7 @@ function unchecked(f)
 end
 
 struct HoldsValue; v::Any; end
+mutable struct Chain; next::Any; end
 struct HoldsBits; v::Value; end
 
 @testset "core" begin
@@ -637,6 +638,23 @@ end end
     cyc = Any[1]
     push!(cyc, cyc)
     add!(b, K_TEST_ADD, Literal(cyc), x; types = (Int,))
+    # however deep the object, without exhausting the stack
+    chain(n, last) = foldl((c, _) -> Chain(c), 1:n; init = Chain(last))
+    @test_throws ArgumentError add!(b, K_TEST_ADD, Literal(chain(200_000, x)), x;
+                                    types = (Int,))
+    add!(b, K_TEST_ADD, Literal(chain(200_000, nothing)), x; types = (Int,))
+    # a literal that reaches a mutable object is checked again by the verifier
+    ir2 = IR([Int])
+    x2, = arguments(ir2, ROOT)
+    b2 = Builder(ir2)
+    arr = Any[0]
+    add!(b2, K_TEST_ADD, Literal(arr), x2; types = (Int,))
+    add!(b2, K_TEST_ADD, Literal((arr,)), x2; types = (Int,))
+    add!(b2, K_TEST_ADD, Literal((1, :a)), x2; types = (Int,))
+    return!(b2, x2)
+    @test isempty(problems(ir2)) && length(ir2.literal_mutable) == 2
+    arr[1] = x2
+    @test count(m -> occursin("literal pool holds an IR handle", m), problems(ir2)) == 2
     return!(b, x)
     @test isempty(problems(ir))
 end

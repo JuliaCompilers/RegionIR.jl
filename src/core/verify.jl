@@ -66,9 +66,12 @@ end
 
 issue!(v::Verifier, op::Op, msg) = (push!(v.issues, VerifierIssue(op, msg)); nothing)
 
+# A literal is checked for handles when it is first used; only one that reaches a
+# mutable object can have come to hold one since.
 function verify_payloads!(v::Verifier)
-    for x in v.ir.literals
-        embeds_ir(x) && issue!(v, NO_OP, "the literal pool holds an IR handle: $(repr(x))")
+    for id in v.ir.literal_mutable
+        x = v.ir.literals[id]
+        embeds_ir(x) && issue!(v, NO_OP, "the literal pool holds an IR handle: $(summary(x))")
     end
 end
 
