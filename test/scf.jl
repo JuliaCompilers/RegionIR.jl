@@ -4,7 +4,7 @@
 using RegionIR: IR, ROOT, Literal, Builder, add!, value!, yield!, return!, break!,
                 regions, arguments, results, operands, terminator, ops, verify, kind,
                 completion, entry, expand_loops!, K_SCF_FOR, K_SCF_WHILE, K_SCF_CONDITION,
-                K_IF, K_LOOP, K_BREAK, K_CONTINUE, K_YIELD, K_JL_CALL
+                K_IF, K_LOOP, K_BREAK, K_CONTINUE, K_YIELD, K_JL_CALL, K_RETURN
 
 scf_problems(ir) = [i.message for i in verify(ir; throw = false)]
 
@@ -105,11 +105,11 @@ end
     yield!(fb, only(results(ir, wh)))
     return!(b, only(results(ir, fo)))
     ir.ext = fresh_info(Any[Tuple{}])
-    @test isempty(scf_problems(ir))
+    @test only(scf_problems(ir)) == "the induction variable's type Any is not a fixed-width integer"
     printed = sprint(show, MIME"text/plain"(), ir)
     @test_throws ArgumentError expand_loops!(ir)
     @test sprint(show, MIME"text/plain"(), ir) == printed
-    @test isempty(scf_problems(ir))
+    @test length(scf_problems(ir)) == 1
 end
 
 @testset "while with differing signatures" begin
@@ -276,6 +276,65 @@ end
     add!(ib, K_CONTINUE; edges = ((entry(only(regions(ir, inner))), Any[]),))
     yield!(fb)
     return!(b, Literal(0))
+    @test isempty(scf_problems(ir))
+end
+
+@testset "checked edits keep an scf loop's contract" begin
+    # replacing the after region's yield by a return
+    ir, wh = while_ir()
+    after = regions(ir, wh)[2]
+    printed = sprint(show, MIME"text/plain"(), ir)
+    ret(r) = RegionIR.replace_terminator!(ir, r, K_RETURN, Literal(1);
+                                          edges = ((RegionIR.function_exit, ()),))
+    @test_throws "leaves it" ret(after)
+    @test sprint(show, MIME"text/plain"(), ir) == printed
+    @test isempty(scf_problems(ir))
+    # and a yield of an `if` in a counted loop's body
+    ir = IR([Any, Bool])
+    c = arguments(ir, ROOT)[2]
+    b = Builder(ir)
+    fo = add!(b, K_SCF_FOR, Literal(1), Literal(3), Literal(1); regions = 1,
+              region_args = ((Int,),), attributes = (; inclusive = true))
+    fb = Builder(ir, only(regions(ir, fo)))
+    iff = add!(fb, K_IF, c; regions = 2)
+    yield!(Builder(ir, regions(ir, iff)[1]))
+    yield!(Builder(ir, regions(ir, iff)[2]))
+    yield!(fb)
+    return!(b, Literal(0))
+    @test isempty(scf_problems(ir))
+    @test_throws "leaves it" ret(regions(ir, iff)[1])
+    @test isempty(scf_problems(ir))
+end
+
+@testset "moves and types keep an scf loop's contract" begin
+    # an `if` that returns, moved into a counted loop's body
+    ir = IR([Any, Bool])
+    c = arguments(ir, ROOT)[2]
+    b = Builder(ir)
+    fo = add!(b, K_SCF_FOR, Literal(1), Literal(3), Literal(1); regions = 1,
+              region_args = ((Int,),), attributes = (; inclusive = true))
+    yield!(Builder(ir, only(regions(ir, fo))))
+    iff = add!(b, K_IF, c; regions = 2)
+    return!(Builder(ir, regions(ir, iff)[1]), Literal(1))
+    yield!(Builder(ir, regions(ir, iff)[2]))
+    return!(b, Literal(0))
+    @test isempty(scf_problems(ir))
+    @test_throws "leaves it" RegionIR.move!(ir, iff, RegionIR.at_start(only(regions(ir, fo))))
+    @test isempty(scf_problems(ir))
+    # the induction variable narrowed to a type the range cannot have
+    iv = first(arguments(ir, only(regions(ir, fo))))
+    @test_throws "fixed-width" RegionIR.settype!(ir, iv, Union{})
+    @test RegionIR.type(ir, iv) == Int
+    @test isempty(scf_problems(ir))
+end
+
+@testset "a loop a token names is not rewritten" begin
+    ir = counted_ir(1, 5, 1; inclusive = true)
+    fo = first(ops(ir, ROOT))
+    RegionIR.insert!(ir, RegionIR.after(fo), RegionIR.K_TEST_REF, RegionIR.Token(fo))
+    @test isempty(scf_problems(ir))
+    @test_throws ArgumentError expand_loops!(ir)
+    @test kind(ir, first(ops(ir, ROOT))) == K_SCF_FOR
     @test isempty(scf_problems(ir))
 end
 

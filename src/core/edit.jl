@@ -376,6 +376,8 @@ function move!(ir::IR, op::Op, pos::Position)
             for res in results(ir, op), u in uses(ir, res)
                 visible(v, res, u.op) || issue!(v, u.op, "uses $res, which would not be visible")
             end
+            # what it holds may be what its new surroundings' contracts forbid
+            verify_enclosing_checks!(v, op)
         end
         function undo()
             unlink!(ir, op)
@@ -580,8 +582,11 @@ function replace!(ir::IR, op::Op, k::Kind, operands...; types = nothing,
         # every use in the cfg is checked again
         cfg = owner(ir, ir.op_parent[new.id])
         incfg = isterminator(k) && cfg !== nothing && ir.op_kind[cfg.id] == K_CFG
-        checked(v -> verify_op!(v, incfg ? cfg : new), () -> (swap!(new, op); kill!(ir, new)),
-                ir, "replacing $op")
+        function check(v)
+            verify_op!(v, incfg ? cfg : new)
+            isterminator(k) && verify_enclosing_checks!(v, new)
+        end
+        checked(check, () -> (swap!(new, op); kill!(ir, new)), ir, "replacing $op")
     end
     unindex_op!(ir, op)
     kill!(ir, op)
@@ -654,7 +659,8 @@ function redirect!(ir::IR, e::Edge, t::Target, args)
             ir.edge_target[edge_row(ir, e)] = old_target
             empty!(ir.domcache)
         end
-        checked(v -> verify_op!(v, incfg ? o : op), undo, ir, "redirecting $e")
+        checked(v -> (verify_op!(v, incfg ? o : op); verify_enclosing_checks!(v, op)), undo,
+                ir, "redirecting $e")
     end
     notify!(ir, :redirected, op, e)
     return e
@@ -878,7 +884,18 @@ function settype!(ir::IR, v::Value, @nospecialize(T))
     check_idle(ir)
     isalive(ir, v) || edit_error("$v does not exist or was erased")
     check_type(ir, T, ir.val_type[v.id], "type of $v")
+    old = ir.val_type[v.id]
     ir.val_type[v.id] = T
+    if CHECK_EDITS[]
+        # the kind checks that can read the type: of the operation that defines `v` (or
+        # owns the region whose argument it is) and of those that use it
+        d = def(ir, v)
+        o = d isa ResultOf ? d.op : owner(ir, d.region)
+        ops_ = o === nothing ? Op[] : [o]
+        append!(ops_, users(ir, v))
+        checked(w -> foreach(op -> verify_kind_check!(w, op), unique(ops_)),
+                () -> (ir.val_type[v.id] = old), ir, "the type of $v")
+    end
     notify!(ir, :type, NO_OP, v)
     return v
 end

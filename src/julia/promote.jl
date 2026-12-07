@@ -67,11 +67,18 @@ function promote_loops!(ir::IR)
     walk(op -> ir.op_kind[op.id] == K_LOOP && push!(loops, op), ir)
     whiles = fors = 0
     isempty(loops) && return (; whiles, fors)
+    # the rewrites erase some of the operations in a loop, which nothing may name
+    named = token_targets(ir)
     drop_useindex!(ir)
     empty!(ir.domcache)
     ir.sealing += 1
     try
         for lp in Iterators.reverse(loops)      # preorder reversed: inner loops first
+            if !isempty(named)
+                inner = Op[lp]
+                foreach(r -> walk(op -> push!(inner, op), ir, r), regions(ir, lp))
+                any(in(named), inner) && continue
+            end
             if for_from_loop!(ir, lp)
                 fors += 1
             else
@@ -130,7 +137,7 @@ function typed_const(ir::IR, o::Operand, T::Type)
 end
 
 # The counted-loop types: fixed-width integers (PLAN §3 of the branch).
-iv_type(@nospecialize(T)) = T isa DataType && T <: Base.BitInteger ? T : nothing
+iv_type(@nospecialize(T)) = counted_type(T) ? T : nothing
 
 function terminates(ir::IR, op::Op)
     ir.op_flags[op.id] & CC.IR_FLAG_TERMINATES != 0 && return true

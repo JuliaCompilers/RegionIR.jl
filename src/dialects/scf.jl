@@ -62,6 +62,9 @@ end
 # them; `step` is positive; iteration does not wrap (an inclusive range ends on
 # `upper`, an exclusive one's last increment is representable). The verifier checks
 # what is static; the producer establishes the rest.
+# The types a counted loop counts in, which order its range.
+counted_type(@nospecialize(T)) = T isa DataType && T <: Base.BitInteger
+
 const SCF_FOR_OWNER = RegionOwner(
     entry_successors = (ir, op) -> [entry(only(regions(ir, op))), completion(op)],
     entry_operands = (ir, op, t) -> 4:length(operands(ir, op)),
@@ -75,7 +78,7 @@ function check_scf_for(ir::IR, op::Op)
     isempty(args) && return ["its body has no induction variable"]
     append!(problems, region_ends(ir, body, K_YIELD, "its body"))
     T = type(ir, first(args))
-    T isa Type && T !== Any && !(T isa DataType && T <: Base.BitInteger) &&
+    counted_type(T) ||
         push!(problems, "the induction variable's type $T is not a fixed-width integer")
     for (name, o) in zip((:lower, :upper, :step), operands(ir, op))
         isabsent(o) && (push!(problems, "`$name` is absent"); continue)

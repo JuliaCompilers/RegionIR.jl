@@ -58,14 +58,30 @@ function expand_loop!(ir::IR, op::Op)
     return expand!(ir, [op])
 end
 
+# The operations that a token operand names.
+function token_targets(ir::IR)
+    named = Set{Op}()
+    walk(ir) do op
+        for o in all_operands(ir, op)
+            istoken(o) && push!(named, token(o))
+        end
+    end
+    return named
+end
+
 # `loops` in preorder
 function expand!(ir::IR, loops::Vector{Op})
     isempty(loops) && return ir
     # (refused before anything changes)
+    named = token_targets(ir)
     for op in loops
+        # the loop and the terminators of its regions go; the rest moves
+        gone = [op; [terminator(ir, r) for r in regions(ir, op)]]
+        any(in(named), gone) &&
+            throw(ArgumentError("cannot expand $op: a token names it or a terminator in it"))
         ir.op_kind[op.id] == K_SCF_FOR || continue
         T = type(ir, first(arguments(ir, only(regions(ir, op)))))
-        T isa DataType && T <: Base.BitInteger ||
+        counted_type(T) ||
             throw(ArgumentError("cannot expand $op: its induction variable's type $T is not a fixed-width integer"))
     end
     drop_useindex!(ir)

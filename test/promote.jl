@@ -640,6 +640,12 @@ end
     @test_throws ArgumentError CC.IRCode(ir)
     # promoting again finds nothing more
     @test promote_loops!(ir) == (whiles = 0, fors = 0)
+    # a loop a token names stays a loop
+    ir = structurize(code; profile = :single_exit, promote = false)
+    lp = only(pr_ops(ir, K_LOOP))
+    RegionIR.insert!(ir, RegionIR.after(lp), RegionIR.K_TEST_REF, RegionIR.Token(lp))
+    @test promote_loops!(ir) == (whiles = 0, fors = 0)
+    @test isempty(verify(ir; throw = false))
 end
 
 end

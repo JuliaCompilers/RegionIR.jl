@@ -148,10 +148,29 @@ function verify_op!(v::Verifier, op::Op)
     elseif ki.terminator == OWNER_DIRECTED
         verify_owner_directed!(v, op)
     end
-    if ki.check !== nothing
-        for msg in ki.check(ir, op)
-            issue!(v, op, msg)
-        end
+    verify_kind_check!(v, op)
+end
+
+# What the kind of `op` checks beyond its description (`register_kind!`'s `check`).
+function verify_kind_check!(v::Verifier, op::Op)
+    ki = kindinfo(v.ir.op_kind[op.id])
+    ki.check === nothing && return
+    for msg in ki.check(v.ir, op)
+        issue!(v, op, msg)
+    end
+end
+
+# The kind checks of the operations around `op`, whose contracts can say which
+# terminators may sit anywhere inside them (an `scf` loop cannot be left early): what an
+# edit of a terminator must keep true besides the terminator's own region.
+function verify_enclosing_checks!(v::Verifier, op::Op)
+    ir = v.ir
+    r = ir.op_parent[op.id]
+    while true
+        o = owner(ir, r)
+        o === nothing && return
+        verify_kind_check!(v, o)
+        r = ir.op_parent[o.id]
     end
 end
 
