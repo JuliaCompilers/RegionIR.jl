@@ -10,12 +10,17 @@
 #   :single_exit
 #            structured, every region left only through its owner (IRStructurizer's
 #            contract, PLAN §3.8): `yield` to the owner; `continue` and `break` to the
-#            nearest enclosing loop, from its body or through `if` arms; `return` and
-#            `unreachable` in the function body or an `if` arm outside any loop, and
-#            `unreachable` also right after an operation that never completes (a loop
-#            without an exit, an `if` whose arms both leave). The operations that own regions are `if`, `loop`,
-#            `block` (left by its `yield` only), `scf.for` and `scf.while`, and a `cfg`
-#            island with `islands = :allow`, inside which nothing is checked.
+#            nearest enclosing loop, from its body or through `if` arms (never out of a
+#            try); `break` to the nearest enclosing try from its protected body,
+#            through `if` arms and the handlers of trys inside it (never across a loop,
+#            nor from its own handler); `return` in the function body, an `if` arm or
+#            a try's handler outside any loop, never in a protected body; `unreachable`
+#            there, anywhere in a try (code that throws stays protected, also in a
+#            loop), and right after an operation that never completes (a loop or try
+#            without an exit, an `if` whose arms both leave). The operations that own
+#            regions are `if`, `loop`, `block` (left by its `yield` only), `try`,
+#            `scf.for` and `scf.while`, and a `cfg` island with `islands = :allow`,
+#            inside which nothing is checked.
 
 const PROFILES = (:cfg, :exits, :single_exit)
 
@@ -60,7 +65,7 @@ function verify_profile!(v::Verifier, profile::Symbol, islands::Symbol)
     end
 end
 
-const SINGLE_EXIT_OWNERS = (K_IF, K_LOOP, K_BLOCK, K_SCF_FOR, K_SCF_WHILE)
+const SINGLE_EXIT_OWNERS = (K_IF, K_LOOP, K_BLOCK, K_TRY, K_SCF_FOR, K_SCF_WHILE)
 
 # In preorder, with a stack of its own so that how deeply the IR nests is not limited by
 # Julia's: the next operation to check in each region being checked, innermost last.
@@ -107,32 +112,66 @@ function owners_between(ir::IR, op::Op, stop::Union{Op, Nothing})
     end
 end
 
+# Whether region `r` is the handler of `try` `o`.
+is_handler(ir::IR, o::Op, r::Region) =
+    ir.op_kind[o.id] == K_TRY && length(regions(ir, o)) == 2 && regions(ir, o)[2] == r
+
 function single_exit_problem(ir::IR, t::Op, k::Kind)
     (k == K_YIELD || k == K_SCF_CONDITION) && return nothing
-    if k == K_CONTINUE || k == K_BREAK
+    if k == K_BREAK && ir.op_kind[completed_op(target(ir, only(edges(ir, t)))).id] == K_TRY
+        # to the nearest protected body, through `if` arms and inner handlers
+        T = completed_op(target(ir, only(edges(ir, t))))
+        r = ir.op_parent[t.id]
+        while true
+            o = owner(ir, r)
+            if o == T
+                r == first(regions(ir, T)) && return nothing
+                return "break to a try from its handler"
+            end
+            ir.op_kind[o.id] == K_IF || is_handler(ir, o, r) ||
+                return "break to a try that is not the nearest, or across a loop"
+            r = ir.op_parent[o.id]
+        end
+    elseif k == K_CONTINUE || k == K_BREAK
         tg = target(ir, only(edges(ir, t)))
         lp = k == K_CONTINUE ? owner(ir, entry_region(tg)) : completed_op(tg)
         ir.op_kind[lp.id] == K_LOOP ||
-            return "$k to $(ir.op_kind[lp.id]), which is not a loop"
+            return "$k to $(ir.op_kind[lp.id]), which is not a loop or try"
         all(o -> ir.op_kind[o.id] == K_IF, owners_between(ir, t, lp)) ||
             return "$k to a loop that is not the nearest, or from outside its body and `if` arms"
         return nothing
     elseif k == K_RETURN || k == K_UNREACHABLE
-        all(o -> ir.op_kind[o.id] == K_IF, owners_between(ir, t, nothing)) && return nothing
+        # outwards through `if` arms and (for `return`) handlers, to the function body;
+        # `unreachable` may also end up in a try
+        r = ir.op_parent[t.id]
+        while true
+            o = owner(ir, r)
+            o === nothing && return nothing
+            if ir.op_kind[o.id] == K_TRY
+                k == K_UNREACHABLE && return nothing
+                is_handler(ir, o, r) || return "a value return inside a try's body"
+            elseif ir.op_kind[o.id] != K_IF
+                break
+            end
+            r = ir.op_parent[o.id]
+        end
         if k == K_UNREACHABLE
             p = prev_op(ir, t)
             p !== nothing && never_completes(ir, p) && return nothing
         end
-        return "$k inside a loop, or in a region other than the function body and `if` arms"
+        return "$k inside a loop, or in a region other than the function body, `if` arms" *
+               (k == K_RETURN ? " and handlers" : " and trys")
     end
     return "$k is not a structured exit"
 end
 
-# Whether nothing completes `op`: a loop that has no `break` to it, or an `if` neither
-# arm of which ends in a `yield`.
+# Whether nothing completes `op`: a loop or try that has no `break` to it and (a try) no
+# region ending in `yield`, or an `if` neither arm of which ends in a `yield`.
 function never_completes(ir::IR, op::Op)
     k = ir.op_kind[op.id]
     k == K_LOOP && return isempty(breaks_to(ir, op))
     k == K_IF && return all(r -> ir.op_kind[terminator(ir, r).id] != K_YIELD, regions(ir, op))
+    k == K_TRY && return isempty(breaks_to(ir, op)) &&
+                         all(r -> ir.op_kind[terminator(ir, r).id] != K_YIELD, regions(ir, op))
     return false
 end

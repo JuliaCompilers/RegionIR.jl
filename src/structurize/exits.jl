@@ -95,8 +95,9 @@ mutable struct LiftStats
     muxes::Int              # multiplexers made before the lift (irreducible input)
     whiles::Int             # loops promoted to `scf.while`
     fors::Int               # and to `scf.for`
+    trys::Int               # handlers lifted to `try`s
 end
-LiftStats() = LiftStats(0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0)
+LiftStats() = LiftStats(0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0)
 
 const FRAME_LOOP = 0x01         # a loop headed by block `block`
 const FRAME_BLOCK = 0x02        # a `block` followed by block `block`
@@ -227,13 +228,15 @@ function check_liftable(ir::IR, a::CFGAnalysis)
     end
 end
 
-# The blocks must end in branches between them, `yield` or exits.
-function check_terminators(ir::IR, a::CFGAnalysis)
+# The blocks must end in branches between them, `yield` or exits, or (with `handlers`)
+# install a handler.
+function check_terminators(ir::IR, a::CFGAnalysis; handlers::Bool = false)
     for r in a.blocks
         t = terminator(ir, r)
         t === nothing && throw(LiftError(ir, :unsupported, "block $r has no terminator", a.cfg))
         k = ir.op_kind[t.id]
         (k == K_BR || k == K_CONDBR || k == K_YIELD) && continue
+        handlers && installs_handler(ir.ext, ir, t) && continue
         ki = kindinfo(k)
         ki.terminator == EXPLICIT && EDGE_BLOCK in ki.edges &&
             throw(LiftError(ir, :unsupported, "cannot structure the edges of $k", t))

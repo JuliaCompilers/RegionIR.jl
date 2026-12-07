@@ -478,3 +478,38 @@ function order(ir::IR, op::Op)
     end
     return ir.op_order[op.id]
 end
+
+"""
+    copy_ext(ext) -> ext
+
+Asked of the layer whose data an `IR` keeps in `ext` when the IR is copied: a copy that
+the copy's edits do not affect. The core shares what it does not know.
+"""
+copy_ext(@nospecialize(ext)) = ext
+
+# A copy of `ir` that edits of either do not affect (for a transformation that may fail
+# half-way): its storage and the layer's data, without listeners or use index.
+function copy_ir(ir::IR)
+    c = IR(copy(ir.op_kind), copy(ir.op_parent), copy(ir.op_prev), copy(ir.op_next),
+           copy(ir.op_order), copy(ir.op_opnd), copy(ir.op_nopnd), copy(ir.op_nown),
+           copy(ir.op_edges), copy(ir.op_nedges), copy(ir.op_res), copy(ir.op_nres),
+           copy(ir.op_regions), copy(ir.op_attrs), copy(ir.op_flags), copy(ir.op_loc),
+           copy(ir.edge_target), copy(ir.edge_off), copy(ir.edge_len),
+           copy(ir.val_type), copy(ir.val_def), copy(ir.val_index),
+           copy(ir.reg_owner), map(copy, ir.reg_args), copy(ir.reg_first), copy(ir.reg_last),
+           copy(ir.reg_dirty),
+           copy(ir.operands), copy(ir.results), map(copy, ir.region_lists), copy(ir.literals),
+           copy(ir.literal_ids), copy(ir.literal_mutable), copy(ir.bindings),
+           copy(ir.binding_ids),
+           copy_ext(ir.ext), nothing, Any[], Dict{Op, Dict{Region, Region}}(), 0, NO_OP, Any[])
+    return c
+end
+
+# Make `ir` hold what `c`, a copy of it that was edited, holds (its listeners stay).
+function transplant!(ir::IR, c::IR)
+    for f in fieldnames(IR)
+        f === :listeners && continue
+        setfield!(ir, f, getfield(c, f))
+    end
+    return ir
+end

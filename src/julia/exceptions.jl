@@ -1,0 +1,189 @@
+# Exception handling for the lifts: the Julia side. Julia's `enter` installs a handler and
+# `leave` removes handlers (the hooks of src/structurize/exceptions.jl); before a lift,
+# `prepare_handlers!` turns what the structural lift does not model into what it does:
+#
+# - each `phic` becomes a `cell_get` of a cell of its own, declared at the start of the
+#   function body (it executes once, as Julia keeps a phic's storage for the whole
+#   call), and each upsilon it names a `cell_set` of that cell where the upsilon was;
+# - a `pop_exception` that opens a block reached only through `leave`s of outer trys
+#   moves before those leaves, into the catch whose exception it pops. Julia leaves an
+#   enclosing try and then pops when a catch exits past it (`try; try ... catch;
+#   return x; end ... end`: `leave %outer`, then `pop_exception %inner`); the pop would
+#   follow the outer try, where the inner one does not precede it. A leave removes a
+#   handler and a pop restores the exception stack, so the two commute.
+
+installs_handler(info::JuliaInfo, ir::IR, term::Op) = ir.op_kind[term.id] == K_JL_ENTER
+
+# A `leave` names the enters whose handlers it removes; `nothing`, written out or as a
+# statement, stands for one the optimizer removed.
+function removes_handlers(info::JuliaInfo, ir::IR, op::Op)
+    ir.op_kind[op.id] == K_JL_LEAVE || return nothing
+    out = Op[]
+    for o in operands(ir, op)
+        if isliteral(o) && literal(ir, o) === nothing
+            continue
+        elseif isvalue(o)
+            d = ir.val_def[value(o).id]
+            if d > 0 && ir.op_kind[d] == K_JL_ENTER
+                push!(out, Op(d))
+                continue
+            elseif d > 0 && ir.op_kind[d] == K_JL_VALUE && is_nothing(ir, operands(ir, Op(d))[1])
+                continue
+            end
+        end
+        throw(LiftError(ir, :exceptions, "a leave names $(unpack(ir, o)), which is not an enter", op))
+    end
+    return out
+end
+
+is_nothing(ir::IR, o::Operand) = isliteral(o) && literal(ir, o) === nothing
+
+# The `try` takes the enter's statement type and call info.
+function adopt_handler!(info::JuliaInfo, ir::IR, from::Op, to::Op)
+    v = only(results(ir, from))
+    info.stmt_type[to] = something(info.lattice[v], ir.val_type[v.id])
+    info.info[to] = info.info[from]
+end
+
+"""
+    prepare_handlers!(ir, cfg)
+
+Bring the exception handling of `cfg` into the form the lifts take (see the top of
+src/julia/exceptions.jl). Throws a `LiftError` for what that form cannot express.
+"""
+function prepare_handlers!(ir::IR, cfg::Op)
+    check_handlers(ir, cfg)
+    phics, upsilons, named = phics_and_upsilons(ir, cfg)
+    drop_useindex!(ir)
+    hoist_pops_over_leaves!(ir, cfg)
+    phics_to_cells!(ir, cfg, phics, upsilons, named)
+end
+
+# The phics and upsilons of `cfg`, and the phic each upsilon feeds, checked: an upsilon
+# feeds one phic, and its own value is used by nothing.
+function phics_and_upsilons(ir::IR, cfg::Op)
+    phics = Op[]
+    upsilons = Op[]
+    for r in regions(ir, cfg), op in ops(ir, r)
+        k = ir.op_kind[op.id]
+        k == K_JL_PHIC && push!(phics, op)
+        k == K_JL_UPSILON && push!(upsilons, op)
+    end
+    named = Dict{Op, Op}()          # upsilon => its phic
+    for p in phics, o in operands(ir, p)
+        u = token(o)
+        haskey(named, u) &&
+            throw(LiftError(ir, :exceptions, "an upsilon feeds two phics", u))
+        named[u] = p
+    end
+    for u in upsilons
+        used_in(ir, cfg, only(results(ir, u))) &&
+            throw(LiftError(ir, :exceptions, "the value of an upsilon is used", u))
+    end
+    return phics, upsilons, named
+end
+
+function phics_to_cells!(ir::IR, cfg::Op, phics, upsilons, named)
+    info = julia_info(ir)
+    cells = Dict{Op, Value}()
+    for p in phics
+        v = only(results(ir, p))
+        T = ir.val_type[v.id]
+        cells[p] = value!(Builder(ir, before(cfg); loc = ir.op_loc[p.id]), K_CELL;
+                          type = Cell{T})
+        # the phic's value is read from the cell, keeping its id
+        g = new_op!(ir, K_CELL_GET, Any[cells[p]], NO_EDGES, Any[T], (;), 0,
+                    ir.op_loc[p.id], ir.op_flags[p.id])
+        link!(ir, g, before(p))
+        adopt_results!(ir, g, [v])
+        info.unused[g] = info.unused[p]
+        ir.op_nres[p.id] = 0
+        unlink!(ir, p)
+        kill!(ir, p)
+    end
+    for u in upsilons
+        v = only(results(ir, u))
+        p = get(named, u, nothing)
+        if p !== nothing
+            s = new_op!(ir, K_CELL_SET, Any[cells[p], operands(ir, u)...], NO_EDGES,
+                        NO_ANYS, (;), 0, ir.op_loc[u.id], ir.op_flags[u.id])
+            link!(ir, s, before(u))
+            info.stmt_type[s] = value_type_of(info, ir, v)
+        end
+        # an upsilon no phic names stores what nothing reads
+        unlink!(ir, u)
+        kill!(ir, u)
+    end
+end
+
+value_type_of(info::JuliaInfo, ir::IR, v::Value) = something(info.lattice[v], ir.val_type[v.id])
+
+# (see the top of this file) Each block that starts with `pop_exception`s of catches
+# deeper than the block itself (with `nothing` statements between them), and whose
+# predecessors all end in a `leave` and branch to it, gets those pops moved before the
+# leave in each predecessor (a copy in all but the first).
+function hoist_pops_over_leaves!(ir::IR, cfg::Op)
+    changed = true
+    while changed
+        changed = false
+        stacks = handler_stacks(ir, cfg)
+        enter_depth = Dict{Op, Int}()
+        preds = Dict{Region, Vector{Region}}()
+        handler_blocks = Set{Region}()
+        for (r, s) in stacks
+            t = terminator(ir, r)
+            t === nothing && continue
+            if ir.op_kind[t.id] == K_JL_ENTER
+                enter_depth[t] = length(s)
+                es = edges(ir, t)
+                length(es) == 2 && push!(handler_blocks, entry_region(target(ir, es[2])))
+            end
+            for e in block_edges(ir, cfg, r)
+                push!(get!(Vector{Region}, preds, entry_region(target(ir, e))), r)
+            end
+        end
+        for (P, s) in stacks
+            srcs = get(preds, P, Region[])
+            (isempty(srcs) || P in handler_blocks) && continue
+            depth = length(s)
+            pops = Op[]
+            for op in ops(ir, P)
+                k = ir.op_kind[op.id]
+                if k == K_JL_POP_EXCEPTION
+                    # (a prefix of them: two pops do not commute)
+                    h = token(only(operands(ir, op)))
+                    get(enter_depth, h, depth) > depth || break
+                    push!(pops, op)
+                elseif !(k == K_JL_VALUE && is_nothing(ir, operands(ir, op)[1]))
+                    break
+                end
+            end
+            isempty(pops) && continue
+            any(p -> any(v -> used_in(ir, cfg, v), results(ir, p)), pops) && continue
+            all(srcs) do src
+                t = terminator(ir, src)
+                t !== nothing && ir.op_kind[t.id] == K_BR || return false
+                l = prev_op(ir, t)
+                l !== nothing && ir.op_kind[l.id] == K_JL_LEAVE
+            end || continue
+            for (j, src) in enumerate(srcs)
+                leave = prev_op(ir, terminator(ir, src))
+                for p in pops
+                    if j == 1
+                        unlink!(ir, p)
+                        link!(ir, p, before(leave))
+                    else
+                        q = new_op!(ir, K_JL_POP_EXCEPTION, Any[only(operands(ir, p))],
+                                    NO_EDGES, Any[type(ir, v) for v in results(ir, p)], (;),
+                                    0, ir.op_loc[p.id], ir.op_flags[p.id])
+                        link!(ir, q, before(leave))
+                        info = julia_info(ir)
+                        info.unused[q] = info.unused[p]
+                        foreach((a, b) -> (info.lattice[b] = info.lattice[a]), results(ir, p), results(ir, q))
+                    end
+                end
+            end
+            changed = true
+        end
+    end
+end

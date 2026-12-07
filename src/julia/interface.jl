@@ -1,6 +1,6 @@
 # The entry points of the Julia layer.
 
-# The operations of Julia's exception handling, which the lifts do not structure yet.
+# The operations of Julia's exception handling in `:cfg` form.
 const EH_KINDS = (K_JL_ENTER, K_JL_LEAVE, K_JL_POP_EXCEPTION, K_JL_THE_EXCEPTION,
                   K_JL_UPSILON, K_JL_PHIC)
 
@@ -8,13 +8,15 @@ const EH_KINDS = (K_JL_ENTER, K_JL_LEAVE, K_JL_POP_EXCEPTION, K_JL_THE_EXCEPTION
     lift!(ir; profile=:exits, islands=:forbid, promote=profile === :single_exit)
         -> Union{LiftStats, Nothing}
 
-Lift imported IR (in `:cfg` form) to `profile`, `:exits` or `:single_exit`. With
-`islands=:allow`, exception handling and irreducible control flow are kept as one `cfg`
-island (returning `nothing`). Otherwise exception handling is a `LiftError`, and
-irreducible control flow is made reducible with multiplexers (counted in
-`LiftStats.muxes`), whose dispatch tests a discriminator: for `:exits` only such input
-gets one; `:single_exit` also routes multi-entry continuations and multi-exit loops
-through multiplexers. With `promote`, which only `:single_exit` takes, its loops then
+Lift imported IR (in `:cfg` form) to `profile`, `:exits` or `:single_exit`. Irreducible
+control flow is made reducible with multiplexers (counted in `LiftStats.muxes`), whose
+dispatch tests a discriminator: for `:exits` only such input gets one; `:single_exit`
+also routes multi-entry continuations, multi-exit loops and the exits of each try
+through multiplexers. Exception handling becomes `try`s and cells (see
+src/structurize/exceptions.jl and src/julia/exceptions.jl). With `islands=:allow`,
+irreducible control flow, and exception handling the lift cannot structure, are kept as
+one `cfg` island (returning `nothing`); otherwise they are a [`LiftError`](@ref), and
+`ir` is left as it was. With `promote`, which only `:single_exit` takes, its loops then
 become `scf.while` and `scf.for` where that is proved to do the same
 ([`promote_loops!`](@ref)).
 """
@@ -31,13 +33,31 @@ function lift!(ir::IR; profile::Symbol = :exits, islands::Symbol = :forbid,
     walk(ir, ROOT) do op
         eh === nothing && ir.op_kind[op.id] in EH_KINDS && (eh = op)
     end
-    if eh !== nothing
-        islands === :allow && return nothing
-        throw(LiftError(ir, :exceptions, "exception handling is not lifted yet", eh))
-    end
     a = CFGAnalysis(ir, cfg)
-    check_terminators(ir, a)
+    check_terminators(ir, a; handlers = true)
     !a.reducible && islands === :allow && return nothing
+    if eh !== nothing
+        if profile === :exits
+            islands === :allow && return nothing
+            throw(LiftError(ir, :exceptions, "exception handling is not lifted to :exits yet", eh))
+        end
+        # on a copy, so that a shape the lift cannot structure leaves `ir` as it was
+        # (and with `islands = :allow` one `cfg` island)
+        work = copy_ir(ir)
+        st = try
+            prepare_handlers!(work, cfg)
+            st = lift_single!(work, cfg)
+            check_pops(work)
+            promote && ((st.whiles, st.fors) = promote_loops!(work))
+            st
+        catch err
+            err isa LiftError && err.reason === :exceptions && islands === :allow || rethrow()
+            return nothing
+        end
+        transplant!(ir, work)
+        notify!(ir, :restructured, NO_OP)
+        return st
+    end
     if profile === :single_exit
         st = lift_single!(ir, cfg)
         promote && ((st.whiles, st.fors) = promote_loops!(ir))
@@ -75,9 +95,11 @@ Import `code` and bring it to `profile`, verifying the result:
 - `:cfg`: the imported form, one `cfg` operation with a block per basic block.
 
 Irreducible control flow is made reducible first, with multiplexers that dispatch on a
-discriminator. Exception handling cannot be lifted yet: it is a [`LiftError`](@ref).
-With `islands=:allow`, a function with either stays one unstructured `cfg` island
-instead.
+discriminator. Exception handling becomes `try`s, whose handlers read what crosses into
+them from cells, under `:single_exit`; under `:exits` it cannot be lifted yet. Exception
+handling the lift cannot structure is a [`LiftError`](@ref). With `islands=:allow`, a
+function with irreducible control flow, or with exception handling that is not lifted,
+stays one unstructured `cfg` island instead.
 """
 function structurize(code::CC.IRCode; profile::Symbol = :exits, islands::Symbol = :forbid,
                      promote::Bool = profile === :single_exit)
@@ -100,4 +122,14 @@ function code_structured(@nospecialize(f), @nospecialize(argtypes = Tuple);
                          promote::Bool = profile === :single_exit, kwargs...)
     return Pair{IR, Any}[structurize(code; profile, islands, promote) => rt
                          for (code, rt) in Base.code_ircode(f, argtypes; kwargs...)]
+end
+
+# Every `pop_exception` where Julia keeps the state it restores (see `check_pop_exception`).
+function check_pops(ir::IR)
+    walk(ir) do op
+        ir.op_kind[op.id] == K_JL_POP_EXCEPTION || return
+        isempty(check_pop_exception(ir, op)) ||
+            throw(LiftError(ir, :exceptions, "a pop_exception ends up where the state it " *
+                                             "restores is not kept", op))
+    end
 end

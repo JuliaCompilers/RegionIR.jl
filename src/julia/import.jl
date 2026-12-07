@@ -433,3 +433,11 @@ function import_expr!(st::Importer, b::Builder, e::Expr, @nospecialize(W), flags
     end
     return emit!(b, codec.kind, ops, Any[W]; flags)
 end
+
+# A copy for `copy_ir`: the side tables are the copy's own (the import's statement map,
+# which nothing changes, is shared).
+copy_ext(info::JuliaInfo) =
+    JuliaInfo(copy(info.argtypes), copy(info.sptypes), copy(info.meta), info.debuginfo,
+              info.valid_worlds, copy(info.lattice), copy(info.info), copy(info.stmt_type),
+              copy(info.goto), copy(info.arg_flags), copy(info.arg_loc), copy(info.unused),
+              copy(info.arg_unused), info.forgotten, info.origins)

@@ -128,21 +128,56 @@ function block_dominates(ir::IR, cfg::Op, a::Region, b::Region)
     end
 end
 
-# Whether `op` is inside the handler of `t` or after `t` (`t` precedes, in its region,
-# the operation that holds `op`).
+# Whether `op` is inside the handler of `t`, or runs only after `t` ran: `t` comes
+# first in the innermost region that holds both, and from `t` out to there it is
+# nested only in loops and blocks, each region of which nothing before it leaves (a
+# `continue` back into it aside). That is dominance in the exported code.
 function pops_after(ir::IR, t::Op, op::Op)
     h = regions(ir, t)[2]
-    T = ir.op_parent[t.id]
-    anchor = op
-    r = ir.op_parent[op.id]
-    while true
-        r == h && return true
-        r == T && return order(ir, t) < order(ir, anchor)
+    encloses(ir, h, ir.op_parent[op.id]) && return true
+    x = t
+    r = ir.op_parent[t.id]
+    while !encloses(ir, r, ir.op_parent[op.id])
+        before_leaves(ir, r, x) && return false
         o = owner(ir, r)
         o === nothing && return false
-        anchor = o
+        ir.op_kind[o.id] in (K_LOOP, K_BLOCK) || return false
+        x = o
         r = ir.op_parent[o.id]
     end
+    a = op
+    while ir.op_parent[a.id] != r
+        a = owner(ir, ir.op_parent[a.id])
+    end
+    return a != x && order(ir, x) < order(ir, a)
+end
+
+# Whether an operation before `x` in region `r` can leave `r`.
+function before_leaves(ir::IR, r::Region, x::Op)
+    for y in ops(ir, r)
+        y == x && return false
+        leaves_region(ir, r, y) && return true
+    end
+    return false
+end
+
+# Whether `y`, in region `r`, or a terminator inside it transfers out of `r`, other than
+# by a `continue` into `r`.
+function leaves_region(ir::IR, r::Region, y::Op)
+    out = false
+    function check(z)
+        isterminator(ir.op_kind[z.id]) && isexplicit(ir, z) || return
+        for e in edges(ir, z)
+            tg = target(ir, e)
+            inside = isentry(tg) ? encloses(ir, r, entry_region(tg)) :
+                     iscompletion(tg) ? encloses(ir, r, ir.op_parent[completed_op(tg).id]) :
+                     false
+            inside || (out = true)
+        end
+    end
+    check(y)
+    foreach(sub -> walk(check, ir, sub), regions(ir, y))
+    return out
 end
 
 const K_JL_POP_EXCEPTION = register_kind!(:julia, :pop_exception;

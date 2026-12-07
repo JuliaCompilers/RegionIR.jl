@@ -100,8 +100,8 @@ const LEGACY_TESTS = joinpath(@__DIR__, "..", "legacy", "test")
 
 @testset "IRStructurizer 0.8 suite, with RegionIR round trips" verbose=true begin
     for file in ("interface.jl", "structurize.jl", "multiplex.jl", "ir.jl",
-                 "unstructurize.jl", "julialowering_cases.jl", "exceptions.jl",
-                 "julialowering_exceptions.jl", "debuginfo.jl", "regression.jl")
+                 "unstructurize.jl", "julialowering_cases.jl", "debuginfo.jl",
+                 "regression.jl")
         include(joinpath(LEGACY_TESTS, file))
     end
 end

@@ -20,6 +20,8 @@ include("setup.jl")
     include("profiles.jl")
     include("extract.jl")
     include("tryop.jl")
+    include("exceptions.jl")
+    include("julialowering_exceptions.jl")
 end
 
 # a module of its own: the legacy files define globals and redefine names
