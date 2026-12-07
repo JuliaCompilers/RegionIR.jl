@@ -42,6 +42,19 @@ function add!(b::Builder, k::Kind, @nospecialize(operands...);
     return advance!(b, op)
 end
 
+# `add!` with its arguments collected already (see `anyvec`), for the importer and the
+# lifts, which create many operations of many shapes: nothing is splatted or collected
+# again.
+function emit!(b::Builder, k::Kind, operands::Vector{Any} = NO_ANYS,
+               types::Vector{Any} = NO_ANYS;
+               edges::Vector{EdgeSpec} = NO_EDGES, attributes::NamedTuple = (;),
+               regions::Int = 0, region_args::Vector{Vector{Any}} = NO_REGION_ARGS,
+               loc::Loc = b.loc, flags::Union{Nothing, UInt32} = nothing)
+    op = create!(b.ir, b.pos, k, operands, types, edges, attributes, regions, region_args,
+                 loc, flags, false)
+    return advance!(b, op)
+end
+
 """
     value!(b, kind, operands...; type=Any, kwargs...) -> Value
 
