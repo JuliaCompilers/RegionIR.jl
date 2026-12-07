@@ -54,6 +54,17 @@ mutable struct IR
 
     # data of the layer that built this IR (the Julia layer keeps its tables here)
     ext::Any
+
+    # editing: the use index (built on the first query), the listeners, the dominators of
+    # each cfg's blocks as the edit checks computed them, and for `build!`: how deeply it
+    # is nested, the innermost operation it is filling, and the edit events held back
+    # until the outermost one is sealed
+    useindex::Any
+    listeners::Vector{Any}
+    domcache::Dict{Op, Dict{Region, Region}}
+    sealing::Int
+    building::Op
+    pending::Vector{Any}
 end
 
 """
@@ -70,7 +81,7 @@ function IR(argtypes::AbstractVector = Any[]; ext = nothing)
             Op[], Vector{Value}[], Int32[], Int32[], Bool[],
             Operand[], Value[], Vector{Region}[], Any[], IdDict{Any, Int32}(),
             GlobalRef[], Dict{GlobalRef, Int32}(),
-            ext)
+            ext, nothing, Any[], Dict{Op, Dict{Region, Region}}(), 0, NO_OP, Any[])
     root = new_region!(ir, NO_OP)
     @assert root == ROOT
     for T in argtypes

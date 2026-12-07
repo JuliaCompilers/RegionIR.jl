@@ -34,22 +34,10 @@ arguments, for explicit terminators. `regions` is the number of regions it owns 
 function add!(b::Builder, k::Kind, operands...;
               types = (), attributes::NamedTuple = (;), edges = (), regions::Integer = 0,
               region_args = (), loc::Loc = b.loc, flags = nothing)
-    ir = b.ir
-    resolve(ir, b.pos)          # throws before anything is created if `pos` is stale
-    length(region_args) in (0, regions) ||
-        throw(ArgumentError("$k: `region_args` must list the arguments of every region"))
-    rargs = Vector{Any}[collect(Any, Ts) for Ts in region_args]
-    op = new_op!(ir, k, collect(Any, operands), collect(Any, edges), collect(Any, types);
-                 attributes, regions, loc, flags)
-    # `regions` is the keyword here, hence the qualified call
-    if !isempty(rargs)
-        for (r, Ts) in zip(RegionIR.regions(ir, op), rargs)
-            for T in Ts
-                add_region_arg!(ir, r, T)
-            end
-        end
-    end
-    link!(ir, op, b.pos)
+    # the builder may hold regions that are not complete yet, so it does not check
+    # visibility; `verify` does once the IR is built
+    op = create!(b.ir, b.pos, k, operands; types, attributes, edges, regions, region_args,
+                 loc, flags, check = false)
     return advance!(b, op)
 end
 
@@ -71,6 +59,55 @@ A builder at the end of each region of `op`, with `b`'s default location.
 """
 region_builders(b::Builder, op::Op) =
     [Builder(b.ir, at_end(r); loc = b.loc) for r in regions(b.ir, op)]
+
+"""
+    build!(fill, b, kind, operands...; kwargs...) -> Op
+
+Insert an operation that owns regions, as [`add!`](@ref) does, and call `fill(op)` to
+fill its regions (through [`region_builders`](@ref)); the do-block helpers
+([`if!`](@ref), [`loop!`](@ref), ...) are built on it. The operation is sealed when `fill`
+returns: each region must end in a terminator, and the outermost operation built this
+way is verified with everything in it (with `CHECK_EDITS` set). While `fill` runs,
+builders may only add inside `op`, the IR's other editing primitives refuse, and
+listeners hear nothing until the outermost operation is sealed. If `fill` throws or the
+operation does not verify, it is removed with everything in it, nothing is announced,
+and the error is rethrown.
+"""
+function build!(fill, b::Builder, k::Kind, operands...; kwargs...)
+    ir = b.ir
+    pos0 = b.pos
+    check_placement(ir, k, pos0)
+    outer = ir.building
+    ir.sealing += 1
+    op = NO_OP
+    done = false
+    try
+        op = add!(b, k, operands...; kwargs...)
+        ir.building = op
+        fill(op)
+        check_sealed(ir, op)
+        if ir.sealing == 1 && CHECK_EDITS[]
+            v = Verifier(ir, VerifierIssue[], ir.domcache)
+            verify_op!(v, op)
+            isempty(v.issues) || throw(VerifierError(v.issues, ir))
+        end
+        done = true
+        return op
+    finally
+        ir.sealing -= 1
+        ir.building = outer
+        if !done && op != NO_OP
+            discard!(ir, op)
+            b.pos = pos0
+        end
+        if ir.sealing == 0
+            # (an inner operation that failed, and whose error `fill` caught, is gone)
+            evs = EditEvent[ev for ev in ir.pending if ev.kind !== :inserted || isalive(ir, ev.op)]
+            empty!(ir.pending)
+            done && notify!(ir, evs)
+        end
+    end
+end
 
 # Whether each region of `op` ends in a terminator; the helpers that take a do-block
 # check this so that a forgotten terminator shows up where the region was built.
