@@ -1,8 +1,9 @@
 # The `scf` dialect: counted and condition loops, registered through the same
 # region-owner interface a dialect of another package would use (PLAN §3.5).
 #
-# Neither loop can be left early: nothing inside may `break` to it or `continue` it.
-# Its body runs to the end and yields, and the loop decides whether it runs again.
+# Neither loop can be left early: nothing inside may `break` to it or out of it,
+# `continue` it or an enclosing loop, or `return`. Its body runs to the end and yields,
+# and the loop decides whether it runs again.
 
 push!(BUILTIN_DIALECTS, :scf)
 
@@ -13,6 +14,33 @@ function breaks_to(ir::IR, op::Op)
         walk(ir, r) do inner
             isterminator(ir.op_kind[inner.id]) && isexplicit(ir, inner) || return
             any(e -> target(ir, e) == completion(op), edges(ir, inner)) && push!(found, inner)
+        end
+    end
+    return found
+end
+
+# Explicit terminators anywhere inside `op` that leave it: whose edges go to the function
+# exit, or to a target of `op` itself or of an operation outside it (the transfers
+# between the operations nested in it are theirs).
+function leaves(ir::IR, op::Op)
+    function inside(t::Target)
+        isexit(t) && return false
+        # a target that does not exist is the structural verifier's to report
+        if iscompletion(t)
+            o = completed_op(t)
+            isalive(ir, o) || return true
+        else
+            isalive(ir, entry_region(t)) || return true
+            o = owner(ir, entry_region(t))
+        end
+        o === nothing && return false
+        return o != op && any(r -> encloses(ir, r, ir.op_parent[o.id]), regions(ir, op))
+    end
+    found = Op[]
+    for r in regions(ir, op)
+        walk(ir, r) do inner
+            isterminator(ir.op_kind[inner.id]) && isexplicit(ir, inner) || return
+            all(e -> inside(target(ir, e)), edges(ir, inner)) || push!(found, inner)
         end
     end
     return found
@@ -76,7 +104,9 @@ function check_scf_for(ir::IR, op::Op)
             end
         end
     end
-    isempty(breaks_to(ir, op)) || push!(problems, "a terminator inside breaks out of it")
+    for t in leaves(ir, op)
+        push!(problems, "$(ir.op_kind[t.id]) $t inside leaves it")
+    end
     return problems
 end
 
@@ -100,7 +130,9 @@ function check_scf_while(ir::IR, op::Op)
     before, after = regions(ir, op)
     problems = region_ends(ir, before, K_SCF_CONDITION, "its before region")
     append!(problems, region_ends(ir, after, K_YIELD, "its after region"))
-    isempty(breaks_to(ir, op)) || push!(problems, "a terminator inside breaks out of it")
+    for t in leaves(ir, op)
+        push!(problems, "$(ir.op_kind[t.id]) $t inside leaves it")
+    end
     return problems
 end
 

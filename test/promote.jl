@@ -597,6 +597,36 @@ end
     end
 end
 
+@testset "a loop left by a return stays a loop" begin
+    # `while i < n` whose body returns from inside an `if` (not single-exit output, but
+    # IR promote_loops! may be given): neither an scf.while nor an scf.for may be left so
+    ir = IR([Any, Int])
+    n = arguments(ir, ROOT)[2]
+    b = Builder(ir)
+    lp = add!(b, K_LOOP, Literal(0); types = (Int,), regions = 1, region_args = ((Int,),))
+    body = only(regions(ir, lp))
+    i, = arguments(ir, body)
+    bb = Builder(ir, body)
+    big = value!(bb, K_JL_CALL, Literal(Core.Intrinsics.slt_int), Literal(5), i; type = Bool)
+    early = add!(bb, K_IF, big; regions = 2)
+    return!(Builder(ir, regions(ir, early)[1]), Literal(-1))
+    yield!(Builder(ir, regions(ir, early)[2]))
+    c = value!(bb, K_JL_CALL, Literal(Core.Intrinsics.slt_int), i, n; type = Bool)
+    test = add!(bb, K_IF, c; regions = 2)
+    sb = Builder(ir, regions(ir, test)[1])
+    i1 = value!(sb, K_JL_CALL, Literal(Core.Intrinsics.add_int), i, Literal(1); type = Int)
+    add!(sb, K_CONTINUE; edges = ((entry(body), Any[i1]),))
+    add!(Builder(ir, regions(ir, test)[2]), K_BREAK; edges = ((completion(lp), Any[i]),))
+    add!(bb, K_UNREACHABLE)
+    return!(b, only(results(ir, lp)))
+    ir.ext = fresh_info(Any[Tuple{}, Int])
+    @test isempty(verify(ir; throw = false))
+    @test promote_loops!(ir) == (whiles = 0, fors = 0)
+    @test isempty(verify(ir; throw = false))
+    oc = rt_lower(CC.IRCode(ir))
+    @test oc(3) == 3 && oc(10) == -1
+end
+
 @testset "options" begin
     f(n) = (s = 0; for i in 1:n; s += i; end; s)
     code, _ = only(Base.code_ircode(f, Tuple{Int}))

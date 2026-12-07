@@ -296,8 +296,8 @@ function adopt_results_at!(ir::IR, op::Op, pos, vals)
 end
 
 # The end of loop `lp`'s body when it is `if %c {...; continue} {...; break}; unreachable`
-# (either polarity) and nothing else in the body continues or leaves it: the `if`, its
-# arm that continues and its arm that breaks.
+# (either polarity) and nothing else in the body continues it, leaves it or returns: the
+# `if`, its arm that continues and its arm that breaks.
 function loop_tail(ir::IR, lp::Op)
     body = only(regions(ir, lp))
     t = terminator(ir, body)
@@ -315,15 +315,8 @@ function loop_tail(ir::IR, lp::Op)
     target(ir, only(edges(ir, terminator(ir, stay)))) == entry(body) || return nothing
     target(ir, only(edges(ir, terminator(ir, leave)))) == completion(lp) || return nothing
     first_op(ir, leave) == terminator(ir, leave) || return nothing
-    n = 0
-    walk(ir, body) do op
-        isterminator(ir.op_kind[op.id]) && isexplicit(ir, op) || return
-        for e in edges(ir, op)
-            tg = target(ir, e)
-            (tg == entry(body) || tg == completion(lp)) && (n += 1)
-        end
-    end
-    n == 2 || return nothing
+    # nothing else leaves the body: no other transfer to the loop, out of it, or `return`
+    issetequal(leaves(ir, lp), (terminator(ir, stay), terminator(ir, leave))) || return nothing
     return (; disp, stay, leave, stay_first = k == 1)
 end
 

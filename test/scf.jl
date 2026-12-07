@@ -189,7 +189,7 @@ end
     RegionIR.kill!(ir, y)
     bb = Builder(ir, body)
     break!(bb, fo, Literal(0), Literal(1))
-    @test any(contains("breaks out of it"), scf_problems(ir))
+    @test any(m -> contains(m, "core.break") && contains(m, "leaves it"), scf_problems(ir))
     @test any(contains("ends in core.break"), scf_problems(ir))
     ir = counted_ir(1, 10, 0; inclusive = false)
     @test any(contains("step 0 is not positive"), scf_problems(ir))
@@ -208,6 +208,75 @@ end
     @test any(contains("wraps"), scf_problems(counted_ir(Int8(126), Int8(127), Int8(2); inclusive = false)))
     @test isempty(scf_problems(counted_ir(Int8(123), Int8(127), Int8(2); inclusive = false)))
     @test any(contains("not a fixed-width integer"), scf_problems(counted_ir(1.0, 3.0, 1.0; inclusive = true)))
+end
+
+@testset "no way out of an scf loop's body" begin
+    # an outer loop around an scf loop whose body holds, in an `if` arm, a `return`, a
+    # `break` out of the outer loop or a `continue` of it
+    function escaping(k, how)
+        ir = IR([Any, Bool])
+        c = arguments(ir, ROOT)[2]
+        b = Builder(ir)
+        outer = add!(b, K_LOOP; regions = 1, region_args = ((),))
+        obody = only(regions(ir, outer))
+        ob = Builder(ir, obody)
+        if k == K_SCF_FOR
+            sc = add!(ob, K_SCF_FOR, Literal(1), Literal(3), Literal(1); regions = 1,
+                      region_args = ((Int,),), attributes = (; inclusive = true))
+            r = only(regions(ir, sc))
+        else
+            sc = add!(ob, K_SCF_WHILE; regions = 2, region_args = ((), ()))
+            add!(Builder(ir, regions(ir, sc)[1]), K_SCF_CONDITION, c)
+            r = regions(ir, sc)[2]
+        end
+        rb = Builder(ir, r)
+        iff = add!(rb, K_IF, c; regions = 2)
+        xb = Builder(ir, regions(ir, iff)[1])
+        how === :return ? return!(xb, Literal(1)) :
+        how === :break ? add!(xb, K_BREAK; edges = ((completion(outer), Any[]),)) :
+                         add!(xb, K_CONTINUE; edges = ((entry(obody), Any[]),))
+        yield!(Builder(ir, regions(ir, iff)[2]))
+        yield!(rb)
+        add!(ob, K_BREAK; edges = ((completion(outer), Any[]),))
+        return!(b, Literal(0))
+        return ir
+    end
+    for k in (K_SCF_FOR, K_SCF_WHILE), how in (:return, :break, :continue)
+        msgs = scf_problems(escaping(k, how))
+        @test any(contains("leaves it"), msgs)
+    end
+    # a target that does not exist is reported by the structural verifier, not a crash
+    for t in (entry(RegionIR.Region(9999)), completion(RegionIR.Op(9999)))
+        ir = IR([Any, Bool])
+        c = arguments(ir, ROOT)[2]
+        b = Builder(ir)
+        fo = add!(b, K_SCF_FOR, Literal(1), Literal(3), Literal(1); regions = 1,
+                  region_args = ((Int,),), attributes = (; inclusive = true))
+        fb = Builder(ir, only(regions(ir, fo)))
+        iff = add!(fb, K_IF, c; regions = 2)
+        add!(Builder(ir, regions(ir, iff)[1]), RegionIR.iscompletion(t) ? K_BREAK : K_CONTINUE;
+             edges = ((t, Any[]),))
+        yield!(Builder(ir, regions(ir, iff)[2]))
+        yield!(fb)
+        return!(b, Literal(0))
+        @test !isempty(scf_problems(ir))
+    end
+    # transfers between what is nested in the body are its own
+    ir = IR([Any, Bool])
+    c = arguments(ir, ROOT)[2]
+    b = Builder(ir)
+    fo = add!(b, K_SCF_FOR, Literal(1), Literal(3), Literal(1); regions = 1,
+              region_args = ((Int,),), attributes = (; inclusive = true))
+    fb = Builder(ir, only(regions(ir, fo)))
+    inner = add!(fb, K_LOOP; regions = 1, region_args = ((),))
+    ib = Builder(ir, only(regions(ir, inner)))
+    iff = add!(ib, K_IF, c; regions = 2)
+    add!(Builder(ir, regions(ir, iff)[1]), K_BREAK; edges = ((completion(inner), Any[]),))
+    yield!(Builder(ir, regions(ir, iff)[2]))
+    add!(ib, K_CONTINUE; edges = ((entry(only(regions(ir, inner))), Any[]),))
+    yield!(fb)
+    return!(b, Literal(0))
+    @test isempty(scf_problems(ir))
 end
 
 @testset "export asks for expansion" begin
