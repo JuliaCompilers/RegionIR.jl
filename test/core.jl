@@ -893,6 +893,16 @@ end
     @test sort!(collect(m); by = first) == [Op(5) => 3, Op(200) => 4]
     delete!(m, Op(5))
     @test m[Op(5)] == -1 && length(m) == 1
+    # the handle of nothing is never stored
+    @test m[RegionIR.NO_OP] == -1 && get(m, RegionIR.NO_OP, 0) == 0
+    @test !haskey(m, RegionIR.NO_OP) && !haskey(RegionIR.OpMap{Int}(0), RegionIR.NO_OP)
+    @test delete!(m, RegionIR.NO_OP) === m
+    @test_throws ArgumentError m[RegionIR.NO_OP] = 1
+    # a copy keeps the default and is independent
+    c = copy(m)
+    @test c isa RegionIR.OpMap{Int} && c[Op(99)] == -1 && c[Op(200)] == 4
+    c[Op(200)] = 5
+    @test m[Op(200)] == 4
 end
 
 @testset "a terminator's edges may carry its own results" begin unchecked() do
