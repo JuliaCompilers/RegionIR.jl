@@ -4,7 +4,7 @@
 using RegionIR: IR, ROOT, Literal, Builder, add!, value!, yield!, return!, break!,
                 regions, arguments, results, operands, terminator, ops, verify, kind,
                 completion, entry, expand_loops!, K_SCF_FOR, K_SCF_WHILE, K_SCF_CONDITION,
-                K_IF, K_LOOP, K_BREAK, K_CONTINUE, K_YIELD, K_JL_CALL, K_RETURN
+                K_IF, K_LOOP, K_BLOCK, K_BREAK, K_CONTINUE, K_YIELD, K_JL_CALL, K_RETURN
 
 scf_problems(ir) = [i.message for i in verify(ir; throw = false)]
 
@@ -347,6 +347,66 @@ end
     @test_throws "fixed-width" RegionIR.settype!(ir, iv, Union{})
     @test RegionIR.type(ir, iv) == Int
     @test isempty(scf_problems(ir))
+end
+
+@testset "natural loops" begin
+    # everything in their regions repeats
+    ir = counted_ir(1, 10, 1; inclusive = true)
+    fo = first(ops(ir, ROOT))
+    @test RegionIR.natural_loop(ir, fo) == Set(ops(ir, only(regions(ir, fo))))
+    ir, wh = while_ir()
+    before, after = regions(ir, wh)
+    @test RegionIR.natural_loop(ir, wh) == Set([ops(ir, before)...; ops(ir, after)...])
+    # what control cannot re-enter is not a loop
+    @test_throws ArgumentError RegionIR.natural_loop(ir, last(collect(ops(ir, ROOT))))
+    # nor is a cfg, whose blocks branch to each other, even in a cycle
+    ir = IR([Any, Bool])
+    c = arguments(ir, ROOT)[2]
+    b = Builder(ir)
+    cfg = RegionIR.cfg!(b, [Type[], Type[], Type[]]) do (b1, b2, b3), cfg
+        _, r2, r3 = regions(ir, cfg)
+        RegionIR.br!(b1, r2)
+        RegionIR.condbr!(b2, c, r2 => (), r3 => ())
+        yield!(b3)
+    end
+    return!(b, Literal(0))
+    @test isempty(scf_problems(ir))
+    @test_throws ArgumentError RegionIR.natural_loop(ir, cfg)
+    # nor are regions that run one after the other
+    seq = RegionIR.register_kind!(:ext, :seq; regions = 2, owner = RegionIR.RegionOwner(
+        entry_successors = (ir, op) -> [entry(regions(ir, op)[1])],
+        region_successors = (ir, op, r) -> r == regions(ir, op)[1] ?
+                                           [entry(regions(ir, op)[2])] : [completion(op)]))
+    ir = IR([Any])
+    b = Builder(ir)
+    sq = add!(b, seq; regions = 2)
+    foreach(r -> yield!(Builder(ir, r)), regions(ir, sq))
+    return!(b, Literal(0))
+    @test isempty(scf_problems(ir))
+    @test_throws ArgumentError RegionIR.natural_loop(ir, sq)
+    # what runs once before the cycle is not in it
+    lp3 = RegionIR.register_kind!(:ext, :setup_loop; regions = 3, owner = RegionIR.RegionOwner(
+        entry_successors = (ir, op) -> [entry(regions(ir, op)[1])],
+        region_successors = (ir, op, r) -> begin
+            s, a, b = regions(ir, op)
+            r == s ? [entry(a)] : r == a ? [entry(b)] : [entry(a), completion(op)]
+        end))
+    ir = IR([Any])
+    b = Builder(ir)
+    sl = add!(b, lp3; regions = 3)
+    foreach(r -> yield!(Builder(ir, r)), regions(ir, sl))
+    return!(b, Literal(0))
+    @test isempty(scf_problems(ir))
+    s, a, b2 = regions(ir, sl)
+    @test RegionIR.natural_loop(ir, sl) == Set([terminator(ir, a), terminator(ir, b2)])
+    # a loop whose body never gets back to its yield repeats nothing
+    ir = counted_ir(1, 10, 1; inclusive = true)
+    fo = first(ops(ir, ROOT))
+    body = only(regions(ir, fo))
+    blk = add!(Builder(ir, RegionIR.before(terminator(ir, body))), K_BLOCK; regions = 1)
+    add!(Builder(ir, only(regions(ir, blk))), RegionIR.K_UNREACHABLE)
+    @test isempty(scf_problems(ir))
+    @test isempty(RegionIR.natural_loop(ir, fo))
 end
 
 @testset "a loop a token names is not rewritten" begin
