@@ -416,7 +416,8 @@ function verify_explicit!(v::Verifier, term::Op, ki::KindInfo)
                  any(r -> encloses(ir, r, r0), regions(ir, Op(t.id)))
             ok || (issue!(v, term, "edge $(e.k) must complete an enclosing operation, not $t"); continue)
         elseif class == EDGE_EXIT
-            isexit(t) || (issue!(v, term, "edge $(e.k) must target the function exit, not $t"); continue)
+            t == function_exit ||
+                (issue!(v, term, "edge $(e.k) must target the function exit, not $t"); continue)
         end
         check_arity!(v, e, t)
     end

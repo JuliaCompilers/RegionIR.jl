@@ -114,7 +114,7 @@ const KIND_BY_NAME = Dict{Tuple{Symbol, Symbol}, Kind}()
 # The dialects registered at load time by this package; their kind numbers are fixed.
 const BUILTIN_DIALECTS = Set{Symbol}()
 
-kindinfo(k::Kind) = @inbounds KINDS[k.id]
+kindinfo(k::Kind) = KINDS[k.id]
 dialect(k::Kind) = kindinfo(k).dialect
 kindname(k::Kind) = kindinfo(k).name
 

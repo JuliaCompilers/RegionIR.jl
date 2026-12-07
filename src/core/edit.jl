@@ -123,6 +123,19 @@ function check_alive(ir::IR, words, dies = _ -> false)
     end
 end
 
+# A target must exist: the entry of a region, the completion of an operation, or the
+# function exit.
+function check_target(ir::IR, t::Target)
+    if isentry(t)
+        isalive(ir, Region(t.id)) ||
+            edit_error("$t: region ^$(t.id) does not exist or was erased")
+    elseif iscompletion(t)
+        isalive(ir, Op(t.id)) || edit_error("$t: $(Op(t.id)) does not exist or was erased")
+    else
+        t == function_exit || edit_error("$t is not a target")
+    end
+end
+
 # After a tentative change, run `check(v)` with a verifier; if it reports problems, or an
 # owner's callback throws, `undo()` the change and refuse.
 function checked(check, undo, ir::IR, what)
@@ -411,7 +424,8 @@ function operand_for(ir::IR, u::Use, @nospecialize(x))
     op = u.op
     checkop(ir, op)
     check_idle(ir)
-    1 <= u.index <= ir.op_nopnd[op.id] || throw(BoundsError(all_operands(ir, op), u.index))
+    1 <= u.index <= ir.op_nopnd[op.id] ||
+        edit_error("$op has $(ir.op_nopnd[op.id]) operands, not $(u.index)")
     o = encode!(ir, x)
     if u.index <= ir.op_nown[op.id]
         check_role(kindinfo(ir.op_kind[op.id]), u.index, o)
@@ -503,6 +517,7 @@ function replace_uses!(ir::IR, pairs::Pair...)
     for (v, _) in pairs
         v isa Value || edit_error("replace_uses! takes value => replacement pairs")
         v in vs && edit_error("$v is replaced twice")
+        isalive(ir, v) || edit_error("$v does not exist or was erased")
         push!(vs, v)
     end
     todo = Tuple{Use, Operand}[(u, operand_for(ir, u, x)) for (v, x) in pairs for u in uses(ir, v)]
@@ -645,6 +660,7 @@ Replace the terminator of region `r`; see [`replace!`](@ref).
 """
 function replace_terminator!(ir::IR, r::Region, k::Kind, @nospecialize(operands...);
                              kwargs...)
+    isalive(ir, r) || edit_error("region $r does not exist or was erased")
     t = terminator(ir, r)
     t === nothing && edit_error("region $r has no terminator")
     return replace!(ir, t, k, operands...; kwargs...)
@@ -663,7 +679,9 @@ function redirect!(ir::IR, e::Edge, t::Target, args)
     checkop(ir, op)
     check_idle(ir)
     isexplicit(ir, op) || edit_error("only an explicit terminator's edges can be redirected")
-    1 <= e.k <= ir.op_nedges[op.id] || throw(BoundsError(edges(ir, op), e.k))
+    1 <= e.k <= ir.op_nedges[op.id] ||
+        edit_error("$op has $(ir.op_nedges[op.id]) edges, not $(e.k)")
+    check_target(ir, t)
     want = length(signature(ir, t))
     length(args) == want || edit_error("$t takes $want arguments, got $(length(args))")
     newargs = Operand[encode!(ir, x) for x in args]
@@ -784,6 +802,7 @@ be used.
 """
 function add_input!(ir::IR, t::Target, @nospecialize(T); value)
     check_idle(ir)
+    check_target(ir, t)
     isexit(t) && edit_error("the function exit has no slots")
     incs = incoming(ir, t)
     check_signature_editable(ir, incs, t, :grow_entry)
@@ -844,6 +863,10 @@ incoming transfer. Refused, changing nothing, while the value the slot binds is 
 function remove_input!(ir::IR, s::Slot)
     check_idle(ir)
     t = s.target
+    check_target(ir, t)
+    isexit(t) && edit_error("the function exit has no slots")
+    n = length(signature(ir, t))
+    1 <= s.k <= n || edit_error("$t has $n slots, not $(s.k)")
     v = binding(ir, s)
     nuses(ir, v) == 0 || edit_error("$v is still used")
     incs = incoming(ir, t)

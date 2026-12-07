@@ -501,6 +501,48 @@ end
     @test well_formed(ir)
 end
 
+@testset "handles that name nothing are refused" begin
+    ir, s = sample()
+    uses(ir, s.x)
+    ret = terminator(ir, ROOT)
+    body = only(regions(ir, s.lp))
+    gone = RegionIR.insert!(ir, before(s.ifop), K_TEST_ADD, s.x, s.x; types = (Int,))
+    erase!(ir, gone)
+    @test refused(() -> add_input!(ir, completion(gone), Int; value = _ -> s.x), ir)
+    @test refused(() -> add_input!(ir, entry(Region(Int32(999))), Int; value = _ -> s.x), ir)
+    @test refused(() -> remove_input!(ir, Slot(entry(ROOT), 7)), ir)
+    @test refused(() -> remove_input!(ir, Slot(RegionIR.function_exit, 1)), ir)
+    @test refused(() -> replace_uses!(ir, Value(Int32(999)) => s.x), ir)
+    @test refused(() -> replace_uses!(ir, Value(Int32(0)) => s.x), ir)
+    @test refused(() -> replace_uses!(ir, only(results(ir, gone)) => s.x), ir)
+    @test refused(() -> setoperand!(ir, Use(ret, 5), s.x), ir)
+    # a loop replaced together with its body
+    replace!(ir, s.lp, K_TEST_ADD, s.z, s.z)
+    @test refused(() -> add_input!(ir, entry(body), Int; value = _ -> s.x), ir)
+    @test refused(() -> remove_input!(ir, Slot(entry(body), 1)), ir)
+    @test refused(() -> add_input!(ir, completion(s.lp), Int; value = _ -> s.x), ir)
+
+    ir, s = sample_cfg()
+    uses(ir, s.x)
+    cfg = first(ops(ir, ROOT))
+    t2 = terminator(ir, regions(ir, cfg)[2])
+    @test refused(() -> redirect!(ir, Edge(t2, 1), entry(Region(Int32(999))), []), ir)
+    @test refused(() -> redirect!(ir, Edge(t2, 1), completion(Op(Int32(999))), []), ir)
+    @test refused(() -> redirect!(ir, Edge(t2, 3), entry(regions(ir, cfg)[4]), [s.x]), ir)
+    ret = terminator(ir, ROOT)
+    @test refused(() -> redirect!(ir, Edge(ret, 1), RegionIR.Target(0x03, 42), []), ir)
+    @test refused(() -> replace_terminator!(ir, Region(Int32(999)), RegionIR.K_UNREACHABLE), ir)
+
+    # arguments of the wrong kind
+    ir, s = sample()
+    ret = terminator(ir, ROOT)
+    @test refused(() -> RegionIR.insert!(ir, before(ret), K_TEST_EFFECT, s.x; flags = 1.0), ir)
+    @test refused(() -> RegionIR.insert!(ir, before(ret), K_TEST_EFFECT, s.x;
+                                         attributes = 1), ir)
+    eff = RegionIR.insert!(ir, before(ret), K_TEST_EFFECT, s.x)
+    @test refused(() -> replace!(ir, eff, K_TEST_EFFECT, s.x; attributes = 1), ir)
+end
+
 @testset "replacing a terminator checks its cfg" begin
     # b1 branches to b2, which defines y and goes to b4, or to b3, which returns; b4 uses y
     ir = IR([Bool, Int])

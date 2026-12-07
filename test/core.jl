@@ -646,6 +646,15 @@ end end
     res = only(results(ir, lp))
     ir.val_index[res.id] = 2
     @test has_problem(ir, "result 1 ($res) does not record")
+    ir.val_index[res.id] = 1
+    # a handle that names no value is reported, not looked up
+    push!(ir.reg_args[ROOT.id], Value(0))
+    @test has_problem(ir, "argument 2 (%0) of region $ROOT does not record")
+    pop!(ir.reg_args[ROOT.id])
+    # the function exit is one target
+    ret = terminator(ir, ROOT)
+    ir.edge_target[ir.op_edges[ret.id] + 1] = RegionIR.Target(0x03, 42)
+    @test has_problem(ir, "must target the function exit")
 end
 
 @testset "verifier: deep nesting" begin
