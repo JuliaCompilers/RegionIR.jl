@@ -47,6 +47,8 @@ function check_scf_for(ir::IR, op::Op)
     isempty(args) && return ["its body has no induction variable"]
     append!(problems, region_ends(ir, body, K_YIELD, "its body"))
     T = type(ir, first(args))
+    T isa Type && T !== Any && !(T isa DataType && T <: Base.BitInteger) &&
+        push!(problems, "the induction variable's type $T is not a fixed-width integer")
     for (name, o) in zip((:lower, :upper, :step), operands(ir, op))
         isabsent(o) && (push!(problems, "`$name` is absent"); continue)
         S = operand_type(ir, unpack(ir, o))
@@ -57,6 +59,22 @@ function check_scf_for(ir::IR, op::Op)
     if isliteral(st)
         s = literal(ir, st)
         s isa Integer && s <= 0 && push!(problems, "the step $s is not positive")
+    end
+    # constant bounds the range cannot have: an inclusive end off the step grid, an
+    # exclusive range whose last increment wraps
+    lits = operands(ir, op)[1:3]
+    if all(isliteral, lits)
+        lo, up, s = (literal(ir, o) for o in lits)
+        if lo isa Base.BitInteger && typeof(up) == typeof(s) == typeof(lo) && s > 0
+            lo, up, s, top = big(lo), big(up), big(s), big(typemax(typeof(lo)))
+            if attributes(ir, op).inclusive
+                lo <= up && (up - lo) % s != 0 &&
+                    push!(problems, "the upper bound $up is not on the step grid from $lo")
+            else
+                lo < up && lo + div(up - 1 - lo, s) * s + s > top &&
+                    push!(problems, "the last increment of $lo:$s:<$up wraps")
+            end
+        end
     end
     isempty(breaks_to(ir, op)) || push!(problems, "a terminator inside breaks out of it")
     return problems

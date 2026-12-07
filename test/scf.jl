@@ -165,6 +165,12 @@ end
         RegionIR.CHECK_EDITS[] = true
     end
     @test any(contains("`upper` has type Int64"), scf_problems(ir))
+    # constant ranges the contract excludes
+    @test any(contains("not on the step grid"), scf_problems(counted_ir(Int8(1), Int8(6), Int8(2); inclusive = true)))
+    @test isempty(scf_problems(counted_ir(Int8(1), Int8(7), Int8(2); inclusive = true)))
+    @test any(contains("wraps"), scf_problems(counted_ir(Int8(126), Int8(127), Int8(2); inclusive = false)))
+    @test isempty(scf_problems(counted_ir(Int8(123), Int8(127), Int8(2); inclusive = false)))
+    @test any(contains("not a fixed-width integer"), scf_problems(counted_ir(1.0, 3.0, 1.0; inclusive = true)))
 end
 
 @testset "export asks for expansion" begin
