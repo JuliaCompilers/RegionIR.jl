@@ -143,3 +143,9 @@ end
 aliasable(info::JuliaInfo, ir::IR, arg::Value, input::Operand) =
     (isvalue(input) || isliteral(input) && !(literal(ir, input) isa Expr)) &&
     refines(info, ir, input, Operand(arg))
+
+# The multiplexer's dispatch: `d === k`, a builtin call that has no effect and cannot
+# throw.
+discriminator_test!(info::JuliaInfo, b::Builder, d::Value, k::Int) =
+    value!(b, K_JL_CALL, GlobalRef(Core, :(===)), d, Literal(k); type = Bool,
+           flags = ARITH_FLAGS)

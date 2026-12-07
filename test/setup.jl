@@ -84,9 +84,10 @@ struct LegacyBackend <: Backend end
 struct CFGBackend <: Backend end
 
 """
-RegionIR: `IRCode` to an `IR` lifted to the `:exits` profile, verified, and back. Input
-the lift does not structure yet (exception handling, irreducible control flow) stays a
-`cfg` island; `EXITS_OUTCOMES` counts how each input went.
+RegionIR: `IRCode` to an `IR` lifted to the `:exits` profile, verified, and back.
+Irreducible control flow gets a multiplexer first (`:muxed`); exception handling, which
+the lift does not structure yet, stays a `cfg` island (`:exceptions`).
+`EXITS_OUTCOMES` counts how each input went.
 """
 struct ExitsBackend <: Backend end
 
@@ -118,15 +119,15 @@ end
 function roundtrip(::ExitsBackend, ir::CC.IRCode; kwargs...)
     r = RegionIR.IR(ir)
     outcome = try
-        RegionIR.lift!(r)
-        :accepted
+        st = RegionIR.lift!(r)
+        st.muxes == 0 ? :accepted : :muxed
     catch err
         err isa RegionIR.LiftError && err.reason in (:exceptions, :irreducible) || rethrow()
         err.reason
     end
     EXITS_OUTCOMES[outcome] = get(EXITS_OUTCOMES, outcome, 0) + 1
     EXITS_LAST[] = outcome
-    RegionIR.verify(r; profile = :exits, islands = outcome === :accepted ? :forbid : :allow)
+    RegionIR.verify(r; profile = :exits, islands = outcome in (:accepted, :muxed) ? :forbid : :allow)
     return CC.IRCode(r)
 end
 

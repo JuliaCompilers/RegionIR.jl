@@ -7,9 +7,11 @@ const EH_KINDS = (K_JL_ENTER, K_JL_LEAVE, K_JL_POP_EXCEPTION, K_JL_THE_EXCEPTION
 """
     lift!(ir; islands=:forbid) -> Union{LiftStats, Nothing}
 
-Lift imported IR (in `:cfg` form) to the `:exits` profile. Exception handling and
-irreducible control flow are kept as one `cfg` island with `islands=:allow` (returning
-`nothing`), and are a `LiftError` otherwise.
+Lift imported IR (in `:cfg` form) to the `:exits` profile. With `islands=:allow`,
+exception handling and irreducible control flow are kept as one `cfg` island (returning
+`nothing`). Otherwise exception handling is a `LiftError`, and irreducible control
+flow is first made reducible with multiplexers (counted in `LiftStats.muxes`), whose
+dispatch tests a discriminator: only such input gets one.
 """
 function lift!(ir::IR; islands::Symbol = :forbid)
     check_profile_args(:exits, islands)
@@ -25,12 +27,23 @@ function lift!(ir::IR; islands::Symbol = :forbid)
         islands === :allow && return nothing
         throw(LiftError(ir, :exceptions, "exception handling is not lifted yet", eh))
     end
-    try
-        return lift_exits!(ir, cfg)
-    catch err
-        err isa LiftError && err.reason === :irreducible && islands === :allow && return nothing
-        rethrow()
+    a = CFGAnalysis(ir, cfg)
+    check_terminators(ir, a)
+    muxes = 0
+    if !a.reducible
+        islands === :allow && return nothing
+        drop_useindex!(ir)
+        ir.sealing += 1             # hold back the events of half-done edits
+        try
+            muxes = make_reducible!(ir, cfg)
+        finally
+            ir.sealing -= 1
+            empty!(ir.pending)
+        end
     end
+    st = lift_exits!(ir, cfg)
+    st.muxes = muxes
+    return st
 end
 
 """

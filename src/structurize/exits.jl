@@ -91,8 +91,9 @@ mutable struct LiftStats
     retained::Int
     forwarded::Int
     absent::Int
+    muxes::Int              # multiplexers made before the lift (irreducible input)
 end
-LiftStats() = LiftStats(0, 0, 0, 0, 0, 0, 0, 0, 0, 0)
+LiftStats() = LiftStats(0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0)
 
 const FRAME_LOOP = 0x01         # a loop headed by block `block`
 const FRAME_BLOCK = 0x02        # a `block` followed by block `block`
@@ -212,6 +213,19 @@ function collect_after(ir::IR, op::Op)
 end
 
 function check_liftable(ir::IR, a::CFGAnalysis)
+    check_terminators(ir, a)
+    if !a.reducible
+        for u in 1:length(a.blocks), e in a.succs[u]
+            e.to <= u && !block_dominates(a.idom, e.to, u) &&
+                throw(LiftError(ir, :irreducible, "the control flow is irreducible: block " *
+                                "$(a.blocks[e.to]) is entered from $(a.blocks[u]), which it " *
+                                "does not dominate", e.edge.op))
+        end
+    end
+end
+
+# The blocks must end in branches between them, `yield` or exits.
+function check_terminators(ir::IR, a::CFGAnalysis)
     for r in a.blocks
         t = terminator(ir, r)
         t === nothing && throw(LiftError(ir, :unsupported, "block $r has no terminator", a.cfg))
@@ -220,14 +234,6 @@ function check_liftable(ir::IR, a::CFGAnalysis)
         ki = kindinfo(k)
         ki.terminator == EXPLICIT && EDGE_BLOCK in ki.edges &&
             throw(LiftError(ir, :unsupported, "cannot structure the edges of $k", t))
-    end
-    if !a.reducible
-        for u in 1:length(a.blocks), e in a.succs[u]
-            e.to <= u && !block_dominates(a.idom, e.to, u) &&
-                throw(LiftError(ir, :irreducible, "the control flow is irreducible: block " *
-                                "$(a.blocks[e.to]) is entered from $(a.blocks[u]), which it " *
-                                "does not dominate", e.edge.op))
-        end
     end
 end
 

@@ -7,8 +7,9 @@
 # through BACKEND (`legacy`, `cfg` or `exits`, see test/setup.jl) at a few argument types
 # and optimization stops, runs it, and appends one line per configuration to OUT:
 # seed, argument type, `optimize_until`, `promote`, class, message. For `exits` the
-# `promote` column holds how the lift went instead: `accepted`, or why the function
-# stayed a `cfg` island (`exceptions`, `irreducible`). The class is `pass`, `mismatch`,
+# `promote` column holds how the lift went instead: `accepted`, `muxed` (irreducible,
+# made reducible with a multiplexer first), or why the function stayed a `cfg` island
+# (`exceptions`). The class is `pass`, `mismatch`,
 # `reject` (the backend refused the input), `internal_*` (it failed), or `invalid` (the
 # generated program does not compile).
 

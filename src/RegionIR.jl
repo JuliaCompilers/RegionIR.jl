@@ -49,6 +49,7 @@ include("dialects/scf.jl")
 # structurization: lifts from the `cfg` form, profiles, loop analysis
 include("structurize/cfg.jl")
 include("structurize/exits.jl")
+include("structurize/multiplex.jl")
 include("structurize/profiles.jl")
 include("structurize/loops.jl")
 
