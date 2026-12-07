@@ -335,6 +335,51 @@ function reduce_loop!(ir::IR, g0::BlockGraph, body::Set{Int}, latch::Region,
     end
 end
 
+"""
+    rematerialize!(ext, b::Builder, v::Value) -> Union{Value, Nothing}
+
+Asked, of the layer whose data `ir.ext` is, for a value `v` that may not reach a use
+through a transfer ([`carriable`](@ref)) but has to: build at `b` an operation that
+stands for `v` at that use, evaluating its definition again, and return its value; or
+`nothing` if that cannot be done. The core does not know how.
+"""
+rematerialize!(@nospecialize(ext), b::Builder, v::Value) = nothing
+
+"""
+    rematerializable(ext, ir, v::Value) -> Bool
+
+Whether [`rematerialize!`](@ref) can stand in for `v`, asked before anything changes.
+"""
+rematerializable(@nospecialize(ext), ir::IR, v::Value) = false
+
+# The single-exit lift makes a value defined in a loop and used after it a result of the
+# loop. A value the layer says must not cross a transfer (`carriable`) is evaluated again
+# (`rematerialize!`) right before each use outside a loop it is defined in instead, so
+# that only what its definition reads crosses the loop's exit.
+function localize_uncarriable!(ir::IR, cfg::Op)
+    vals = Value[]
+    for r in regions(ir, cfg), op in ops(ir, r), v in results(ir, op)
+        carriable(ir.ext, ir, v) || push!(vals, v)
+    end
+    isempty(vals) && return
+    g = BlockGraph(ir, cfg)
+    for v in vals
+        d = g.index[ir.op_parent[ir.val_def[v.id]]]
+        around = [body for body in values(g.loops) if d in body]
+        isempty(around) && continue
+        for (u, r) in enumerate(g.blocks)
+            any(body -> !(u in body), around) || continue
+            for (op, i) in block_words(ir, r)
+                o = word(ir, op, i)
+                isvalue(o) && value(o) == v || continue
+                b = Builder(ir, before(op); loc = ir.op_loc[op.id])
+                w = rematerialize!(ir.ext, b, v)
+                w === nothing || setword!(ir, op, i, Operand(w))
+            end
+        end
+    end
+end
+
 # The first conditional branch, in dominator-tree preorder (children by block number)
 # from `start`, whose continuation has more than one entry; with the edges into it.
 function find_continuation(ir::IR, g::BlockGraph, start::Int)
@@ -391,6 +436,7 @@ Edit the blocks of `cfg` until the single-exit lift can structure them (see the 
 """
 function normalize_single_exit!(ir::IR, cfg::Op)
     n = make_reducible!(ir, cfg)
+    localize_uncarriable!(ir, cfg)
     cursor = first(regions(ir, cfg))
     rounds = 0
     while true

@@ -72,6 +72,53 @@ function se_nested(x::Float32)
     return x + j
 end
 
+# a GC preservation token made in a loop and ended after it, on the exit path
+function se_preserve(x::Vector{Int}, n::Int)
+    i = 0
+    while true
+        token = Base.@_gc_preserve_begin x
+        if i >= n
+            GC.safepoint()
+            Base.@_gc_preserve_end token
+            return i
+        end
+        Base.@_gc_preserve_end token
+        i += 1
+    end
+end
+
+# the same, generic over the element type
+function se_preserve_sp(x::Vector{T}, n::Int) where {T}
+    i = 0
+    while true
+        token = Base.@_gc_preserve_begin x
+        if i >= n
+            GC.safepoint()
+            Base.@_gc_preserve_end token
+            return i
+        end
+        Base.@_gc_preserve_end token
+        i += 1
+    end
+end
+
+# the same, preserving a global
+const SE_ROOT = [1, 2, 3]
+se_root_var = [4, 5]
+function se_preserve_global(n::Int)
+    i = 0
+    while true
+        token = Base.@_gc_preserve_begin SE_ROOT
+        if i >= n
+            GC.safepoint()
+            Base.@_gc_preserve_end token
+            return i
+        end
+        Base.@_gc_preserve_end token
+        i += 1
+    end
+end
+
 @testset "single exit" begin
 
 @testset "execution" begin
@@ -149,6 +196,46 @@ end
     ok, ir = single_matches(nothing, code, [(5, true), (5, false)])
     @test ok
     @test RegionIR.type(ir, only(results(ir, only(se_ops(ir, K_BLOCK))))) == Int
+end
+
+@testset "a GC preservation token does not leave its loop" begin
+    # `gc_preserve_end` must name its `gc_preserve_begin`: the token cannot become a
+    # loop result, so the exit path begins a new one (the first is left open)
+    function check(f, code, inputs)
+        for promote in (false, true)
+            if f === nothing    # not run: an opaque closure has no static parameters
+                ir = IR(code)
+                RegionIR.lift!(ir; profile = :single_exit, promote)
+                verify(ir; profile = :single_exit)
+                RegionIR.expand_loops!(ir)
+            else
+                ok, ir = single_matches(f, code, inputs; promote)
+                @test ok
+            end
+            back = CC.IRCode(ir)
+            ends = [st for st in back.stmts.stmt if Meta.isexpr(st, :gc_preserve_end)]
+            @test length(ends) == 2
+            for st in ends
+                @test all(a -> Meta.isexpr(back.stmts.stmt[a.id], :gc_preserve_begin), st.args)
+            end
+        end
+    end
+    code, _ = only(Base.code_ircode(se_preserve, Tuple{Vector{Int}, Int}))
+    check(se_preserve, code, [([1], n) for n in 0:3])
+    # a constant global is read again; any other global is first read into a value
+    # what the compiler makes of a constant global (the global itself, read again, or on
+    # 1.14 its binding partition); another global, read into a value first
+    code, _ = only(Base.code_ircode(se_preserve_global, Tuple{Int}))
+    k = findfirst(st -> Meta.isexpr(st, :gc_preserve_begin), code.stmts.stmt)
+    for x in (code.stmts.stmt[k].args[1], GlobalRef(Main, :se_root_var))
+        code.stmts.stmt[k] = Expr(:gc_preserve_begin, x)
+        check(se_preserve_global, code, [(n,) for n in 0:3])
+    end
+    # a static parameter, evaluated into a value first
+    code, _ = only(Base.code_ircode(se_preserve_sp, Tuple{Vector{Int}, Int}))
+    k = findfirst(st -> Meta.isexpr(st, :gc_preserve_begin), code.stmts.stmt)
+    code.stmts.stmt[k] = Expr(:gc_preserve_begin, Expr(:static_parameter, 1))
+    check(nothing, code, [])
 end
 
 @testset "profile" begin

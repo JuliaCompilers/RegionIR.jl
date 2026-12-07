@@ -61,6 +61,14 @@ function lift_single!(ir::IR, cfg::Op)
     for r in regions(ir, cfg), op in ops(ir, r)
         ownsregions(ir.op_kind[op.id]) &&
             throw(LiftError(ir, :unsupported, "the single-exit lift takes flat blocks only", op))
+        # a value that may not cross a transfer, used in another block, may have to be
+        # evaluated again there (`localize_uncarriable!`)
+        for v in results(ir, op)
+            carriable(ir.ext, ir, v) || rematerializable(ir.ext, ir, v) ||
+                !used_elsewhere(ir, cfg, r, v) ||
+                throw(LiftError(ir, :unsupported, "$v may not cross a transfer, and the " *
+                                "layer cannot evaluate it again", op))
+        end
         isterminator(ir.op_kind[op.id]) && isexplicit(ir, op) &&
             any(e -> target(ir, e) == completion(cfg), edges(ir, op)) &&
             throw(LiftError(ir, :unsupported, "a block breaks out of the cfg", op))
@@ -104,6 +112,18 @@ function lift_single!(ir::IR, cfg::Op)
     end
     notify!(ir, :restructured, NO_OP)
     return stats
+end
+
+# Whether a block of `cfg` other than `r` reads `v`.
+function used_elsewhere(ir::IR, cfg::Op, r::Region, v::Value)
+    for b in regions(ir, cfg)
+        b == r && continue
+        for (op, i) in block_words(ir, b)
+            o = word(ir, op, i)
+            isvalue(o) && value(o) == v && return true
+        end
+    end
+    return false
 end
 
 # Walk the blocks of `blocks` from `entry`, building at `b`; returns the last block
