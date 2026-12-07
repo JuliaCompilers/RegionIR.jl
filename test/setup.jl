@@ -84,23 +84,45 @@ struct LegacyBackend <: Backend end
 struct CFGBackend <: Backend end
 
 """
-RegionIR: `IRCode` to an `IR` lifted to the `:exits` profile, verified, and back. Input
-the lift does not structure yet (exception handling, irreducible control flow) stays a
-`cfg` island; `EXITS_OUTCOMES` counts how each input went.
+RegionIR: `IRCode` to an `IR` lifted to the `:exits` profile, verified, and back.
+Irreducible control flow gets a multiplexer first (`:muxed`); exception handling, which
+the lift does not structure yet, stays a `cfg` island (`:exceptions`).
+`EXITS_OUTCOMES` counts how each input went.
 """
 struct ExitsBackend <: Backend end
+
+"""
+RegionIR: the `:exits` round trip with `extract_continuations!` after the lift.
+`EXTRACT_LOOPS` counts what happened to each loop.
+"""
+struct ExtractBackend <: Backend end
+
+"""
+RegionIR: `IRCode` to an `IR` lifted to the `:single_exit` profile with its loops
+promoted, verified, its `scf` loops expanded (`expand_loops!`), and back. Exception
+handling stays a `cfg` island. `SINGLE_OUTCOMES` counts how each input went, and
+`SINGLE_PROMOTED` the loops promoted to `scf.for` (`:fors`) and `scf.while` (`:whiles`).
+"""
+struct SingleBackend <: Backend end
 
 const LEGACY = LegacyBackend()
 const CFG = CFGBackend()
 const EXITS = ExitsBackend()
-const BACKENDS = Backend[LEGACY, CFG, EXITS]
+const SINGLE = SingleBackend()
+const EXTRACT = ExtractBackend()
+const BACKENDS = Backend[LEGACY, CFG, EXITS, SINGLE, EXTRACT]
 
 Base.nameof(::LegacyBackend) = :legacy
 Base.nameof(::CFGBackend) = :cfg
 Base.nameof(::ExitsBackend) = :exits
+Base.nameof(::SingleBackend) = :single
+Base.nameof(::ExtractBackend) = :extract
 
 const EXITS_OUTCOMES = Dict{Symbol, Int}()
-const EXITS_LAST = Ref(:none)       # the outcome of the latest round trip
+const SINGLE_OUTCOMES = Dict{Symbol, Int}()
+const SINGLE_PROMOTED = Dict(:fors => 0, :whiles => 0)
+const EXTRACT_LOOPS = Dict{Symbol, Int}()
+const EXITS_LAST = Ref(:none)       # the outcome of the latest round trip (either lift)
 
 """
     roundtrip(backend, ir::IRCode; kwargs...) -> IRCode
@@ -115,18 +137,50 @@ function roundtrip(::CFGBackend, ir::CC.IRCode; kwargs...)
     RegionIR.verify(r)
     return CC.IRCode(r)
 end
-function roundtrip(::ExitsBackend, ir::CC.IRCode; kwargs...)
+# `ir` imported and lifted to `:exits`, and how the lift went.
+function lift_exits(ir::CC.IRCode)
     r = RegionIR.IR(ir)
     outcome = try
-        RegionIR.lift!(r)
-        :accepted
+        st = RegionIR.lift!(r)
+        st.muxes == 0 ? :accepted : :muxed
     catch err
-        err isa RegionIR.LiftError && err.reason in (:exceptions, :irreducible) || rethrow()
+        err isa RegionIR.LiftError && err.reason === :exceptions || rethrow()
         err.reason
     end
-    EXITS_OUTCOMES[outcome] = get(EXITS_OUTCOMES, outcome, 0) + 1
     EXITS_LAST[] = outcome
-    RegionIR.verify(r; profile = :exits, islands = outcome === :accepted ? :forbid : :allow)
+    return r, outcome
+end
+function roundtrip(::ExitsBackend, ir::CC.IRCode; kwargs...)
+    r, outcome = lift_exits(ir)
+    EXITS_OUTCOMES[outcome] = get(EXITS_OUTCOMES, outcome, 0) + 1
+    RegionIR.verify(r; profile = :exits, islands = outcome in (:accepted, :muxed) ? :forbid : :allow)
+    return CC.IRCode(r)
+end
+function roundtrip(::ExtractBackend, ir::CC.IRCode; kwargs...)
+    r, outcome = lift_exits(ir)
+    for (_, o) in RegionIR.extract_continuations!(r)
+        EXTRACT_LOOPS[o] = get(EXTRACT_LOOPS, o, 0) + 1
+    end
+    RegionIR.verify(r; profile = :exits, islands = outcome in (:accepted, :muxed) ? :forbid : :allow)
+    return CC.IRCode(r)
+end
+function roundtrip(::SingleBackend, ir::CC.IRCode; kwargs...)
+    r = RegionIR.IR(ir)
+    outcome = try
+        st = RegionIR.lift!(r; profile = :single_exit)
+        SINGLE_PROMOTED[:fors] += st.fors
+        SINGLE_PROMOTED[:whiles] += st.whiles
+        st.muxes == 0 ? :accepted : :muxed
+    catch err
+        err isa RegionIR.LiftError && err.reason === :exceptions || rethrow()
+        RegionIR.lift!(r; profile = :single_exit, islands = :allow)
+        err.reason
+    end
+    SINGLE_OUTCOMES[outcome] = get(SINGLE_OUTCOMES, outcome, 0) + 1
+    EXITS_LAST[] = outcome
+    RegionIR.verify(r; profile = :single_exit,
+                    islands = outcome in (:accepted, :muxed) ? :forbid : :allow)
+    RegionIR.expand_loops!(r)
     return CC.IRCode(r)
 end
 

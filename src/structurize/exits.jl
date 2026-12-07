@@ -78,7 +78,8 @@ argument of the `cfg` (and each of its operands, for the entry block) is one *sl
 `forwarded` counts the `loop` operands that are results of the `block` before the loop,
 which no edge argument stands for; `absent` the absent values among the slots carried.
 Nothing else is carried, so the transfers and loop operands of the output hold exactly
-`branch_slots + init_slots + retained + forwarded` operands.
+`branch_slots + init_slots + retained + forwarded` operands. `whiles` and `fors` count
+the loops promotion (`promote_loops!`) made `scf.while` and `scf.for`.
 """
 mutable struct LiftStats
     loops::Int
@@ -91,8 +92,11 @@ mutable struct LiftStats
     retained::Int
     forwarded::Int
     absent::Int
+    muxes::Int              # multiplexers made before the lift (irreducible input)
+    whiles::Int             # loops promoted to `scf.while`
+    fors::Int               # and to `scf.for`
 end
-LiftStats() = LiftStats(0, 0, 0, 0, 0, 0, 0, 0, 0, 0)
+LiftStats() = LiftStats(0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0)
 
 const FRAME_LOOP = 0x01         # a loop headed by block `block`
 const FRAME_BLOCK = 0x02        # a `block` followed by block `block`
@@ -212,6 +216,19 @@ function collect_after(ir::IR, op::Op)
 end
 
 function check_liftable(ir::IR, a::CFGAnalysis)
+    check_terminators(ir, a)
+    if !a.reducible
+        for u in 1:length(a.blocks), e in a.succs[u]
+            e.to <= u && !block_dominates(a.idom, e.to, u) &&
+                throw(LiftError(ir, :irreducible, "the control flow is irreducible: block " *
+                                "$(a.blocks[e.to]) is entered from $(a.blocks[u]), which it " *
+                                "does not dominate", e.edge.op))
+        end
+    end
+end
+
+# The blocks must end in branches between them, `yield` or exits.
+function check_terminators(ir::IR, a::CFGAnalysis)
     for r in a.blocks
         t = terminator(ir, r)
         t === nothing && throw(LiftError(ir, :unsupported, "block $r has no terminator", a.cfg))
@@ -220,14 +237,6 @@ function check_liftable(ir::IR, a::CFGAnalysis)
         ki = kindinfo(k)
         ki.terminator == EXPLICIT && EDGE_BLOCK in ki.edges &&
             throw(LiftError(ir, :unsupported, "cannot structure the edges of $k", t))
-    end
-    if !a.reducible
-        for u in 1:length(a.blocks), e in a.succs[u]
-            e.to <= u && !block_dominates(a.idom, e.to, u) &&
-                throw(LiftError(ir, :irreducible, "the control flow is irreducible: block " *
-                                "$(a.blocks[e.to]) is entered from $(a.blocks[u]), which it " *
-                                "does not dominate", e.edge.op))
-        end
     end
 end
 
@@ -335,12 +344,14 @@ loc_of_block(ir::IR, r::Region, default::Loc) =
     (f = ir.reg_first[r.id]; f == 0 ? default : ir.op_loc[f])
 
 # Move the straight-line operations of block `x` to `b`.
-function move_ops!(L::Lift, x::Int, b::Builder)
-    ir = L.ir
-    r = L.a.blocks[x]
+move_ops!(L::Lift, x::Int, b::Builder) = move_body!(L.ir, L.a.blocks[x], b)
+
+# Move the operations of region `r` before its terminator to `b`, keeping their ids.
+function move_body!(ir::IR, r::Region, b::Builder)
     t = terminator(ir, r)
+    stop = t === nothing ? Int32(0) : t.id
     cur = ir.reg_first[r.id]
-    while cur != t.id
+    while cur != stop
         op = Op(cur)
         cur = ir.op_next[cur]
         unlink!(ir, op)
@@ -468,23 +479,4 @@ function frame_op(L::Lift, kind::UInt8, block::Int)
 end
 
 # Replace every use of an aliased block argument by its input.
-function substitute!(L::Lift)
-    ir = L.ir
-    isempty(L.subst) && return
-    function resolve_operand(o::Operand)
-        while isvalue(o)
-            n = get(L.subst, value(o), nothing)
-            n === nothing && return o
-            o = n
-        end
-        return o
-    end
-    for id in 1:nops(ir)
-        ir.op_kind[id] == NO_KIND && continue
-        base = ir.op_opnd[id]
-        for i in 1:ir.op_nopnd[id]
-            o = ir.operands[base + i]
-            isvalue(o) && haskey(L.subst, value(o)) && (ir.operands[base + i] = resolve_operand(o))
-        end
-    end
-end
+substitute!(L::Lift) = substitute_values!(L.ir, L.subst)

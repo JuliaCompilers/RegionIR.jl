@@ -13,6 +13,9 @@
 #                IRStructurizer); loop initializers are not counted
 #   discrim      integer literals among the exit values: an upper bound on the
 #                discriminators that encode which exit was taken
+#   loops, whiles, fors
+#                general loops, condition loops and counted loops in the output (the
+#                last two only where a lift promotes)
 #   ms           time to structurize, best of three runs after a warm-up
 #
 # For RegionIR's lifts a second table says where the values their transfers carry come
@@ -52,7 +55,7 @@ const NAMED = Any[
 
 const SWEEP_MODULES = (Base, Base.Sort, Base.Math, Base.Unicode, Base.Ryu, Base.JuliaSyntax)
 
-const COLUMNS = (:ops, :extracts, :exit_values, :absent, :discrim)
+const COLUMNS = (:ops, :extracts, :exit_values, :absent, :discrim, :loops, :whiles, :fors)
 
 
 ## lifts
@@ -63,13 +66,14 @@ const COLUMNS = (:ops, :extracts, :exit_values, :absent, :discrim)
 import IRStructurizer as Old
 
 old_run(ir) = Old.StructuredIRCode(ir; validate=false, promote=false)
+old_promote_run(ir) = Old.StructuredIRCode(ir; validate=false, promote=true)
 
 function old_count(sci)
     cf = Set{Int}()     # SSA ids of control-flow operations, whose results are tuples
     for b in Old.eachblock(sci), inst in Old.instructions(b)
         inst[:stmt] isa Old.ControlFlowOp && push!(cf, inst.ssa_idx)
     end
-    ops = extracts = exit_values = absent = discrim = 0
+    ops = extracts = exit_values = absent = discrim = loops = whiles = fors = 0
     for b in Old.eachblock(sci)
         tm = Old.terminator(b)
         if tm isa Union{Old.YieldOp, Old.BreakOp, Old.ContinueOp}
@@ -82,6 +86,9 @@ function old_count(sci)
         for inst in Old.instructions(b)
             ops += 1
             st = inst[:stmt]
+            st isa Old.LoopOp && (loops += 1)
+            st isa Old.WhileOp && (whiles += 1)
+            st isa Old.ForOp && (fors += 1)
             if st isa Expr && st.head === :call && length(st.args) == 3 &&
                st.args[1] === getfield && st.args[2] isa Core.SSAValue &&
                st.args[2].id in cf
@@ -89,7 +96,7 @@ function old_count(sci)
             end
         end
     end
-    return (; ops, extracts, exit_values, absent, discrim)
+    return (; ops, extracts, exit_values, absent, discrim, loops, whiles, fors)
 end
 
 import RegionIR as New
@@ -111,9 +118,11 @@ end
 
 function new_count((ir, st, slots, args))
     ops = extracts = exit_values = absent = discrim = carried = forwarded = 0
+    loops = whiles = fors = 0
     argset = Set(args)
     New.walk(ir) do op
         k = New.kind(ir, op)
+        k == New.K_LOOP && (loops += 1)
         if k == New.K_YIELD || k == New.K_BREAK || k == New.K_CONTINUE
             vals = k == New.K_YIELD ? New.operands(ir, op) :
                    New.arguments(ir, only(New.edges(ir, op)))
@@ -145,14 +154,51 @@ function new_count((ir, st, slots, args))
     carried += exit_values
     aliased = count(a -> !New.isalive(ir, a), args)
     repair = carried - (slots - aliased) - forwarded
-    return (; ops, extracts, exit_values, absent, discrim,
+    return (; ops, extracts, exit_values, absent, discrim, loops, whiles, fors,
             branch = st.branch_slots, init = st.init_slots, forwarded, aliased,
             retained = st.retained, repair)
 end
 
+single_run(ir) = (r = New.IR(ir); New.lift!(r; profile = :single_exit, promote = false); r)
+single_promote_run(ir) = (r = New.IR(ir); New.lift!(r; profile = :single_exit); r)
+
+# The columns for single-exit output: multiplexers add values of their own, so the
+# provenance table does not apply.
+function single_count(ir)
+    ops = extracts = exit_values = absent = discrim = loops = whiles = fors = 0
+    New.walk(ir) do op
+        k = New.kind(ir, op)
+        k == New.K_LOOP && (loops += 1)
+        k == New.K_SCF_WHILE && (whiles += 1)
+        k == New.K_SCF_FOR && (fors += 1)
+        if k == New.K_YIELD || k == New.K_BREAK || k == New.K_CONTINUE
+            vals = k == New.K_YIELD ? New.operands(ir, op) :
+                   New.arguments(ir, only(New.edges(ir, op)))
+            for o in vals
+                exit_values += 1
+                New.isabsent(o) && (absent += 1)
+                New.isliteral(o) && New.literal(ir, o) isa Integer && (discrim += 1)
+            end
+        end
+        New.isterminator(k) && return
+        ops += 1
+        if k == New.K_JL_CALL && New.callee(ir, op) == Some(getfield)
+            x = New.operands(ir, op)[2]
+            if New.isvalue(x)
+                d = New.def(ir, New.value(x))
+                d isa New.ResultOf && New.ownsregions(New.kind(ir, d.op)) && (extracts += 1)
+            end
+        end
+    end
+    return (; ops, extracts, exit_values, absent, discrim, loops, whiles, fors)
+end
+
 const LIFTS = Dict{String, Tuple{Function, Function}}(
     "IRStructurizer-0.8" => (old_run, old_count),
+    "IRStructurizer-0.8-promote" => (old_promote_run, old_count),
     "RegionIR-exits" => (new_run, new_count),
+    "RegionIR-single" => (single_run, single_count),
+    "RegionIR-single-promote" => (single_promote_run, single_count),
 )
 
 # the provenance columns, for lifts that report them

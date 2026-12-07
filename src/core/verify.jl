@@ -58,7 +58,8 @@ function verify(ir::IR; profile::Union{Nothing, Symbol} = nothing, islands::Symb
     v = Verifier(ir, VerifierIssue[], Dict{Op, Dict{Region, Region}}())
     verify_region!(v, ROOT)
     verify_payloads!(v)
-    profile === nothing || verify_profile!(v, profile, islands)
+    # (the profile's predicates assume well-formed IR)
+    profile === nothing || !isempty(v.issues) || verify_profile!(v, profile, islands)
     throw && !isempty(v.issues) && Base.throw(VerifierError(v.issues, ir))
     return v.issues
 end
@@ -146,6 +147,30 @@ function verify_op!(v::Verifier, op::Op)
         verify_explicit!(v, op, ki)
     elseif ki.terminator == OWNER_DIRECTED
         verify_owner_directed!(v, op)
+    end
+    verify_kind_check!(v, op)
+end
+
+# What the kind of `op` checks beyond its description (`register_kind!`'s `check`).
+function verify_kind_check!(v::Verifier, op::Op)
+    ki = kindinfo(v.ir.op_kind[op.id])
+    ki.check === nothing && return
+    for msg in ki.check(v.ir, op)
+        issue!(v, op, msg)
+    end
+end
+
+# The kind checks of the operations around `op`, whose contracts can say which
+# terminators may sit anywhere inside them (an `scf` loop cannot be left early): what an
+# edit of a terminator must keep true besides the terminator's own region.
+function verify_enclosing_checks!(v::Verifier, op::Op)
+    ir = v.ir
+    r = ir.op_parent[op.id]
+    while true
+        o = owner(ir, r)
+        o === nothing && return
+        verify_kind_check!(v, o)
+        r = ir.op_parent[o.id]
     end
 end
 

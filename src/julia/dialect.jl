@@ -52,6 +52,7 @@ const K_JL_CALL = Kind(:julia, :call)
 const K_JL_LEAVE = Kind(:julia, :leave)
 const K_JL_POP_EXCEPTION = Kind(:julia, :pop_exception)
 const K_JL_THE_EXCEPTION = Kind(:julia, :the_exception)
+const K_JL_GC_PRESERVE_BEGIN = Kind(:julia, :gc_preserve_begin)
 
 # `invoke` keeps its target (a `MethodInstance` or `CodeInstance`) as an attribute; its
 # operands are the callee and the arguments. `invoke_modify` is the same shape.

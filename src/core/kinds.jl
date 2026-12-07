@@ -99,6 +99,7 @@ struct KindInfo
     effects::UInt32
     owner::Union{Nothing, RegionOwner}
     printer::Any                        # nothing, or (io, ir, op, indent) -> Nothing
+    check::Any                          # nothing, or (ir, op) -> problems (`String`s)
 end
 
 const KINDS = KindInfo[]
@@ -117,14 +118,17 @@ Base.show(io::IO, k::Kind) =
 """
     register_kind!(dialect, name; operands=[], results=0, attributes=[], regions=0,
                    terminator=NOT_TERMINATOR, edges=[], min_edges=length(edges),
-                   forwarded=1, effects=0, owner=nothing, printer=nothing) -> Kind
+                   forwarded=1, effects=0, owner=nothing, printer=nothing,
+                   check=nothing) -> Kind
 
 Register a kind. Registering the same kind again with an identical description returns
 the existing kind, so a dialect can register from `__init__`.
 
 Operands are `OperandRole`s or symbols; a name ending in `...` is variadic. `results` and
 `regions` are counts, or `-1` for a count fixed when the operation is created.
-`attributes` lists the names and types of the kind's attributes.
+`attributes` lists the names and types of the kind's attributes. `check(ir, op)`, if
+given, returns the problems with `op` that the description cannot express (which
+terminator ends each region, operand relations), as strings; the verifier reports them.
 """
 function register_kind!(dialect::Symbol, name::Symbol;
                         operands = OperandRole[], results::Int = 0,
@@ -133,7 +137,7 @@ function register_kind!(dialect::Symbol, name::Symbol;
                         edges = EdgeClass[], min_edges::Int = length(edges),
                         forwarded::Int = 1, effects::Integer = 0,
                         owner::Union{Nothing, RegionOwner} = nothing,
-                        printer = nothing)
+                        printer = nothing, check = nothing)
     roles = OperandRole[r isa OperandRole ? r : _role(r) for r in operands]
     for (i, r) in enumerate(roles)
         r.variadic && i != length(roles) &&
@@ -168,14 +172,16 @@ function register_kind!(dialect::Symbol, name::Symbol;
         same = old.operands == roles && old.nresults == results && old.attributes == attrs &&
                old.nregions == regions && old.terminator == terminator && old.edges == edges &&
                old.min_edges == min_edges && old.forwarded == forwarded &&
-               old.effects == effects && old.owner === owner && old.printer === printer
+               old.effects == effects && old.owner === owner && old.printer === printer &&
+               old.check === check
         same || error("kind $dialect.$name is already registered with a different description")
         return k
     end
     length(KINDS) < typemax(UInt16) || error("too many kinds")
     k = Kind(UInt16(length(KINDS) + 1))
     push!(KINDS, KindInfo(k, dialect, name, roles, results, attrs, regions, terminator,
-                          edges, min_edges, forwarded, UInt32(effects), owner, printer))
+                          edges, min_edges, forwarded, UInt32(effects), owner, printer,
+                          check))
     KIND_BY_NAME[key] = k
     return k
 end

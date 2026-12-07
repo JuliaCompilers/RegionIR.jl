@@ -7,14 +7,25 @@
 #   :exits   structured, with typed exits to any enclosing operation and `return`
 #            anywhere; a `cfg` (an island of unstructured control flow) only with
 #            `islands = :allow`
+#   :single_exit
+#            structured, every region left only through its owner (IRStructurizer's
+#            contract, PLAN §3.8): `yield` to the owner; `continue` and `break` to the
+#            nearest enclosing loop, from its body or through `if` arms; `return` and
+#            `unreachable` in the function body or an `if` arm outside any loop, and
+#            `unreachable` also right after an operation that never completes (a loop
+#            without an exit, an `if` whose arms both leave). The operations that own regions are `if`, `loop`,
+#            `block` (left by its `yield` only), `scf.for` and `scf.while`, and a `cfg`
+#            island with `islands = :allow`, inside which nothing is checked.
 
-const PROFILES = (:cfg, :exits)
+const PROFILES = (:cfg, :exits, :single_exit)
 
-function check_profile_args(profile, islands)
+function check_profile_args(profile, islands, promote::Bool = false)
     profile === nothing || profile in PROFILES ||
         throw(ArgumentError("unknown profile :$profile; expected one of $(join(PROFILES, ", "))"))
     islands in (:forbid, :allow) ||
         throw(ArgumentError("`islands` must be :forbid or :allow, not :$islands"))
+    promote && profile !== :single_exit &&
+        throw(ArgumentError("loops are promoted in :single_exit output only, not :$profile"))
 end
 
 function verify_profile!(v::Verifier, profile::Symbol, islands::Symbol)
@@ -44,5 +55,71 @@ function verify_profile!(v::Verifier, profile::Symbol, islands::Symbol)
             ir.op_kind[op.id] == K_CFG &&
                 issue!(v, op, "profile :exits: an unstructured cfg island, and `islands = :forbid`")
         end
+    elseif profile === :single_exit
+        check_single_exit!(v, ROOT, islands)
     end
+end
+
+const SINGLE_EXIT_OWNERS = (K_IF, K_LOOP, K_BLOCK, K_SCF_FOR, K_SCF_WHILE)
+
+function check_single_exit!(v::Verifier, r::Region, islands::Symbol)
+    ir = v.ir
+    for op in ops(ir, r)
+        k = ir.op_kind[op.id]
+        if k == K_CFG
+            islands === :allow ||
+                issue!(v, op, "profile :single_exit: an unstructured cfg island, and `islands = :forbid`")
+            continue
+        elseif ownsregions(k)
+            k in SINGLE_EXIT_OWNERS ||
+                issue!(v, op, "profile :single_exit: $k owns regions")
+            foreach(sub -> check_single_exit!(v, sub, islands), regions(ir, op))
+        elseif isterminator(k)
+            msg = single_exit_problem(ir, op, k)
+            msg === nothing || issue!(v, op, "profile :single_exit: " * msg)
+        end
+    end
+end
+
+# The owners from the region of `op` outwards, up to (not including) `stop`.
+function owners_between(ir::IR, op::Op, stop::Union{Op, Nothing})
+    out = Op[]
+    r = ir.op_parent[op.id]
+    while true
+        o = owner(ir, r)
+        o == stop && return out
+        o === nothing && return out
+        push!(out, o)
+        r = ir.op_parent[o.id]
+    end
+end
+
+function single_exit_problem(ir::IR, t::Op, k::Kind)
+    (k == K_YIELD || k == K_SCF_CONDITION) && return nothing
+    if k == K_CONTINUE || k == K_BREAK
+        tg = target(ir, only(edges(ir, t)))
+        lp = k == K_CONTINUE ? owner(ir, entry_region(tg)) : completed_op(tg)
+        ir.op_kind[lp.id] == K_LOOP ||
+            return "$k to $(ir.op_kind[lp.id]), which is not a loop"
+        all(o -> ir.op_kind[o.id] == K_IF, owners_between(ir, t, lp)) ||
+            return "$k to a loop that is not the nearest, or from outside its body and `if` arms"
+        return nothing
+    elseif k == K_RETURN || k == K_UNREACHABLE
+        all(o -> ir.op_kind[o.id] == K_IF, owners_between(ir, t, nothing)) && return nothing
+        if k == K_UNREACHABLE
+            p = prev_op(ir, t)
+            p !== nothing && never_completes(ir, p) && return nothing
+        end
+        return "$k inside a loop, or in a region other than the function body and `if` arms"
+    end
+    return "$k is not a structured exit"
+end
+
+# Whether nothing completes `op`: a loop that has no `break` to it, or an `if` neither
+# arm of which ends in a `yield`.
+function never_completes(ir::IR, op::Op)
+    k = ir.op_kind[op.id]
+    k == K_LOOP && return isempty(breaks_to(ir, op))
+    k == K_IF && return all(r -> ir.op_kind[terminator(ir, r).id] != K_YIELD, regions(ir, op))
+    return false
 end

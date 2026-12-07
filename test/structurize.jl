@@ -74,10 +74,13 @@ function lift_checked(code)
     args = [a for r in regions(ir, first(ops(ir, ROOT))) for a in arguments(ir, r)]
     st = RegionIR.lift!(ir)
     verify(ir; profile = :exits)
-    aliased = count(a -> !RegionIR.isalive(ir, a), args)
-    @test carried(ir) == slots - aliased + forwarded(ir, args)
-    @test st.aliased == aliased && st.forwarded == forwarded(ir, args)
-    @test st.branch_slots + st.init_slots + st.aliased + st.retained == slots
+    # (irreducible input gets a multiplexer first, which adds slots of its own)
+    if st.muxes == 0
+        aliased = count(a -> !RegionIR.isalive(ir, a), args)
+        @test carried(ir) == slots - aliased + forwarded(ir, args)
+        @test st.aliased == aliased && st.forwarded == forwarded(ir, args)
+        @test st.branch_slots + st.init_slots + st.aliased + st.retained == slots
+    end
     return ir, st
 end
 
@@ -294,14 +297,46 @@ end
     ], Any[Tuple{}, Bool])
     entry_preds!(code)
     CC.verify_ir(code)
-    err = try structurize(code); nothing catch e; e end
-    @test err isa LiftError && err.reason === :irreducible
     # an island with `islands = :allow`, which executes
     ir = structurize(code; islands = :allow)
     @test kind(ir, first(ops(ir, ROOT))) == K_CFG
     @test isempty(verify(ir; profile = :exits, islands = :allow, throw = false))
     @test !isempty(verify(ir; profile = :exits, throw = false))
     @test rt_lower(CC.IRCode(ir))(true) == rt_lower(code)(true)
+    # by default a multiplexer makes it reducible first
+    ir = IR(code)
+    st = RegionIR.lift!(ir)
+    @test st.muxes == 1
+    verify(ir; profile = :exits)
+    oc = rt_lower(CC.IRCode(ir))
+    @test oc(true) == rt_lower(code)(true) && oc(false) == rt_lower(code)(false)
+end
+
+# A cycle with two entries inside a loop with one: the outer cycle is reducible, the
+# inner is not.
+@testset "irreducible inside a loop" begin
+    add(a, b) = Expr(:call, GlobalRef(Base, :add_int), a, b)
+    lt(a, b) = Expr(:call, GlobalRef(Base, :slt_int), a, b)
+    code = build_ir([
+        (stmts = [(GotoNode(2), Any)], succs = [2]),                                   # 1
+        (stmts = [(PhiNode(Int32[1, 7], Any[0, SSAValue(14)]), Int),                   # 2
+                  (PhiNode(Int32[1, 7], Any[0, SSAValue(15)]), Int),
+                  (lt(SSAValue(2), 3), Bool), (GotoIfNot(SSAValue(4), 8), Any)], succs = [3, 8]),
+        (stmts = [(GotoIfNot(Argument(2), 5), Any)], succs = [4, 5]),                 # 3
+        (stmts = [(PhiNode(Int32[3, 6], Any[0, SSAValue(10)]), Int),                   # 4
+                  (add(SSAValue(7), 1), Int), (GotoNode(5), Any)], succs = [5]),
+        (stmts = [(PhiNode(Int32[3, 4], Any[10, SSAValue(8)]), Int),                   # 5
+                  (lt(SSAValue(10), 5), Bool), (GotoIfNot(SSAValue(11), 7), Any)], succs = [6, 7]),
+        (stmts = [(GotoNode(4), Any)], succs = [4]),                                    # 6
+        (stmts = [(add(SSAValue(2), 1), Int), (add(SSAValue(3), SSAValue(10)), Int),   # 7
+                  (GotoNode(2), Any)], succs = [2]),
+        (stmts = [(ReturnNode(SSAValue(3)), Any)], succs = Int[]),                      # 8
+    ], Any[Tuple{}, Bool])
+    entry_preds!(code)
+    CC.verify_ir(code)
+    @test rt_lower(code)(true) == 15 && rt_lower(code)(false) == 30
+    ok, ir, st = same_execution(code, [(true,), (false,)])
+    @test ok && st.muxes == 1
 end
 
 @testset "exception handling stays an island" begin

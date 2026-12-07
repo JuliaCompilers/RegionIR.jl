@@ -83,7 +83,8 @@ end
     forget_facts!(ir)
 
 Drop what inference derived for `ir`, before edits that change what it computes: every
-result and block argument (not the function's arguments) gets type `Any`, and lattice
+result and block argument (not the function's arguments, nor the induction variable of
+an `scf.for`, whose type orders its range) gets type `Any`, and lattice
 elements, call info and the flags the compiler derived go; the flags from the source
 (`inbounds`, inlining hints) and the function's argument types, lattice elements
 included, stay. Queries and export then answer from what is left; listeners hear
@@ -109,7 +110,12 @@ function forget_facts!(ir::IR)
             info.arg_flags[v] &= SOURCE_FLAGS       # a phi that became a `block`'s result
         end
         for r in regions(ir, op), a in arguments(ir, r)
-            forget(a)
+            # a counted loop's type orders its range: part of the operation, not a fact
+            if ir.op_kind[op.id] == K_SCF_FOR && a == first(arguments(ir, r))
+                info.lattice[a] = nothing
+            else
+                forget(a)
+            end
             info.arg_flags[a] &= SOURCE_FLAGS
         end
         ir.op_flags[op.id] &= SOURCE_FLAGS
@@ -143,3 +149,61 @@ end
 aliasable(info::JuliaInfo, ir::IR, arg::Value, input::Operand) =
     (isvalue(input) || isliteral(input) && !(literal(ir, input) isa Expr)) &&
     refines(info, ir, input, Operand(arg))
+
+# `gc_preserve_end` must name its `gc_preserve_begin` directly (escape analysis and
+# codegen look for it), so the token cannot become a phi.
+carriable(info::JuliaInfo, ir::IR, v::Value) =
+    !(ir.val_def[v.id] > 0 && ir.op_kind[ir.val_def[v.id]] == K_JL_GC_PRESERVE_BEGIN)
+
+# A new token preserving the same objects: those the original one preserves stay
+# preserved too, since its region is then never ended on that path (as Julia's LICM
+# leaves it when it hoists a `gc_preserve_begin` out of a loop). The objects are those
+# the original read: a value or plain literal is read again, and so is a binding that is
+# constant over the IR's worlds; any other binding, and an expression Julia evaluates in
+# place of an argument (`static_parameter`), is first evaluated into a value just before
+# the original, which then preserves that value.
+function rematerializable(info::JuliaInfo, ir::IR, v::Value)
+    d = ir.val_def[v.id]
+    d > 0 && ir.op_kind[d] == K_JL_GC_PRESERVE_BEGIN || return false
+    return all(o -> isvalue(o) || isbinding(o) || isliteral(o) && evaluable(ir, o),
+               operands(ir, Op(d)))
+end
+
+# A literal operand that is data, or an expression that a statement of its own can
+# evaluate (one whose arguments are all fields).
+function evaluable(ir::IR, o::Operand)
+    x = literal(ir, o)
+    x isa Expr || return true
+    c = get(CODECS, x.head, nothing)
+    return c !== nothing && c.class == FIELDS
+end
+
+function rematerialize!(info::JuliaInfo, b::Builder, v::Value)
+    ir = b.ir
+    rematerializable(info, ir, v) || return nothing
+    d = ir.val_def[v.id]
+    def = Op(d)
+    os = collect(operands(ir, def))
+    for (i, o) in enumerate(os)
+        before_def = Builder(ir, before(def); loc = ir.op_loc[d])
+        if isbinding(o) && known_constant(ir, o) === nothing
+            x = value!(before_def, K_JL_VALUE, o; type = Any)
+        elseif isliteral(o) && literal(ir, o) isa Expr
+            e = literal(ir, o)
+            x = value!(before_def, CODECS[e.head].kind, map(Literal, e.args)...;
+                       type = CC.widenconst(operand_lattice(info, ir, o)))
+        else
+            continue
+        end
+        os[i] = Operand(x)
+        ir.operands[ir.op_opnd[d] + i] = os[i]
+    end
+    return value!(b, K_JL_GC_PRESERVE_BEGIN, os...; type = type(ir, v),
+                  flags = ir.op_flags[d], loc = ir.op_loc[d])
+end
+
+# The multiplexer's dispatch: `d === k`, a builtin call that has no effect and cannot
+# throw.
+discriminator_test!(info::JuliaInfo, b::Builder, d::Value, k::Int) =
+    value!(b, K_JL_CALL, GlobalRef(Core, :(===)), d, Literal(k); type = Bool,
+           flags = ARITH_FLAGS)

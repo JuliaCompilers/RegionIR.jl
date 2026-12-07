@@ -27,18 +27,23 @@ struct BothLowered
     legacy::Core.OpaqueClosure
     cfg::Core.OpaqueClosure
     exits::Core.OpaqueClosure
+    single::Core.OpaqueClosure
+    extract::Core.OpaqueClosure
 end
 (l::BothLowered)(args...) = l.legacy(args...)
 
 function rt_lower(sci::IRStructurizer.StructuredIRCode)
     ir = CC.IRCode(sci)
-    return BothLowered(rt_lower(ir), rt_lower(roundtrip(CFG, ir)), rt_lower(roundtrip(EXITS, ir)))
+    return BothLowered(rt_lower(ir), rt_lower(roundtrip(CFG, ir)), rt_lower(roundtrip(EXITS, ir)),
+                       rt_lower(roundtrip(SINGLE, ir)), rt_lower(roundtrip(EXTRACT, ir)))
 end
 
 function rt_compare(log::Vector{Any}, f, oc::BothLowered, inputs)
     problems = rt_compare(log, f, oc.legacy, inputs)
     append!(problems, ["cfg: " * p for p in rt_compare(log, f, oc.cfg, inputs)])
     append!(problems, ["exits: " * p for p in rt_compare(log, f, oc.exits, inputs)])
+    append!(problems, ["single: " * p for p in rt_compare(log, f, oc.single, inputs)])
+    append!(problems, ["extract: " * p for p in rt_compare(log, f, oc.extract, inputs)])
     return problems
 end
 
