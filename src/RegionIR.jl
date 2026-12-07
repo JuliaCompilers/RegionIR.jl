@@ -68,4 +68,6 @@ include("julia/promote.jl")
 include("julia/queries.jl")
 include("julia/interface.jl")
 
+include("precompile.jl")
+
 end
