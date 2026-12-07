@@ -1,0 +1,134 @@
+# What inference derived for an imported function: the stored types of results and block
+# arguments, lattice elements, call info and effect flags. Editing treats them as claims
+# (PLAN §3.6): an edit must keep them true, nothing drops them on its own, and with checks
+# on, an operand that is not evidently the value it replaces, or a refinement of it, is
+# refused. That check is not a proof: a value of the same type can still differ. An edit
+# that changes what the function computes is made after `forget_facts!`.
+
+# The flags that come from the source (`@inbounds`, inlining hints). Every other flag is
+# something the compiler derived (effects, throw blocks, refinement hints, ..., whatever a
+# Julia version adds), and goes when facts are forgotten.
+const SOURCE_FLAGS = UInt32(CC.IR_FLAG_INBOUNDS | CC.IR_FLAG_INLINE | CC.IR_FLAG_NOINLINE)
+
+# `IR_FLAG_UNUSED` says a statement's result has no use. It describes the IR rather than
+# the value, so the layer does not keep it as a flag: where an operation is created with
+# it (on import, or by an editor), it is recorded apart, and export sets it again only if
+# the statement's values still have no use (Julia's `irinterp` deletes a removable
+# statement so flagged, used or not).
+const UNUSED_FLAG = isdefined(CC, :IR_FLAG_UNUSED) ? UInt32(CC.IR_FLAG_UNUSED) : UInt32(0)
+
+function take_unused!(info::JuliaInfo, ir::IR, op::Op)
+    ir.op_flags[op.id] & UNUSED_FLAG == 0 && return
+    info.unused[op] = true
+    ir.op_flags[op.id] &= ~UNUSED_FLAG
+end
+
+# What the layer knows an operand to be, as a lattice element; `nothing` for absent. An
+# unquoted expression that Julia evaluates in place of an argument stands for its value
+# (`Compiler.argextype`); any other expression is syntax, compared as such.
+function operand_lattice(info::JuliaInfo, ir::IR, o::Operand)
+    isvalue(o) && return lattice(ir, value(o))
+    if isliteral(o)
+        x = literal(ir, o)
+        x isa QuoteNode && return Core.Const(x.value)
+        if x isa Expr
+            x.head === :static_parameter && return info.sptypes[x.args[1]::Int].typ
+            x.head === :boundscheck && return Bool
+        end
+        l = partition_element(x)
+        return l === nothing ? Core.Const(x) : l
+    elseif isbinding(o)
+        c = known_constant(ir, o)
+        return c === nothing ? Any : Core.Const(something(c))
+    end
+    return nothing
+end
+
+# Evidently the same value as `old`, or a refinement of it: its lattice element is below
+# `old`'s, or once facts are forgotten and only types are claimed, its type is within
+# `old`'s. An absent input may be replaced by anything, and nothing by an absent input.
+function refines(info::JuliaInfo, ir::IR, new::Operand, old::Operand)
+    new == old && return true
+    istoken(new) && return true             # a token role has its own verification
+    a, b = operand_lattice(info, ir, new), operand_lattice(info, ir, old)
+    b === nothing && return true
+    a === nothing && return false
+    info.forgotten && return CC.widenconst(a) <: CC.widenconst(b)
+    return CC.:⊑(CC.fallback_lattice, a, b)
+end
+
+# A new type for a value narrows what is claimed of it: the lattice element becomes its
+# meet with the type, so no claim widens (a function argument's is the entry contract
+# that the claims about the body rest on). A new operation's `IR_FLAG_UNUSED` is recorded
+# apart, for export to check.
+function narrow!(info::JuliaInfo, ir::IR, v::Value)
+    l = info.lattice[v]
+    l === nothing || (info.lattice[v] = CC.tmeet(CC.fallback_lattice, l, ir.val_type[v.id]))
+end
+
+function invalidate_facts!(info::JuliaInfo, ir::IR, ev::EditEvent)
+    if ev.kind === :type
+        narrow!(info, ir, ev.aux::Value)
+    elseif ev.kind === :replaced
+        new = ev.aux::Op
+        take_unused!(info, ir, new)
+        foreach(v -> narrow!(info, ir, v), results(ir, new))
+    elseif ev.kind === :inserted
+        take_unused!(info, ir, ev.op)
+    end
+    return
+end
+
+"""
+    forget_facts!(ir)
+
+Drop what inference derived for `ir`, before edits that change what it computes: every
+result and block argument (not the function's arguments) gets type `Any`, and lattice
+elements, call info and the flags the compiler derived go; the flags from the source
+(`inbounds`, inlining hints) and the function's argument types, lattice elements
+included, stay. Queries and export then answer from what is left; listeners hear
+`:forgotten`, and `:type` for each value whose type changed. From then on
+only types are claimed: an operand may be replaced by any value whose type is within
+the old one's, a literal by another of its type. Nothing infers again: an editor that
+knows better types sets them with [`settype!`](@ref).
+"""
+function forget_facts!(ir::IR)
+    check_idle(ir)
+    info = julia_info(ir)
+    info.forgotten = true
+    changed = Value[]
+    function forget(v::Value)
+        info.lattice[v] = nothing
+        ir.val_type[v.id] === Any && return
+        ir.val_type[v.id] = Any
+        push!(changed, v)
+    end
+    walk(ir) do op
+        foreach(forget, results(ir, op))
+        for r in regions(ir, op), a in arguments(ir, r)
+            forget(a)
+            info.arg_flags[a] &= SOURCE_FLAGS
+        end
+        ir.op_flags[op.id] &= SOURCE_FLAGS
+        info.info[op] = CC.NoCallInfo()
+    end
+    notify!(ir, EditEvent[EditEvent(:forgotten, NO_OP, nothing);
+                          [EditEvent(:type, NO_OP, v) for v in changed]])
+    return ir
+end
+
+# The values something uses, phic tokens included (they name an upsilon, whose value
+# the phic takes).
+function used_values(ir::IR)
+    used = falses(nvalues(ir))
+    walk(ir) do op
+        for o in all_operands(ir, op)
+            if isvalue(o)
+                used[value(o).id] = true
+            elseif istoken(o)
+                foreach(v -> used[v.id] = true, results(ir, token(o)))
+            end
+        end
+    end
+    return used
+end

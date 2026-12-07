@@ -722,4 +722,151 @@ end
     @test sum(get(outcomes, k => :refused, 0) for k in 1:10) > 0
 end
 
+@testset "facts are the editor's claims" begin
+    # a constant reaches a call through a block argument; inference typed both
+    code = build_ir([
+        (stmts = [(GotoIfNot(Argument(2), 3), Any)], succs = [2, 3]),
+        (stmts = [(GotoNode(3), Any)], succs = [3]),
+        (stmts = [(PhiNode(Int32[1, 2], Any[1, 1]), Core.Const(1)),
+                  (Expr(:call, GlobalRef(Base, :add_int), SSAValue(3), 1), Core.Const(2)),
+                  (ReturnNode(SSAValue(4)), Any)], succs = Int[]),
+    ], Any[Tuple{}, Bool])
+    # derived flags, some version-specific, and one from the source
+    derived = UInt32(CC.IR_FLAGS_EFFECTS | CC.IR_FLAG_REFINED)
+    isdefined(CC, :IR_FLAG_THROW_BLOCK) && (derived |= UInt32(CC.IR_FLAG_THROW_BLOCK))
+    code.stmts.flag[4] = derived | UInt32(CC.IR_FLAG_INBOUNDS)
+    entry_preds!(code)
+    function parts(r)
+        call = only(ops_of(r, K_JL_CALL))
+        blk = regions(r, first(ops(r, ROOT)))[2]
+        e = only(edges(r, terminator(r, blk)))
+        return call, only(results(r, call)), only(RegionIR.edge_uses(r, e)), e
+    end
+    effects(r, op) = RegionIR.flags(r, op) & UInt32(CC.IR_FLAGS_EFFECTS)
+
+    r = IR(current_worlds(code))
+    call, res, edge, e = parts(r)
+    @test lattice(r, res) === Core.Const(2) && known_constant(r, res) == Some(2)
+    # one edge carrying 3 would make the claims false: refused, also as a re-fed transfer
+    @test refused(() -> setoperand!(r, edge, Literal(3)), r)
+    @test refused(() -> redirect!(r, e, target(r, e), (Literal(3),)), r)
+    # folding the block argument to the constant it is claimed to be keeps every fact
+    setoperand!(r, Use(call, 2), Literal(1))
+    @test lattice(r, res) === Core.Const(2) && effects(r, call) != 0
+    back = CC.IRCode(r)
+    CC.verify_ir(back)
+    @test back.stmts.type[4] === Core.Const(2) && execute(back, true) == 2
+
+    # changing what is computed comes after forgetting; then only types are claimed
+    r = IR(current_worlds(code))
+    call, res, edge, e = parts(r)
+    seen = EditEvent[]
+    listen!((ir, ev) -> push!(seen, ev), r)
+    RegionIR.forget_facts!(r)
+    @test first(seen).kind == :forgotten && all(ev -> ev.kind == :type, seen[2:end])
+    @test RegionIR.flags(r, call) == UInt32(CC.IR_FLAG_INBOUNDS)
+    redirect!(r, e, target(r, e), (Literal(3),))
+    @test refused(() -> setoperand!(r, edge, Literal(3.0)), r)
+    @test lattice(r, res) === Any && known_constant(r, res) === nothing
+    @test known_constant(r, operands(r, call)[3]) == Some(1)    # literals still are
+    @test effects(r, call) == 0
+    back = CC.IRCode(r)
+    CC.verify_ir(back)
+    @test back.stmts.type[3] === Any && back.stmts.type[4] === Any
+    @test back.stmts.flag[4] == UInt32(CC.IR_FLAG_INBOUNDS)
+    @test back.argtypes == code.argtypes
+    @test execute(back, true) == 4 && execute(back, false) == 2
+
+    # the case that showed the claims matter: a constant typed as a singleton
+    sc = build_ir([(stmts = [(Expr(:call, GlobalRef(Core, :ifelse), true, GlobalRef(Base, :sin),
+                                   GlobalRef(Base, :cos)), Core.Const(sin)),
+                             (ReturnNode(SSAValue(1)), Any)], succs = Int[])], Any[Tuple{}])
+    r = IR(current_worlds(sc))
+    call = only(ops_of(r, K_JL_CALL))
+    @test refused(() -> setoperand!(r, Use(call, 2), Literal(false)), r)
+    RegionIR.forget_facts!(r)
+    setoperand!(r, Use(call, 2), Literal(false))
+    @test known_constant(r, only(results(r, call))) === nothing
+    @test CC.IRCode(r).stmts.type[1] === Any
+
+    # forgetting is announced even where no type changes; argument types stay
+    ac = build_ir([(stmts = [(Expr(:call, GlobalRef(Base, :add_int), Argument(2), 1), Any),
+                             (ReturnNode(SSAValue(1)), Any)], succs = Int[])],
+                  Any[Tuple{}, Core.Const(2)])
+    r = IR(current_worlds(ac))
+    call = only(ops_of(r, K_JL_CALL))
+    seen = EditEvent[]
+    listen!((ir, ev) -> push!(seen, ev), r)
+    RegionIR.forget_facts!(r)
+    @test [ev.kind for ev in seen] == [:forgotten] && effects(r, call) == 0
+    @test lattice(r, arguments(r, ROOT)[2]) === Core.Const(2)
+    @test CC.IRCode(r).argtypes[2] === Core.Const(2)
+
+    # an expression Julia evaluates in place of an argument stands for its value
+    sc = build_ir([(stmts = [(Expr(:call, GlobalRef(Core, :tuple), Expr(:static_parameter, 1)),
+                              Core.Const((Int,))),
+                             (ReturnNode(SSAValue(1)), Any)], succs = Int[])], Any[Tuple{}])
+    # (nightly's `VarState` also records where a static parameter is defined)
+    spstate(t) = fieldcount(CC.VarState) == 3 ? CC.VarState(t, typemin(Int), false) :
+                                                CC.VarState(t, false)
+    push!(sc.sptypes, spstate(Core.Const(Int)), spstate(Core.Const(1)))
+    r = IR(current_worlds(sc))
+    call = only(ops_of(r, K_JL_CALL))
+    @test refused(() -> setoperand!(r, Use(call, 2), Literal(Expr(:static_parameter, 2))), r)
+    setoperand!(r, Use(call, 2), Literal(Int))
+    @test lattice(r, only(results(r, call))) === Core.Const((Int,))
+
+    # a type may only narrow, and what is known narrows with it: nothing widens, least of
+    # all a function argument's, which the claims about the body rest on
+    r = IR(current_worlds(code))
+    call, res, _ = parts(r)
+    settype!(r, res, Int)
+    @test lattice(r, res) === Core.Const(2)
+    ec = build_ir([(stmts = [(Expr(:call, GlobalRef(Core, :ifelse), Argument(2),
+                                   GlobalRef(Base, :sin), GlobalRef(Base, :cos)), Core.Const(sin)),
+                             (ReturnNode(SSAValue(1)), Any)], succs = Int[])],
+                  Any[Tuple{}, Core.Const(true)])
+    re = IR(current_worlds(ec))
+    arg = arguments(re, ROOT)[2]
+    settype!(re, arg, Bool)
+    @test lattice(re, arg) === Core.Const(true) && CC.IRCode(re).argtypes[2] === Core.Const(true)
+    @test refused(() -> settype!(r, res, Any), r)
+    RegionIR.CHECK_EDITS[] = false
+    try
+        settype!(r, res, Any)
+    finally
+        RegionIR.CHECK_EDITS[] = true
+    end
+    @test type(r, res) === Any
+
+    # a replacement inherits no call info or flags; a result it keeps keeps its facts
+    r = IR(current_worlds(code))
+    call, res, _ = parts(r)
+    new = replace!(r, call, K_JL_CALL, (unpack(r, o) for o in operands(r, call))...)
+    @test julia_info(r).info[new] === CC.NoCallInfo()
+    @test RegionIR.flags(r, new) == RegionIR.kindinfo(K_JL_CALL).effects
+    @test lattice(r, res) === Core.Const(2)
+    # ... and an `IR_FLAG_UNUSED` its creator passes is a claim export checks
+    new = replace!(r, new, K_JL_CALL, (unpack(r, o) for o in operands(r, new))...;
+                   flags = RegionIR.UNUSED_FLAG | UInt32(CC.IR_FLAGS_EFFECTS))
+    @test RegionIR.flags(r, new) & RegionIR.UNUSED_FLAG == 0
+    @test CC.IRCode(r).stmts.flag[4] & RegionIR.UNUSED_FLAG == 0
+
+    # `IR_FLAG_UNUSED` is not a flag of the IR: export sets it where the value is unused
+    uc = build_ir([(stmts = [(Expr(:call, GlobalRef(Base, :add_int), Argument(2), 1), Int),
+                             (ReturnNode(Argument(2)), Any)], succs = Int[])], Any[Tuple{}, Int])
+    uc.stmts.flag[1] = UInt32(CC.IR_FLAGS_EFFECTS) | RegionIR.UNUSED_FLAG
+    r = IR(current_worlds(uc))
+    call = only(ops_of(r, K_JL_CALL))
+    @test RegionIR.flags(r, call) & RegionIR.UNUSED_FLAG == 0
+    @test CC.IRCode(r).stmts.flag[1] & RegionIR.UNUSED_FLAG != 0
+    ret = terminator(r, ROOT)
+    ret = RegionIR.kind(r, ret) == RegionIR.K_RETURN ? ret :
+          terminator(r, only(regions(r, first(ops(r, ROOT)))))
+    setoperand!(r, Use(ret, 1), only(results(r, call)))
+    back = CC.IRCode(r)
+    CC.verify_ir(back)
+    @test back.stmts.flag[1] & RegionIR.UNUSED_FLAG == 0 && execute(back, 5) == 6
+end
+
 end

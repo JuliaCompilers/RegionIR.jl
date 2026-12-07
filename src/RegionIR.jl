@@ -23,7 +23,7 @@ public IR, Op, Value, Region, Use, Edge, Target, Slot, Kind, Operand,
        setoperand!, replace_uses!, replace!, replace_terminator!, erase!, move!,
        redirect!, add_input!, remove_input!, settype!, setattributes!,
        listen!, unlisten!, EditEvent,
-       invalidate_facts!, refines, CHECK_EDITS,
+       invalidate_facts!, refines, CHECK_EDITS, forget_facts!,
        JuliaInfo, julia_info, ImportError, structurize, code_structured, lattice,
        known_constant, callee, source_location
 
@@ -48,6 +48,7 @@ include("dialects/test.jl")
 using Compiler: Compiler as CC
 include("julia/dialect.jl")
 include("julia/import.jl")
+include("julia/facts.jl")
 include("julia/export.jl")
 include("julia/queries.jl")
 include("julia/interface.jl")
