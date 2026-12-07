@@ -368,6 +368,19 @@ end
     @test occursin("nor after it", problems(ir))
 end
 
+@testset "statements" begin
+    # `pop_exception` names its handler by token; cells have no Julia statement form
+    ir = tryop_basic()
+    t = only(tryop_of(ir))
+    p = only(op for op in all_ops(ir) if kind(ir, op) == K_JL_POP_EXCEPTION)
+    @test RegionIR.statement(x -> x, ir, p) == Expr(:pop_exception, Token(t))
+    for k in (K_CELL, K_CELL_SET, K_CELL_GET)
+        op = first(op for op in all_ops(ir) if kind(ir, op) == k)
+        @test_throws ArgumentError RegionIR.statement(ir, op)
+    end
+    @test_throws ArgumentError RegionIR.statement(ir, t)
+end
+
 @testset "export" begin
     # Exported to `EnterNode`, `:leave`, `UpsilonNode`, `PhiCNode` and `pop_exception`;
     # the result passes Julia's verifier and catches, popping the exception stack.

@@ -962,6 +962,21 @@ end
     end
 end
 
+@testset "the lift keeps the import's record" begin
+    # the lift works on a copy of the IR that replaces it: what came from a statement
+    # still says which
+    code = first(only(code_ircode(eh_basic, (Int,))))
+    r = IR(code)
+    calls = filter(op -> kind(r, op) == RegionIR.K_JL_INVOKE, eh_all(r))
+    before = Dict(op => RegionIR.imported_statement(r, op) for op in calls)
+    @test all(!isnothing, values(before))
+    lift!(r; profile = :single_exit)
+    @test !isempty(eh_trys(r))
+    @test all(op -> RegionIR.imported_statement(r, op) == before[op], calls)
+    @test all(i -> code.stmts.stmt[i] isa Expr && code.stmts.stmt[i].head === :invoke,
+              values(before))
+end
+
 @testset "a try's shape: body, handler, results" begin
     r = eh_lifted(eh_basic)
     t = only(eh_trys(r))
