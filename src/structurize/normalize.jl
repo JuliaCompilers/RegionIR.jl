@@ -439,10 +439,10 @@ function normalize_single_exit!(ir::IR, cfg::Op)
     localize_uncarriable!(ir, cfg)
     cursor = first(regions(ir, cfg))
     rounds = 0
+    budget = 8 * (length(regions(ir, cfg)) + 16)
     while true
         g = BlockGraph(ir, cfg)
-        (rounds += 1) > 8 * (length(g.blocks) + 16) &&
-            error("normalize_single_exit! does not converge")
+        (rounds += 1) > budget && error("normalize_single_exit! does not converge")
         normalize_one_latch!(ir, g) && (n += 1; cursor = first(regions(ir, cfg)); continue)
         found = find_continuation(ir, g, get(g.index, cursor, 1))
         found === nothing && cursor != first(regions(ir, cfg)) &&

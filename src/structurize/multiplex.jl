@@ -284,13 +284,14 @@ until none is left. Returns how many multiplexers it made.
 """
 function make_reducible!(ir::IR, cfg::Op)
     n = 0
+    budget = 4 * length(regions(ir, cfg)) + 16     # each multiplexer removes an entry
     while true
         rs, succs = block_graph(ir, cfg)
         found = irreducible_cycle(succs, Set(1:length(rs)), Set{Int}())
         found === nothing && return n
         comp, entries = found
         n += 1
-        n > 4 * length(rs) + 16 && error("make_reducible! does not converge")
+        n > budget && error("make_reducible! does not converge")
         targets = rs[entries]
         m = create_mux!(ir, cfg, targets; absorb = true)
         # every edge into an entry, from outside the cycle and inside, in block order
