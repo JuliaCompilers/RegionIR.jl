@@ -84,7 +84,8 @@ end
 
 Drop what inference derived for `ir`, before edits that change what it computes: every
 result and block argument (not the function's arguments, nor the induction variable of
-an `scf.for`, whose type orders its range) gets type `Any`, and lattice
+an `scf.for`, whose type orders its range) gets type `Any` (a cell's handle
+`Cell{Any}`), and lattice
 elements, call info and the flags the compiler derived go; the flags from the source
 (`inbounds`, inlining hints) and the function's argument types, lattice elements
 included, stay. Queries and export then answer from what is left; listeners hear
@@ -100,8 +101,11 @@ function forget_facts!(ir::IR)
     changed = Value[]
     function forget(v::Value)
         info.lattice[v] = nothing
-        ir.val_type[v.id] === Any && return
-        ir.val_type[v.id] = Any
+        # a cell's handle stays one: what it holds is forgotten
+        d = ir.val_def[v.id]
+        T = d > 0 && ir.op_kind[d] == K_CELL ? Cell{Any} : Any
+        ir.val_type[v.id] === T && return
+        ir.val_type[v.id] = T
         push!(changed, v)
     end
     walk(ir) do op
@@ -127,14 +131,14 @@ function forget_facts!(ir::IR)
 end
 
 # The values something uses, phic tokens included (they name an upsilon, whose value
-# the phic takes).
+# the phic takes; a `pop_exception`'s token names a handler, not a value).
 function used_values(ir::IR)
     used = falses(nvalues(ir))
     walk(ir) do op
         for o in all_operands(ir, op)
             if isvalue(o)
                 used[value(o).id] = true
-            elseif istoken(o)
+            elseif istoken(o) && ir.op_kind[token(o).id] == K_JL_UPSILON
                 foreach(v -> used[v.id] = true, results(ir, token(o)))
             end
         end

@@ -35,7 +35,7 @@ function register_head!(head::Symbol, class::CodecClass; name::Symbol = head)
 end
 
 for head in (:call, :new, :splatnew, :foreigncall, :isdefined, :copyast,
-             :throw_undef_if_not, :cfunction, :pop_exception, :leave,
+             :throw_undef_if_not, :cfunction, :leave,
              :gc_preserve_begin, :gc_preserve_end, :new_opaque_closure)
     register_head!(head, OPERANDS)
 end
@@ -50,7 +50,6 @@ end
 
 const K_JL_CALL = Kind(:julia, :call)
 const K_JL_LEAVE = Kind(:julia, :leave)
-const K_JL_POP_EXCEPTION = Kind(:julia, :pop_exception)
 const K_JL_THE_EXCEPTION = Kind(:julia, :the_exception)
 const K_JL_GC_PRESERVE_BEGIN = Kind(:julia, :gc_preserve_begin)
 
@@ -79,6 +78,78 @@ const K_JL_PHIC = register_kind!(:julia, :phic;
                                  operands = [OperandRole(:upsilons; variadic = true,
                                                          token = true)],
                                  results = 1)
+# `pop_exception`: restores the exception stack to its depth when a handler was
+# installed, naming by token the `enter` that installed it or, in structured form, the
+# `try`. Julia saves that depth only for a handler, and the saved depth must be
+# available where the pop runs: in `:cfg` form the enter's block dominates the pop's;
+# in structured form the pop is inside the try's handler or after the try.
+function check_pop_exception(ir::IR, op::Op)
+    os = operands(ir, op)
+    length(os) == 1 && istoken(os[1]) || return ["it names no enter or try"]
+    t = token(os[1])
+    isalive(ir, t) || return String[]       # the structural verifier reports it
+    k = ir.op_kind[t.id]
+    if k == K_JL_ENTER
+        ir.op_nedges[t.id] == 2 || return ["it names an enter without a handler"]
+        E = ir.op_parent[t.id]
+        cfg = owner(ir, E)
+        P = block_of(ir, op, cfg)
+        P === nothing && return ["it is not in the cfg of the enter it names"]
+        P != E && block_dominates(ir, cfg, E, P) && return String[]
+        return ["the enter it names does not dominate it"]
+    elseif k == K_TRY
+        length(regions(ir, t)) == 2 || return ["it names a try without a handler"]
+        pops_after(ir, t, op) && return String[]
+        return ["it is neither in the handler of the try it names nor after it"]
+    end
+    return ["it names $k, not an enter or try"]
+end
+
+# The block of `cfg` that `op` is in, possibly nested; `nothing` if it is not in one.
+function block_of(ir::IR, op::Op, cfg::Union{Op, Nothing})
+    cfg === nothing && return nothing
+    r = ir.op_parent[op.id]
+    while true
+        o = owner(ir, r)
+        o === nothing && return nothing
+        o == cfg && return r
+        r = ir.op_parent[o.id]
+    end
+end
+
+function block_dominates(ir::IR, cfg::Op, a::Region, b::Region)
+    idom = get!(() -> cfg_dominators(ir, cfg), ir.domcache, cfg)
+    haskey(idom, b) || return true          # dead code
+    while true
+        a == b && return true
+        p = idom[b]
+        p == b && return false
+        b = p
+    end
+end
+
+# Whether `op` is inside the handler of `t` or after `t` (`t` precedes, in its region,
+# the operation that holds `op`).
+function pops_after(ir::IR, t::Op, op::Op)
+    h = regions(ir, t)[2]
+    T = ir.op_parent[t.id]
+    anchor = op
+    r = ir.op_parent[op.id]
+    while true
+        r == h && return true
+        r == T && return order(ir, t) < order(ir, anchor)
+        o = owner(ir, r)
+        o === nothing && return false
+        anchor = o
+        r = ir.op_parent[o.id]
+    end
+end
+
+const K_JL_POP_EXCEPTION = register_kind!(:julia, :pop_exception;
+    operands = [OperandRole(:handler; token = true)], results = 1,
+    check = check_pop_exception)
+HEAD_OF[K_JL_POP_EXCEPTION] = :pop_exception
+
 # `enter`: installs a handler and continues to its normal successor; the optional second
 # edge is the handler, absent for an `enter` that only sets a scope. Its result is the
 # token `leave` and `pop_exception` name.

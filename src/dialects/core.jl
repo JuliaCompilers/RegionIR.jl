@@ -35,6 +35,73 @@ const CFG_OWNER = RegionOwner(
     grow_entry = (ir, op, t, o) -> push!(collect(operands(ir, op)), o),
     shrink_entry = (ir, op, t, k) -> deleteat!(collect(operands(ir, op)), k))
 
+# `try %scope...`: runs its protected body, and if an operation in it throws, its handler
+# (the second region, absent for a try that only sets a scope). Exception transfer is
+# implicit: no edge goes from a throwing operation to the handler, so the handler counts
+# as reachable when the try is entered. Either region completes the try by `yield`, and
+# a `break` to the try from anywhere inside it does too. Every transfer that leaves the
+# body, to the try's completion or further out, first runs the try's leave action (its
+# handler and scope are removed); the handler runs with them removed already. `scope`
+# is an operand the layer interprets (Julia: the dynamic scope a `ScopedValue` reads);
+# none means the try leaves the scope as it is.
+const TRY_OWNER = RegionOwner(
+    entry_successors = (ir, op) -> [entry(r) for r in regions(ir, op)],
+    region_successors = (ir, op, r) -> [completion(op)])
+
+function check_try(ir::IR, op::Op)
+    problems = String[]
+    rs = regions(ir, op)
+    1 <= length(rs) <= 2 || push!(problems, "a try has a body and at most one handler, not $(length(rs)) regions")
+    for r in rs
+        isempty(arguments(ir, r)) || push!(problems, "region $r of a try has arguments")
+    end
+    os = operands(ir, op)
+    length(os) <= 1 || push!(problems, "a try has at most one scope operand, not $(length(os))")
+    any(isabsent, os) && push!(problems, "the scope operand is absent")
+    return problems
+end
+
+"""
+    Cell{T}
+
+The type of a cell's handle (see `core.cell`): storage for one value of type `T`, or
+none. Only `cell_set` and `cell_get` take a handle.
+"""
+struct Cell{T} end
+
+"""The type `T` of what the cell whose handle has type `C` holds."""
+cell_content(@nospecialize(C)) = C isa DataType && C <: Cell && !isempty(C.parameters) ?
+                                 C.parameters[1] : Any
+
+# Cells carry values into a handler, which no transfer can do (PLAN §3.9): `%c = cell`
+# declares one, unassigned, each time it runs; `cell_set %c, %v` stores `%v` and
+# `cell_set %c` makes it unassigned again; `cell_get %c` reads what it holds, an
+# undefined value (as an absent input) if it is unassigned. Their order matters and
+# nothing about them may be assumed: their default flags claim nothing.
+is_cell(ir::IR, o::Operand) =
+    isvalue(o) && (d = ir.val_def[value(o).id]; d > 0 && ir.op_kind[d] == K_CELL)
+
+function check_cell_access(ir::IR, op::Op)
+    os = operands(ir, op)
+    isempty(os) && return ["no cell operand"]
+    problems = String[]
+    is_cell(ir, os[1]) || push!(problems, "the first operand is not a cell's handle")
+    if ir.op_kind[op.id] == K_CELL_SET
+        length(os) <= 2 || push!(problems, "a cell_set stores at most one value")
+        length(os) == 2 && isabsent(os[2]) &&
+            push!(problems, "a cell_set stores an absent value; leave it out to unassign")
+    end
+    return problems
+end
+
+const K_TRY = register_kind!(:core, :try; operands = [Symbol("scope...")], results = -1,
+                             regions = -1, owner = TRY_OWNER, check = check_try)
+const K_CELL = register_kind!(:core, :cell; results = 1)
+const K_CELL_SET = register_kind!(:core, :cell_set; operands = [:cell, Symbol("value...")],
+                                  check = check_cell_access)
+const K_CELL_GET = register_kind!(:core, :cell_get; operands = [:cell], results = 1,
+                                  check = check_cell_access)
+
 const K_IF = register_kind!(:core, :if; operands = [:cond], results = -1, regions = 2,
                             owner = IF_OWNER)
 const K_LOOP = register_kind!(:core, :loop; operands = [Symbol("init...")], results = -1,
@@ -130,3 +197,46 @@ break!(b::Builder, op::Op, @nospecialize(values...)) =
 return!(b::Builder, value) = add!(b, K_RETURN, value; edges = ((function_exit, ()),))
 """Insert `unreachable`."""
 unreachable!(b::Builder) = add!(b, K_UNREACHABLE)
+
+"""
+    try!(f, b, scope...; types=(), handler=true) -> Op
+
+Insert a `try` with result types `types` and, if given, one scope operand;
+`f(body, handler, op)` fills the protected body and the handler through the builders it
+is given (`handler` is `nothing` without one; `op` is the try, for a `break` to it).
+"""
+function try!(f, b::Builder, scope...; types = (), handler::Bool = true)
+    length(scope) <= 1 || throw(ArgumentError("a try takes at most one scope operand"))
+    return build!(b, K_TRY, scope...; types, regions = handler ? 2 : 1) do op
+        bs = region_builders(b, op)
+        f(bs[1], handler ? bs[2] : nothing, op)
+    end
+end
+
+"""Insert `cell` for values of type `T`; returns its handle, of type `Cell{T}`."""
+cell!(b::Builder, @nospecialize(T)) = value!(b, K_CELL; type = Cell{T})
+"""Insert `cell_set c, value...`: store `value`, or with none make the cell unassigned."""
+cell_set!(b::Builder, c, value...) = add!(b, K_CELL_SET, c, value...)
+"""Insert `cell_get c`; returns the value read, of the cell's content type."""
+cell_get!(b::Builder, c::Value) = value!(b, K_CELL_GET, c; type = cell_content(type(b.ir, c)))
+
+"""
+    left_trys(ir, edge) -> Vector{Op}
+
+The `try`s whose protected body the transfer `edge` leaves, innermost first: lowering
+runs their leave actions, in this order, before control reaches the target. A transfer
+out of a handler leaves nothing of that try.
+"""
+function left_trys(ir::IR, e::Edge)
+    t = target(ir, e)
+    X = isentry(t) ? owner(ir, entry_region(t)) : iscompletion(t) ? completed_op(t) : nothing
+    out = Op[]
+    r = ir.op_parent[e.op.id]
+    while true
+        o = owner(ir, r)
+        o === nothing && return out
+        ir.op_kind[o.id] == K_TRY && r == first(regions(ir, o)) && push!(out, o)
+        o == X && return out
+        r = ir.op_parent[o.id]
+    end
+end

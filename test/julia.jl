@@ -545,7 +545,7 @@ end
             en = RegionIR.add!(b1, K_JL_ENTER; types = (Any,),
                                edges = ((RegionIR.entry(r2), (Literal(1),)),
                                         (RegionIR.entry(r2), (handler_arg,))))
-            RegionIR.add!(b2, RegionIR.K_JL_POP_EXCEPTION, only(results(ir, en));
+            RegionIR.add!(b2, RegionIR.K_JL_POP_EXCEPTION, RegionIR.Token(en);
                           types = (Nothing,))
             RegionIR.return!(b2, only(arguments(ir, r2)))
         end

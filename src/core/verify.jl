@@ -237,6 +237,11 @@ function verify_use!(v::Verifier, user::Op, i::Integer, val::Value)
         # an edge argument carrying the terminator's own result
     elseif !visible(v, val, user)
         issue!(v, user, "operand $i uses $val, which is not visible here")
+    elseif (d = ir.val_def[val.id]; d > 0 && ir.op_kind[d] == K_CELL) &&
+           !(i == 1 && ir.op_kind[user.id] in (K_CELL_SET, K_CELL_GET))
+        # a cell's handle stands for storage, not for a value
+        issue!(v, user, "operand $i uses the handle $val of a cell other than as the cell " *
+                        "of a cell_set or cell_get")
     end
 end
 

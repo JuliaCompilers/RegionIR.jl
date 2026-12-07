@@ -416,6 +416,14 @@ function import_expr!(st::Importer, b::Builder, e::Expr, @nospecialize(W), flags
         return emit!(b, codec_kind(:(=)), Any[import_operand(st, e.args[1]),
                      only(results(st.ir, rhs))], Any[W]; flags)
     end
+    if head === :pop_exception
+        # it names the `enter` that installed the handler, by token
+        length(e.args) == 1 || import_error(st, "`pop_exception` takes one enter")
+        v = import_operand(st, e.args[1])
+        (v isa Value && (d = st.ir.val_def[v.id]; d > 0 && st.ir.op_kind[d] == K_JL_ENTER)) ||
+            import_error(st, "`pop_exception` names $(e.args[1]), which is not an enter")
+        return add!(b, K_JL_POP_EXCEPTION, Token(Op(st.ir.val_def[v.id])); types = (W,), flags)
+    end
     codec = get(CODECS, head, nothing)
     codec === nothing && import_error(st, "no codec for `Expr` head `$head`")
     if codec.class == OPERANDS

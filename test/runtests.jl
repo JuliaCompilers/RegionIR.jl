@@ -19,6 +19,7 @@ include("setup.jl")
     include("promote.jl")
     include("profiles.jl")
     include("extract.jl")
+    include("tryop.jl")
 end
 
 # a module of its own: the legacy files define globals and redefine names
