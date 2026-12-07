@@ -4,14 +4,14 @@
 #
 # Generates the programs `fz_START` ... with the generator of the try/catch fuzzer
 # (`gen.jl` in `ENV["FUZZDIR"]`, by default ~/Julia/tmp/irstructurizer-fuzz), takes each
-# through BACKEND (`legacy`, `cfg` or `exits`, see test/setup.jl) at a few argument types
-# and optimization stops, runs it, and appends one line per configuration to OUT:
-# seed, argument type, `optimize_until`, `promote`, class, message. For `exits` and `single` the
-# `promote` column holds how the lift went instead: `accepted`, `muxed` (irreducible,
-# made reducible with a multiplexer first), or why the function stayed a `cfg` island
-# (`exceptions`). The class is `pass`, `mismatch`,
-# `reject` (the backend refused the input), `internal_*` (it failed), or `invalid` (the
-# generated program does not compile).
+# through BACKEND (`legacy`, `cfg`, `exits`, `single` or `extract`, see test/setup.jl)
+# at a few argument types and optimization stops, runs it, and appends one line per
+# configuration to OUT: seed, argument type, `optimize_until`, `promote`, class,
+# message. For `exits`, `single` and `extract` the `promote` column holds how the lift
+# went instead: `accepted`, `muxed` (irreducible, made reducible with a multiplexer
+# first), or why the function stayed a `cfg` island (`exceptions`). The class is `pass`,
+# `mismatch`, `reject` (the backend refused the input), `internal_*` (it failed), or
+# `invalid` (the generated program does not compile).
 
 using Test, Random
 import IRStructurizer, RegionIR
@@ -72,7 +72,7 @@ function main(start, count, outfile, backend)
                 catch e
                     (:harness, oneline(sprint(showerror, e)))
                 end
-                col = backend isa Union{ExitsBackend, SingleBackend} ? EXITS_LAST[] : promote
+                col = backend isa Union{ExitsBackend, SingleBackend, ExtractBackend} ? EXITS_LAST[] : promote
                 println(io, "$seed\t$T\t$ou\t$col\t$cls\t$msg")
                 flush(io)
             end
@@ -81,5 +81,5 @@ function main(start, count, outfile, backend)
 end
 
 const BACKEND = Dict("legacy" => LEGACY, "cfg" => CFG, "exits" => EXITS,
-                    "single" => SINGLE)[get(ARGS, 4, "cfg")]
+                    "single" => SINGLE, "extract" => EXTRACT)[get(ARGS, 4, "cfg")]
 main(parse(Int, ARGS[1]), parse(Int, ARGS[2]), ARGS[3], BACKEND)

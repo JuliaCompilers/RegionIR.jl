@@ -92,6 +92,12 @@ the lift does not structure yet, stays a `cfg` island (`:exceptions`).
 struct ExitsBackend <: Backend end
 
 """
+RegionIR: the `:exits` round trip with `extract_continuations!` after the lift.
+`EXTRACT_LOOPS` counts what happened to each loop.
+"""
+struct ExtractBackend <: Backend end
+
+"""
 RegionIR: `IRCode` to an `IR` lifted to the `:single_exit` profile with its loops
 promoted, verified, its `scf` loops expanded (`expand_loops!`), and back. Exception
 handling stays a `cfg` island. `SINGLE_OUTCOMES` counts how each input went, and
@@ -103,16 +109,19 @@ const LEGACY = LegacyBackend()
 const CFG = CFGBackend()
 const EXITS = ExitsBackend()
 const SINGLE = SingleBackend()
-const BACKENDS = Backend[LEGACY, CFG, EXITS, SINGLE]
+const EXTRACT = ExtractBackend()
+const BACKENDS = Backend[LEGACY, CFG, EXITS, SINGLE, EXTRACT]
 
 Base.nameof(::LegacyBackend) = :legacy
 Base.nameof(::CFGBackend) = :cfg
 Base.nameof(::ExitsBackend) = :exits
 Base.nameof(::SingleBackend) = :single
+Base.nameof(::ExtractBackend) = :extract
 
 const EXITS_OUTCOMES = Dict{Symbol, Int}()
 const SINGLE_OUTCOMES = Dict{Symbol, Int}()
 const SINGLE_PROMOTED = Dict(:fors => 0, :whiles => 0)
+const EXTRACT_LOOPS = Dict{Symbol, Int}()
 const EXITS_LAST = Ref(:none)       # the outcome of the latest round trip (either lift)
 
 """
@@ -128,7 +137,8 @@ function roundtrip(::CFGBackend, ir::CC.IRCode; kwargs...)
     RegionIR.verify(r)
     return CC.IRCode(r)
 end
-function roundtrip(::ExitsBackend, ir::CC.IRCode; kwargs...)
+# `ir` imported and lifted to `:exits`, and how the lift went.
+function lift_exits(ir::CC.IRCode)
     r = RegionIR.IR(ir)
     outcome = try
         st = RegionIR.lift!(r)
@@ -137,8 +147,20 @@ function roundtrip(::ExitsBackend, ir::CC.IRCode; kwargs...)
         err isa RegionIR.LiftError && err.reason === :exceptions || rethrow()
         err.reason
     end
-    EXITS_OUTCOMES[outcome] = get(EXITS_OUTCOMES, outcome, 0) + 1
     EXITS_LAST[] = outcome
+    return r, outcome
+end
+function roundtrip(::ExitsBackend, ir::CC.IRCode; kwargs...)
+    r, outcome = lift_exits(ir)
+    EXITS_OUTCOMES[outcome] = get(EXITS_OUTCOMES, outcome, 0) + 1
+    RegionIR.verify(r; profile = :exits, islands = outcome in (:accepted, :muxed) ? :forbid : :allow)
+    return CC.IRCode(r)
+end
+function roundtrip(::ExtractBackend, ir::CC.IRCode; kwargs...)
+    r, outcome = lift_exits(ir)
+    for (_, o) in RegionIR.extract_continuations!(r)
+        EXTRACT_LOOPS[o] = get(EXTRACT_LOOPS, o, 0) + 1
+    end
     RegionIR.verify(r; profile = :exits, islands = outcome in (:accepted, :muxed) ? :forbid : :allow)
     return CC.IRCode(r)
 end
