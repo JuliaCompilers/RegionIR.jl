@@ -82,8 +82,10 @@ const K_JL_PHIC = register_kind!(:julia, :phic;
 # installed, naming by token the `enter` that installed it or, in structured form, the
 # `try`. Julia saves that depth only for a handler, and the saved depth must be
 # available where the pop runs: in `:cfg` form the enter's block dominates the pop's;
-# in structured form the pop is inside the try's handler or after the try.
-function check_pop_exception(ir::IR, op::Op)
+# in structured form the pop is inside the try's handler or after the try. That depends
+# on where other operations are, so `verify` asks it of the layer (`layer_problems`),
+# not of the kind.
+function pop_problems(ir::IR, op::Op)
     os = operands(ir, op)
     length(os) == 1 && istoken(os[1]) || return ["it names no enter or try"]
     t = token(os[1])
@@ -202,8 +204,7 @@ function leaves_region(ir::IR, r::Region, y::Op)
 end
 
 const K_JL_POP_EXCEPTION = register_kind!(:julia, :pop_exception;
-    operands = [OperandRole(:handler; token = true)], results = 1,
-    check = check_pop_exception)
+    operands = [OperandRole(:handler; token = true)], results = 1)
 HEAD_OF[K_JL_POP_EXCEPTION] = :pop_exception
 
 # `enter`: installs a handler and continues to its normal successor; the optional second

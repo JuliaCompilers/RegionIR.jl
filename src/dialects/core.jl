@@ -78,8 +78,9 @@ cell_content(@nospecialize(C)) = C isa DataType && C <: Cell && !isempty(C.param
 # `cell_set %c` makes it unassigned again; `cell_get %c` reads what it holds, an
 # undefined value (as an absent input) if it is unassigned. Their order matters and
 # nothing about them may be assumed: their default flags claim nothing.
-is_cell(ir::IR, o::Operand) =
-    isvalue(o) && (d = ir.val_def[value(o).id]; d > 0 && ir.op_kind[d] == K_CELL)
+# (a kind check reads its operands' types, not the operations defining them: that the
+# cell operand is a `cell`'s result is the verifier's to check, with its uses)
+is_cell(ir::IR, o::Operand) = isvalue(o) && (C = type(ir, value(o)); C isa DataType && C <: Cell)
 
 function check_cell(ir::IR, op::Op)
     C = type(ir, only(results(ir, op)))
@@ -95,7 +96,7 @@ function check_cell_access(ir::IR, op::Op)
     os = operands(ir, op)
     isempty(os) && return ["no cell operand"]
     problems = String[]
-    is_cell(ir, os[1]) || return ["the first operand is not a cell's handle"]
+    is_cell(ir, os[1]) || return ["the first operand is not of a `Cell` type"]
     if ir.op_kind[op.id] == K_CELL_GET
         T = cell_content(type(ir, value(os[1])))
         R = type(ir, only(results(ir, op)))

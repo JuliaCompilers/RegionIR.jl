@@ -38,6 +38,16 @@ end
 
 is_nothing(ir::IR, o::Operand) = isliteral(o) && literal(ir, o) === nothing
 
+# What the Julia layer checks that no kind check can: where each `pop_exception` runs.
+function layer_problems(info::JuliaInfo, ir::IR)
+    out = Pair{Op, String}[]
+    walk(ir) do op
+        ir.op_kind[op.id] == K_JL_POP_EXCEPTION || return
+        foreach(m -> push!(out, op => m), pop_problems(ir, op))
+    end
+    return out
+end
+
 # The `try` takes the enter's statement type and call info.
 function adopt_handler!(info::JuliaInfo, ir::IR, from::Op, to::Op)
     v = only(results(ir, from))

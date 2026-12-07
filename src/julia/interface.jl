@@ -124,11 +124,11 @@ function code_structured(@nospecialize(f), @nospecialize(argtypes = Tuple);
                          for (code, rt) in Base.code_ircode(f, argtypes; kwargs...)]
 end
 
-# Every `pop_exception` where Julia keeps the state it restores (see `check_pop_exception`).
+# Every `pop_exception` where Julia keeps the state it restores (see `pop_problems`).
 function check_pops(ir::IR)
     walk(ir) do op
         ir.op_kind[op.id] == K_JL_POP_EXCEPTION || return
-        isempty(check_pop_exception(ir, op)) ||
+        isempty(pop_problems(ir, op)) ||
             throw(LiftError(ir, :exceptions, "a pop_exception ends up where the state it " *
                                              "restores is not kept", op))
     end

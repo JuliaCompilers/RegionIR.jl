@@ -294,7 +294,24 @@ end
     return!(b, Literal(0))
     p = problems(ir)
     @test occursin("an absent value", p)
-    @test occursin("the first operand is not a cell's handle", p)
+    @test occursin("is not a cell's handle", p)
+    # a value of a `Cell` type that is no cell's handle: the kind check reads only the
+    # operand's type, the verifier where it comes from
+    ir = IR(Any[Any, Cell{Int}])
+    b = Builder(ir)
+    y = arguments(ir, ROOT)[2]
+    cell_get!(b, y)
+    return!(b, Literal(0))
+    p = problems(ir)
+    @test occursin("its cell $y is not a cell's handle", p)
+    @test !occursin("Cell` type", p)
+    # checked edits refuse an access to what is not a cell
+    ir = tryop_basic()
+    g = only(op for op in all_ops(ir) if kind(ir, op) == K_CELL_GET)
+    x = arguments(ir, ROOT)[2]
+    @test_throws ArgumentError RegionIR.replace!(ir, g, K_CELL_GET, x; types = (Int,))
+    @test_throws ArgumentError RegionIR.setoperand!(ir, RegionIR.Use(g, 1), x)
+    @test isempty(verify(ir; throw = false))
     # `pop_exception` names a try with a handler, and runs in that handler or after it
     ir = tryop_basic()
     t = only(tryop_of(ir))
