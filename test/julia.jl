@@ -673,6 +673,63 @@ end
     end
 end
 
+@testset "operations as Julia statements" begin
+    statement, imported_statement = RegionIR.statement, RegionIR.imported_statement
+    # with the values named as in the imported code, each operation reads back as the
+    # statement it came from
+    compared = 0
+    for (f, tt) in corpus()
+        codes = try
+            Base.code_ircode(f, tt)
+        catch
+            continue
+        end
+        for (code, _) in codes
+            normalized(code) && continue
+            ir = IR(code)
+            ssa(v) = (d = RegionIR.def(ir, v); d isa RegionIR.ArgumentOf && d.region == ROOT ?
+                      Argument(d.k) : SSAValue(imported_statement(ir, v)))
+            name(x::RegionIR.Value) = ssa(x)
+            name(x::Literal) = x.value
+            name(x::GlobalRef) = x
+            name(x::RegionIR.Token) = ssa(only(results(ir, x.op)))
+            ok = true
+            walk(ir) do op
+                k = kind(ir, op)
+                (RegionIR.isterminator(k) || RegionIR.ownsregions(k)) && return
+                i = imported_statement(ir, only(results(ir, op)))
+                i === nothing && return     # the expression a 1.11 global assignment assigns
+                ok &= same_stmt(statement(name, ir, op), code.stmts.stmt[i])
+                compared += 1
+            end
+            @test ok
+        end
+    end
+    @test compared > 10_000
+
+    f(x) = x > 0 ? x + 1 : Base.inferencebarrier(x)::Int
+    ir = only(code_structured(f, Tuple{Int})).first
+    x = arguments(ir, ROOT)[2]
+    call = first(ops_of(ir, K_JL_CALL))
+    s = statement(ir, call)
+    @test s.head === :call && s.args[3] === x && !(s.args[1] isa RegionIR.Value)
+    @test statement(o -> o isa Literal ? o : nothing, ir, call).args[2] == Literal(0)
+    # control flow has no statement form, and `f` is not called for it
+    calls = Ref(0)
+    count_f = o -> (calls[] += 1; o)
+    for op in all_ops(ir)
+        k = kind(ir, op)
+        RegionIR.isterminator(k) || RegionIR.ownsregions(k) || continue
+        @test_throws ArgumentError statement(count_f, ir, op)
+    end
+    @test calls[] == 0
+    # nor have the operations of other dialects
+    t = IR([Int])
+    b = RegionIR.Builder(t)
+    a = RegionIR.add!(b, RegionIR.K_TEST_ADD, arguments(t, ROOT)[1], Literal(1); types = (Int,))
+    @test_throws ArgumentError statement(t, a)
+end
+
 @testset "source locations" begin
     code, _ = only(Base.code_ircode(conditional_upsilon, (Int,)))
     r = IR(code)

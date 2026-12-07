@@ -145,6 +145,63 @@ function source_location(ir::IR, op::Op)
     end
 end
 
+# The operand as the statements of the default `statement` hold it: a literal's object
+# (quoted as it was found), everything else as `unpack` gives it.
+julia_operand(@nospecialize(x)) = x isa Literal ? x.value : x
+
+"""
+    statement(f, ir, op)
+    statement(ir, op)
+
+The Julia IR statement `op`, an operation of the `julia` dialect, stands for: what an
+emitter written for `IRCode` statements takes. Each operand `x`, as [`unpack`](@ref) gives
+it (a `Value`, a `Literal`, a `GlobalRef` for a binding reference, `Absent()`, or a
+`Token`), is replaced by `f(x)`, in order. Without `f`, a literal is replaced by the
+object it holds (quoted as it was found) and every other operand stays as it is, so the
+statement holds `Value`s where `IRCode` has `SSAValue`s and `Argument`s; an `f` that maps
+a function argument (`def(ir, v) == ArgumentOf(ROOT, n)`) to `Core.Argument(n)` and
+other values to the emitter's names for them gives a statement of the original shape.
+
+The statement is built anew: an `Expr` for a call, `invoke` (its target, an attribute,
+first, as Julia has it), `new`, `foreigncall` and every other `Expr` head, including the
+heads whose operands are data (`static_parameter`, `boundscheck`, `meta`, ...), which `f`
+gets as literals too; a `PiNode` for `julia.pi` (with its type attribute); an
+`UpsilonNode` for `julia.upsilon`; a `PhiCNode` of `f` of the upsilons' `Token`s for
+`julia.phic`; and for `julia.value`, a statement that is just a value (a global read, a
+literal, a copy), `f(x)` itself. Literal objects and attributes are not copied. The
+statement's type, flags and location are the operation's: [`type`](@ref) of its result,
+[`lattice`](@ref), [`flags`](@ref), [`source_location`](@ref).
+
+Terminators (`return`, the branches, `julia.enter`) and operations that own regions
+(`if`, `loop`, `cfg`, ...) have no statement form: they are control flow, which an
+emitter reads from the regions, [`edges`](@ref) and [`transfers`](@ref). For them, and for
+kinds of other dialects, `statement` throws an `ArgumentError` without calling `f`.
+"""
+function statement(f, ir::IR, op::Op)
+    k = kind(ir, op)
+    if isterminator(k) || ownsregions(k)
+        throw(ArgumentError("$k is control flow, which has no Julia statement form"))
+    end
+    head = k == K_JL_INVOKE ? :invoke : k == K_JL_INVOKE_MODIFY ? :invoke_modify :
+           get(HEAD_OF, k, nothing)
+    head === nothing && !(k in (K_JL_VALUE, K_JL_PI, K_JL_UPSILON, K_JL_PHIC)) &&
+        throw(ArgumentError("$k does not stand for a Julia statement"))
+    args = Any[f(unpack(ir, o)) for o in operands(ir, op)]
+    if k == K_JL_VALUE
+        return only(args)
+    elseif k == K_JL_PI
+        return Core.PiNode(only(args), attributes(ir, op).type)
+    elseif k == K_JL_UPSILON
+        return isempty(args) ? Core.UpsilonNode() : Core.UpsilonNode(only(args))
+    elseif k == K_JL_PHIC
+        return Core.PhiCNode(args)
+    elseif k == K_JL_INVOKE || k == K_JL_INVOKE_MODIFY
+        return Expr(head, attributes(ir, op).target, args...)
+    end
+    return Expr(head, args...)
+end
+statement(ir::IR, op::Op) = statement(julia_operand, ir, op)
+
 """
     imported_statement(ir, x::Union{Op, Value}) -> Union{Int, Nothing}
 

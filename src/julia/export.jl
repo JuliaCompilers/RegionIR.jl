@@ -318,8 +318,9 @@ end
 
 value_type(ex::Exporter, v::Value) = something(ex.info.lattice[v], ex.ir.val_type[v.id])
 
-function export_operand(ex::Exporter, o::Operand)
-    x = unpack(ex.ir, o)
+export_operand(ex::Exporter, o::Operand) = export_value(ex, unpack(ex.ir, o))
+
+function export_value(ex::Exporter, @nospecialize(x))
     if x isa Value
         d = ex.ir.val_def[x.id]
         d == -ROOT.id && return Core.Argument(Int(ex.ir.val_index[x.id]))
@@ -419,26 +420,13 @@ end
 
 function export_stmt(ex::Exporter, op::Op, k::Kind)
     ir = ex.ir
-    args = Any[export_operand(ex, o) for o in operands(ir, op) if !istoken(o)]
-    if k == K_JL_VALUE
-        return only(args)
-    elseif k == K_JL_PI
-        return Core.PiNode(only(args), attributes(ir, op).type)
-    elseif k == K_JL_UPSILON
-        return isempty(args) ? Core.UpsilonNode() : Core.UpsilonNode(only(args))
-    elseif k == K_JL_PHIC
+    if k == K_JL_PHIC
         # an upsilon in code that is not exported never runs
         vals = Any[Core.SSAValue(ex.ssa[v]) for o in operands(ir, op)
                    for v in (only(results(ir, token(o))),) if haskey(ex.ssa, v)]
         return Core.PhiCNode(vals)
-    elseif k == K_JL_INVOKE
-        return Expr(:invoke, attributes(ir, op).target, args...)
-    elseif k == K_JL_INVOKE_MODIFY
-        return Expr(:invoke_modify, attributes(ir, op).target, args...)
     end
-    head = get(HEAD_OF, k, nothing)
-    head === nothing && throw(ArgumentError("cannot export $k to Julia IR"))
-    return Expr(head, args...)
+    return statement(x -> export_value(ex, x), ir, op)
 end
 
 # Each phi gets one input per transfer into its target. An absent input is left out,
