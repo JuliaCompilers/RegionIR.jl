@@ -180,18 +180,20 @@ function expand_for!(ir::IR, fo::Op)
         lbody = only(regions(ir, lp))
         adopt_arguments!(ir, lbody, args)
         bb = Builder(ir, at_end(lbody); loc)
+        # the tests are the loop's (its location), the increment is the yield's
         function exit_if!(c, on_true, vals)
-            test = add!(bb, K_IF, c; regions = 2, loc = yloc)
+            test = add!(bb, K_IF, c; regions = 2, loc)
             leave, stay = on_true ? regions(ir, test) : reverse(regions(ir, test))
-            add!(Builder(ir, at_end(stay)), K_YIELD; loc = yloc)
-            add!(Builder(ir, at_end(leave)), K_BREAK; edges = ((completion(lp), vals),), loc = yloc)
+            add!(Builder(ir, at_end(stay)), K_YIELD; loc)
+            add!(Builder(ir, at_end(leave)), K_BREAK; edges = ((completion(lp), vals),), loc)
         end
         if test_first
             exit_if!(jl_call!(bb, less, iv, upper; type = Bool), false, args[2:end])
         end
         move_body!(ir, body, bb)
-        bb.loc = yloc
+        bb.loc = loc
         test_first || exit_if!(jl_call!(bb, Core.:(===), iv, upper; type = Bool), true, next)
+        bb.loc = yloc
         iv2 = jl_call!(bb, Core.Intrinsics.add_int, iv, step; type = T)
         add!(bb, K_CONTINUE; edges = ((entry(lbody), Any[iv2; next]),), loc = yloc)
         return lp

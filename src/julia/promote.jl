@@ -540,8 +540,11 @@ function for_from_loop!(ir::IR, lp::Op)
     hoist === nothing || (unlink!(ir, hoist); link!(ir, hoist, before(lp)))
     b = Builder(ir, before(lp); loc)
     types = Any[type(ir, args[j]) for j in carried]
+    # the loop is where the exit test was, its yield where the increment was: expansion
+    # puts what it makes of them there
     fo = add!(b, K_SCF_FOR, lower, upper, Literal(st), init[carried]...; types, regions = 1,
-              region_args = (Any[T; types],), attributes = (; inclusive = true))
+              region_args = (Any[T; types],), attributes = (; inclusive = true),
+              loc = ir.op_loc[c.id])
     fbody = only(regions(ir, fo))
     adopt_arguments!(ir, fbody, [iv; args[carried]])
     for (j, r) in adopted
@@ -559,8 +562,7 @@ function for_from_loop!(ir::IR, lp::Op)
         advance!(fb, op)
     end
     move_body!(ir, else_r, fb)
-    yloc = ir.op_loc[terminator(ir, stay).id]
-    add!(fb, K_YIELD, cont[carried]...; loc = yloc)
+    add!(fb, K_YIELD, cont[carried]...; loc = ir.op_loc[inc.id])
     shadow_subst = Dict{Value, Operand}(args[j] => Operand(iv) for j in shadows)
     substitute_in!(ir, fbody, shadow_subst)
     # the increment and the equality, if nothing reads them now
@@ -811,7 +813,8 @@ function for_from_while!(ir::IR, wh::Op)
     types = Any[type(ir, A[i]) for i in carried]
     ivc && push!(types, T)
     fo = add!(b, K_SCF_FOR, lower, upper, Literal(st), init[carried]..., (ivc ? (lower,) : ())...;
-              types, regions = 1, region_args = (Any[T; types],), attributes = (; inclusive = le))
+              types, regions = 1, region_args = (Any[T; types],), attributes = (; inclusive = le),
+              loc = ir.op_loc[cmp.id])
     for (s, r) in adopted
         adopt_results_at!(ir, fo, (s,), (r,))
     end
@@ -825,7 +828,7 @@ function for_from_while!(ir::IR, wh::Op)
     fb = Builder(ir, at_end(fbody); loc)
     move_body!(ir, after_r, fb)
     add!(fb, K_YIELD, Y[carried]..., (ivc ? (Operand(result(ir, inc)),) : ())...;
-         loc = ir.op_loc[y.id])
+         loc = ir.op_loc[inc.id])
     substitute_in!(ir, fbody, bsubst)
     reads_any(ir, fbody, results(ir, inc)) || drop!(ir, inc)
     retire!(ir, wh)

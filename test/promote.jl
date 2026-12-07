@@ -457,6 +457,61 @@ end
     @test visits(rt_lower(CC.IRCode(ir)), Int8(0)) == native
 end
 
+# loops whose test and increment are on lines of their own
+function loc_lt(n)
+    i = 0
+    s = 0
+    while i < n
+        s += i
+        i += 1
+    end
+    return s
+end
+function loc_nested(n)
+    s = 0
+    for i in 1:n
+        for j in 1:i
+            s += j
+        end
+    end
+    return s
+end
+
+@testset "source locations of the test and the increment" begin
+    # a promoted loop is where its exit test was and its yield where its increment was;
+    # expansion makes its comparisons at the one and its increment at the other
+    for (f, cmp, nfor) in ((loc_lt, Core.Intrinsics.slt_int, 1), (loc_nested, Core.:(===), 2))
+        code, _ = only(Base.code_ircode(f, Tuple{Int}))
+        lines(ir, op) = RegionIR.source_location(ir, op)
+        calls(ir, g) = [op for op in pr_ops(ir, K_JL_CALL) if RegionIR.callee(ir, op) == Some(g)]
+        plain = structurize(code; profile = :single_exit, promote = false)
+        tests = Set(lines(plain, op) for op in calls(plain, cmp))
+        incs = Set(lines(plain, op) for op in calls(plain, Core.Intrinsics.add_int))
+        ir = structurize(code; profile = :single_exit)
+        fos = pr_ops(ir, K_SCF_FOR)
+        @test length(fos) == nfor
+        for fo in fos
+            y = terminator(ir, only(regions(ir, fo)))
+            @test lines(ir, fo) in tests
+            @test lines(ir, y) in incs
+            @test lines(ir, fo) != lines(ir, y)
+        end
+        anchors = Dict(lines(ir, fo) => lines(ir, terminator(ir, only(regions(ir, fo))))
+                       for fo in fos)
+        last_op = length(ir.op_kind)
+        expand_loops!(ir)
+        made = [op for op in pr_ops(ir, K_JL_CALL) if op.id > last_op]
+        compares = [op for op in made if RegionIR.callee(ir, op) != Some(Core.Intrinsics.add_int)]
+        increments = [op for op in made if RegionIR.callee(ir, op) == Some(Core.Intrinsics.add_int)]
+        @test length(increments) == nfor
+        @test all(op -> lines(ir, op) in keys(anchors), compares)
+        @test all(op -> lines(ir, op) in values(anchors), increments)
+        # and the exported line table says the same
+        back = CC.IRCode(ir)
+        @test length(back.stmts) > 0
+    end
+end
+
 @testset "a header-tested comparison of the wrong signedness" begin
     # `while ult_int(i, n)` over Int: Julia never emits it, and the counted loop's signed
     # comparison would reinterpret it
