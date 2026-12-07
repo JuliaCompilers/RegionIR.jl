@@ -44,16 +44,21 @@ mutable struct Verifier
 end
 
 """
-    verify(ir; throw=true) -> Vector{VerifierIssue}
+    verify(ir; profile=nothing, islands=:forbid, throw=true) -> Vector{VerifierIssue}
 
 Check that `ir` is well formed: region structure and order, kind schemas, operand roles,
-visibility of every use, edge targets and the arity of every transfer. Throws a
-`VerifierError` listing the problems, or returns them when `throw=false`.
+visibility of every use, edge targets and the arity of every transfer. With a `profile`
+(`:cfg` or `:exits`), also that `ir` has that form; `islands=:allow` lets an `:exits`
+IR keep unstructured `cfg` islands. Throws a `VerifierError` listing the problems, or
+returns them when `throw=false`.
 """
-function verify(ir::IR; throw::Bool = true)
+function verify(ir::IR; profile::Union{Nothing, Symbol} = nothing, islands::Symbol = :forbid,
+                throw::Bool = true)
+    check_profile_args(profile, islands)
     v = Verifier(ir, VerifierIssue[], Dict{Op, Dict{Region, Region}}())
     verify_region!(v, ROOT)
     verify_payloads!(v)
+    profile === nothing || verify_profile!(v, profile, islands)
     throw && !isempty(v.issues) && Base.throw(VerifierError(v.issues, ir))
     return v.issues
 end

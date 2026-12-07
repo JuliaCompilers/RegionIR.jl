@@ -23,27 +23,6 @@ phi_inputs(p::PhiNode) = Set((p.edges[i], p.values[i]) for i in eachindex(p.edge
 same_stmt(a, b) = a isa PhiNode && b isa PhiNode ? phi_inputs(a) == phi_inputs(b) :
                   a isa Core.PhiCNode && b isa Core.PhiCNode ? a.values == b.values : a == b
 
-# `ir` with its valid worlds set to `w1:w2` (1.12 and later).
-with_worlds(ir, w1, w2) = CC.IRCode(ir.stmts, ir.cfg, ir.debuginfo, ir.argtypes, ir.meta,
-                                    ir.sptypes, CC.WorldRange(w1, w2))
-current_worlds(ir) = @static VERSION >= v"1.12-" ?
-    with_worlds(ir, Base.get_world_counter(), Base.get_world_counter()) : ir
-
-# The Julia layer's data for an IR built by hand with these argument types.
-function fresh_info(argtypes)
-    code = current_worlds(build_ir([(stmts = [(ReturnNode(nothing), Any)], succs = Int[])],
-                                   argtypes))
-    return julia_info(IR(code))
-end
-
-# `build_ir` leaves out the predecessor 0 that `compute_basic_blocks` gives the entry
-# block and every handler block.
-function entry_preds!(ir; handlers = Int[])
-    for b in [1; handlers]
-        0 in ir.cfg.blocks[b].preds || push!(ir.cfg.blocks[b].preds, 0)
-    end
-    return ir
-end
 
 @static if VERSION >= v"1.12-"
     locs(code) = [CC.getdebugidx(code.debuginfo, i) for i in 1:length(code.stmts)]
@@ -165,7 +144,7 @@ end
 
 @testset "import" begin
     f(x) = x > 0 ? x + 1 : x - 1
-    ir = only(code_structured(f, Tuple{Int})).first
+    ir = only(code_structured(f, Tuple{Int}; profile = :cfg)).first
     cfg = first(ops(ir, ROOT))
     @test kind(ir, cfg) == K_CFG
     @test length(regions(ir, cfg)) == 3
@@ -262,7 +241,7 @@ end
     ], Any[Tuple{}])
     entry_preds!(ir)
     CC.verify_ir(ir)
-    r = structurize(ir)
+    r = structurize(ir; profile = :cfg)
     back = CC.IRCode(r)
     @test isempty(differences(ir, back))
     @test execute(back) == 7
@@ -440,6 +419,21 @@ end
     back = CC.IRCode(r)
     @test isempty(differences(code, back))
     @test isempty(rt_compare(Any[], conditional_upsilon, rt_lower(back), [(-1,), (3,), (7,)]))
+    # an edit that leaves the arm with one of the upsilons unreachable: export leaves it
+    # out of the phic too
+    RegionIR.forget_facts!(r)
+    br = only(filter(op -> kind(r, op) == K_CONDBR &&
+                           any(u -> RegionIR.encloses(r, RegionIR.parent(r, u),
+                                                      RegionIR.entry_region(target(r, edges(r, op)[1]))) ||
+                                    RegionIR.parent(r, u) == RegionIR.entry_region(target(r, edges(r, op)[1])),
+                               ups), all_ops(r)))
+    skip = edges(r, br)[2]
+    RegionIR.replace_terminator!(r, RegionIR.parent(r, br), K_BR;
+                                 edges = ((target(r, skip), [unpack(r, o) for o in arguments(r, skip)]),))
+    verify(r; profile = :cfg)
+    back = CC.IRCode(r)
+    CC.verify_ir(back)
+    @test rt_lower(back)(7) == 0
 
     # a valueless upsilon (a variable undefined on that path), phics in two handlers,
     # and an `enter` whose region is entered with block arguments

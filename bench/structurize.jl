@@ -15,6 +15,18 @@
 #                discriminators that encode which exit was taken
 #   ms           time to structurize, best of three runs after a warm-up
 #
+# For RegionIR's lifts a second table says where the values their transfers carry come
+# from. Every edge argument of the imported CFG is a slot. The lift reports how many it
+# carried by `continue`, `break` and `yield` (`branch`), as the operands of a loop
+# entered from one forward edge (`init`), and by a `block` defining a block argument
+# with one input (`retained`). Counted on the output instead: block arguments replaced
+# by their one input (`aliased`, gone after the lift), and loop operands that are new
+# values, results of the `block` just before the loop (`forwarded`, a label forwarding
+# into a loop; a block argument the lift kept is an edge's slot). `repair` is what the output carries (transfers and loop operands) beyond the
+# slots not aliased and the forwarded values: values that would exist only to repair
+# scope. It must be 0 (the sweep sums its absolute value). `ms` includes the import
+# from `IRCode`.
+#
 # The corpus is the three parser functions of PLAN.md section 1, the fixtures of
 # `shapes.jl`, and a sweep of every method in a few Base modules that infers with concrete
 # argument types (each signature once). Functions with exception handling are counted but
@@ -80,9 +92,71 @@ function old_count(sci)
     return (; ops, extracts, exit_values, absent, discrim)
 end
 
+import RegionIR as New
+
+function new_run(ir)
+    r = New.IR(ir)
+    cfg = first(New.ops(r, New.ROOT))
+    slots = length(New.operands(r, cfg))
+    args = New.Value[]
+    for b in New.regions(r, cfg)
+        append!(args, New.arguments(r, b))
+        t = New.terminator(r, b)
+        New.isexplicit(r, t) || continue
+        slots += sum(e -> length(New.arguments(r, e)), New.edges(r, t); init = 0)
+    end
+    st = New.lift!(r)
+    return r, st, slots, args
+end
+
+function new_count((ir, st, slots, args))
+    ops = extracts = exit_values = absent = discrim = carried = forwarded = 0
+    argset = Set(args)
+    New.walk(ir) do op
+        k = New.kind(ir, op)
+        if k == New.K_YIELD || k == New.K_BREAK || k == New.K_CONTINUE
+            vals = k == New.K_YIELD ? New.operands(ir, op) :
+                   New.arguments(ir, only(New.edges(ir, op)))
+            for o in vals
+                exit_values += 1
+                New.isabsent(o) && (absent += 1)
+                New.isliteral(o) && New.literal(ir, o) isa Integer && (discrim += 1)
+            end
+        end
+        if k == New.K_LOOP
+            carried += length(New.operands(ir, op))
+            prev = New.prev_op(ir, op)
+            if prev !== nothing && New.kind(ir, prev) == New.K_BLOCK
+                rs = New.results(ir, prev)
+                forwarded += count(o -> New.isvalue(o) && New.value(o) in rs &&
+                                        !(New.value(o) in argset), New.operands(ir, op))
+            end
+        end
+        New.isterminator(k) && return
+        ops += 1
+        if k == New.K_JL_CALL && New.callee(ir, op) == Some(getfield)
+            x = New.operands(ir, op)[2]
+            if New.isvalue(x)
+                d = New.def(ir, New.value(x))
+                d isa New.ResultOf && New.ownsregions(New.kind(ir, d.op)) && (extracts += 1)
+            end
+        end
+    end
+    carried += exit_values
+    aliased = count(a -> !New.isalive(ir, a), args)
+    repair = carried - (slots - aliased) - forwarded
+    return (; ops, extracts, exit_values, absent, discrim,
+            branch = st.branch_slots, init = st.init_slots, forwarded, aliased,
+            retained = st.retained, repair)
+end
+
 const LIFTS = Dict{String, Tuple{Function, Function}}(
     "IRStructurizer-0.8" => (old_run, old_count),
+    "RegionIR-exits" => (new_run, new_count),
 )
+
+# the provenance columns, for lifts that report them
+const PROVENANCE = (:branch, :init, :forwarded, :aliased, :retained, :repair)
 
 
 ## measurement
@@ -107,18 +181,29 @@ function report_named(lifts)
     hdr = ["function", "lift", "IRCode stmts", "phi edges", string.(COLUMNS)..., "ms"]
     println("| ", join(hdr, " | "), " |")
     println("|", join(["---"; fill("---:", length(hdr) - 1)], "|"), "|")
+    prov = Any[]
     for (name, f, tt) in NAMED
         ir, _ = only(Base.code_ircode(f, tt))
         s = ircode_stats(ir)
         for lname in lifts
             cells = try
                 r = measure(LIFTS[lname], ir)
+                haskey(r, :repair) && push!(prov, (name, lname, r))
                 [string.(getfield.(Ref(r), COLUMNS))..., string(round(r.ms; digits=2))]
             catch err
                 [sprint(showerror, err)[1:min(end, 60)]; fill("", length(COLUMNS))]
             end
             println("| ", join([name, lname, string(s.stmts), string(s.phi_edges), cells...], " | "), " |")
         end
+    end
+    println()
+    isempty(prov) && return
+    println("### Where carried values come from\n")
+    hdr = ["function", "lift", string.(PROVENANCE)...]
+    println("| ", join(hdr, " | "), " |")
+    println("|", join(["---"; "---"; fill("---:", length(PROVENANCE))], "|"), "|")
+    for (name, lname, r) in prov
+        println("| ", join([name, lname, (string(getfield(r, k)) for k in PROVENANCE)...], " | "), " |")
     end
     println()
 end
@@ -159,9 +244,12 @@ function report_sweep(lifts)
     hdr = ["lift", "lifted", "failed", "IRCode stmts", "phi edges", string.(COLUMNS)..., "s"]
     println("| ", join(hdr, " | "), " |")
     println("|", join(["---"; fill("---:", length(hdr) - 1)], "|"), "|")
+    provs = Any[]
     for lname in lifts
         run, count = LIFTS[lname]
         tot = Dict(k => 0 for k in COLUMNS)
+        prov = Dict(k => 0 for k in PROVENANCE)
+        has_prov = false
         lifted = failed = stmts = edges = 0
         t = 0.0
         for (_, ir) in noneh
@@ -182,10 +270,25 @@ function report_sweep(lifts)
             for k in COLUMNS
                 tot[k] += getfield(r, k)
             end
+            if haskey(r, :repair)
+                has_prov = true
+                for k in PROVENANCE
+                    # a repair in one function must not cancel out in the sum
+                    prov[k] += k === :repair ? abs(r.repair) : getfield(r, k)
+                end
+            end
         end
+        has_prov && push!(provs, (lname, prov))
         println("| ", join([lname, string(lifted), string(failed), string(stmts),
                             string(edges), (string(tot[k]) for k in COLUMNS)...,
                             string(round(t; digits=2))], " | "), " |")
+    end
+    println()
+    isempty(provs) && return
+    println("| lift | ", join(string.(PROVENANCE), " | "), " |")
+    println("|---|", join(fill("---:", length(PROVENANCE)), "|"), "|")
+    for (lname, prov) in provs
+        println("| ", lname, " | ", join((string(prov[k]) for k in PROVENANCE), " | "), " |")
     end
     println()
 end
