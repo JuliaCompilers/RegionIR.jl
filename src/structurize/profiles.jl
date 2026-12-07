@@ -62,22 +62,35 @@ end
 
 const SINGLE_EXIT_OWNERS = (K_IF, K_LOOP, K_BLOCK, K_SCF_FOR, K_SCF_WHILE)
 
+# In preorder, with a stack of its own so that how deeply the IR nests is not limited by
+# Julia's: the next operation to check in each region being checked, innermost last.
 function check_single_exit!(v::Verifier, r::Region, islands::Symbol)
     ir = v.ir
-    for op in ops(ir, r)
-        k = ir.op_kind[op.id]
-        if k == K_CFG
-            islands === :allow ||
-                issue!(v, op, "profile :single_exit: an unstructured cfg island, and `islands = :forbid`")
-            continue
-        elseif ownsregions(k)
-            k in SINGLE_EXIT_OWNERS ||
-                issue!(v, op, "profile :single_exit: $k owns regions")
-            foreach(sub -> check_single_exit!(v, sub, islands), regions(ir, op))
-        elseif isterminator(k)
-            msg = single_exit_problem(ir, op, k)
-            msg === nothing || issue!(v, op, "profile :single_exit: " * msg)
+    stack = Int32[ir.reg_first[r.id]]
+    while !isempty(stack)
+        cur = pop!(stack)
+        cur == 0 && continue
+        push!(stack, ir.op_next[cur])
+        check_single_exit!(v, Op(cur), islands, stack)
+    end
+end
+
+# `op`; the regions to check inside it are pushed onto `stack`.
+function check_single_exit!(v::Verifier, op::Op, islands::Symbol, stack::Vector{Int32})
+    ir = v.ir
+    k = ir.op_kind[op.id]
+    if k == K_CFG
+        islands === :allow ||
+            issue!(v, op, "profile :single_exit: an unstructured cfg island, and `islands = :forbid`")
+    elseif ownsregions(k)
+        k in SINGLE_EXIT_OWNERS ||
+            issue!(v, op, "profile :single_exit: $k owns regions")
+        for sub in Iterators.reverse(regions(ir, op))
+            push!(stack, ir.reg_first[sub.id])
         end
+    elseif isterminator(k)
+        msg = single_exit_problem(ir, op, k)
+        msg === nothing || issue!(v, op, "profile :single_exit: " * msg)
     end
 end
 

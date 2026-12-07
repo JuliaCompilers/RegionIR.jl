@@ -599,6 +599,21 @@ end end
     add!(b2, K_TEST_EFFECT, later)
     @test has_problem(ir, "not visible")
 
+    # problems come in preorder: the arm before what follows the `if`
+    ir = IR([Bool, Int])
+    c, x = arguments(ir, ROOT)
+    b = Builder(ir)
+    local ev, tu
+    if!(b, c) do t, e, _
+        ev = value!(e, K_TEST_ADD, x, x; type = Int)
+        tu = value!(t, K_TEST_ADD, ev, x; type = Int)
+        yield!(t)
+        yield!(e)
+    end
+    ru = value!(b, K_TEST_ADD, ev, x; type = Int)
+    return!(b, x)
+    @test [i.op for i in verify(ir; throw = false)] == [def(ir, tu).op, def(ir, ru).op]
+
     # an outer value inside a nested region is fine
     ir = IR([Bool, Int])
     c, x = arguments(ir, ROOT)
@@ -631,6 +646,29 @@ end end
     res = only(results(ir, lp))
     ir.val_index[res.id] = 2
     @test has_problem(ir, "result 1 ($res) does not record")
+end
+
+@testset "verifier: deep nesting" begin
+    # `block`s nested 10,000 deep: verifying and walking do not recurse on the stack
+    ir = IR([Int])
+    x, = arguments(ir, ROOT)
+    b = Builder(ir)
+    outer = b
+    inner = Builder[]
+    for _ in 1:10_000
+        op = add!(b, K_BLOCK; regions = 1)
+        push!(inner, b)
+        b = Builder(ir, only(regions(ir, op)))
+    end
+    yield!(b)
+    foreach(yield!, inner[2:end])
+    return!(outer, x)
+    @test isempty(problems(ir))
+    @test isempty(verify(ir; profile = :exits, throw = false))
+    @test isempty(verify(ir; profile = :single_exit, throw = false))
+    n = 0
+    RegionIR.walk(_ -> n += 1, ir)
+    @test n == 2 * 10_000 + 1
 end
 
 @testset "hidden handles in payloads" begin

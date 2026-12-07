@@ -210,6 +210,16 @@ end
     @test any(contains("not a fixed-width integer"), scf_problems(counted_ir(1.0, 3.0, 1.0; inclusive = true)))
 end
 
+@testset "a malformed loop is reported, not checked" begin
+    ir = counted_ir(1, 10, 1; inclusive = true)
+    body = only(regions(ir, first(ops(ir, ROOT))))
+    iv = first(arguments(ir, body))
+    ir.reg_args[body.id][1] = RegionIR.Value(Int32(0))
+    @test any(contains("argument 1 (%0) of region $body does not record"), scf_problems(ir))
+    ir.reg_args[body.id][1] = iv
+    @test isempty(scf_problems(ir))
+end
+
 @testset "no way out of an scf loop's body" begin
     # an outer loop around an scf loop whose body holds, in an `if` arm, a `return`, a
     # `break` out of the outer loop or a `continue` of it

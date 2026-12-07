@@ -301,6 +301,20 @@ end
     @test well_formed(ir)
 end
 
+@testset "walking while editing" begin
+    # an edit at a visited operation, which keeps the regions being walked
+    ir, s = sample()
+    then_r, else_r = regions(ir, s.ifop)
+    seen = Op[]
+    walk(ir) do op
+        push!(seen, op)
+        op == terminator(ir, then_r) &&
+            replace!(ir, s.ifop, K_IF, s.c; types = (Int,), regions = :keep)
+    end
+    @test terminator(ir, else_r) in seen && terminator(ir, ROOT) in seen
+    @test well_formed(ir)
+end
+
 @testset "operands and types" begin
     ir, s = sample()
     yop = def(ir, s.y).op
