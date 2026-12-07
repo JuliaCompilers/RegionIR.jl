@@ -782,6 +782,38 @@ end
     @test m[Op(5)] == -1 && length(m) == 1
 end
 
+@testset "a terminator's edges may carry its own results" begin
+    # `ext.fork %x -> ^a, ^b`: a terminator with a result that both successors receive
+    k = register_kind!(:ext, :fork; operands = [:x], results = 1, terminator = EXPLICIT,
+                       edges = [EDGE_BLOCK, EDGE_BLOCK])
+    ir = IR([Int])
+    x, = arguments(ir, ROOT)
+    b = Builder(ir)
+    cfg!(b, [Type[], Type[Int], Type[]]) do (b1, b2, b3), cfg
+        r1, r2, r3 = regions(ir, cfg)
+        inv = add!(b1, k, x; types = (Int,), edges = ((entry(r2), (Absent(),)), (entry(r3), ())))
+        res = only(results(ir, inv))
+        # patch the argument in, as an importer would
+        ir.operands[ir.op_opnd[inv.id] + 2] = RegionIR.Operand(res)
+        yield!(b2)
+        add!(b3, K_TEST_EFFECT, res)
+        yield!(b3)
+    end
+    unreachable!(b)
+    @test isempty(problems(ir))
+    # but not as its own operand
+    ir = IR([Int])
+    b = Builder(ir)
+    cfg!(b, [Type[], Type[]]) do (b1, b2), cfg
+        r2 = regions(ir, cfg)[2]
+        inv = add!(b1, k, Absent(); types = (Int,), edges = ((entry(r2), ()), (entry(r2), ())))
+        ir.operands[ir.op_opnd[inv.id] + 1] = RegionIR.Operand(only(results(ir, inv)))
+        yield!(b2)
+    end
+    unreachable!(b)
+    @test has_problem(ir, "not visible")
+end
+
 @testset "the core does not depend on the compiler" begin
     for (root, _, files) in walkdir(joinpath(pkgdir(RegionIR), "src", "core")), f in files
         src = read(joinpath(root, f), String)

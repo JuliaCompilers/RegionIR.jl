@@ -4,7 +4,10 @@
 # Visibility is lexical. A value can be used at an operation if its defining region is
 # that operation's region or encloses it, and the definition comes first. An operation's
 # own results are not visible inside its regions. Inside a `cfg` operation, a value
-# defined in one block is visible in the blocks that block dominates.
+# defined in one block is visible in the blocks that block dominates. A terminator's
+# results exist once it transfers control, along each of its edges (as the token of
+# Julia's `enter` does in both its successors), so its edges may carry them; its own
+# operands may not use them.
 
 """One problem the verifier found, at an operation (or `NO_OP` for the `IR` as a whole)."""
 struct VerifierIssue
@@ -145,6 +148,8 @@ function verify_use!(v::Verifier, user::Op, i::Integer, val::Value)
     ir = v.ir
     if !isalive(ir, val)
         issue!(v, user, "operand $i uses $val, which does not exist or was erased")
+    elseif i > ir.op_nown[user.id] && ir.val_def[val.id] == user.id
+        # an edge argument carrying the terminator's own result
     elseif !visible(v, val, user)
         issue!(v, user, "operand $i uses $val, which is not visible here")
     end
