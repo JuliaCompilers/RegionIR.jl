@@ -1,0 +1,9 @@
+[deps]
+IRStructurizer = "93e32bba-5bb8-402b-805d-ffb066edee93"
+RegionIR = "630fd58b-dc8c-4c8c-bfa5-caba00dd89d3"
+
+[compat]
+IRStructurizer = "0.8"
+
+[sources]
+RegionIR = {path = ".."}
