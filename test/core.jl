@@ -612,6 +612,27 @@ end end
     @test isempty(problems(ir))
 end end
 
+@testset "verifier: definitions" begin
+    # each result and argument records where it is defined
+    ir, lp = sum_loop()
+    body = only(regions(ir, lp))
+    i, acc = arguments(ir, body)
+    @test isempty(problems(ir))
+    ir.val_index[i.id], ir.val_index[acc.id] = ir.val_index[acc.id], ir.val_index[i.id]
+    @test count(m -> occursin("does not record its definition", m), problems(ir)) == 2
+    ir.val_index[i.id], ir.val_index[acc.id] = ir.val_index[acc.id], ir.val_index[i.id]
+    ir.val_def[i.id] = -ROOT.id
+    @test has_problem(ir, "argument 1 ($i) of region $body does not record")
+    ir.val_def[i.id] = -body.id
+    n, = arguments(ir, ROOT)
+    ir.val_index[n.id] = 2
+    @test has_problem(ir, "argument 1 ($n) of region $ROOT does not record")
+    ir.val_index[n.id] = 1
+    res = only(results(ir, lp))
+    ir.val_index[res.id] = 2
+    @test has_problem(ir, "result 1 ($res) does not record")
+end
+
 @testset "hidden handles in payloads" begin
     ir = IR([Int])
     x, = arguments(ir, ROOT)

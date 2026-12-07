@@ -77,6 +77,11 @@ end
 
 function verify_region!(v::Verifier, r::Region)
     ir = v.ir
+    for (k, a) in enumerate(ir.reg_args[r.id])
+        ir.val_def[a.id] == -r.id && ir.val_index[a.id] == k ||
+            issue!(v, something(owner(ir, r), NO_OP),
+                   "argument $k ($a) of region $r does not record its definition")
+    end
     prev = Int32(0)
     cur = ir.reg_first[r.id]
     if cur == 0
