@@ -6,7 +6,7 @@
 # (`gen.jl` in `ENV["FUZZDIR"]`, by default ~/Julia/tmp/irstructurizer-fuzz), takes each
 # through BACKEND (`legacy`, `cfg` or `exits`, see test/setup.jl) at a few argument types
 # and optimization stops, runs it, and appends one line per configuration to OUT:
-# seed, argument type, `optimize_until`, `promote`, class, message. For `exits` the
+# seed, argument type, `optimize_until`, `promote`, class, message. For `exits` and `single` the
 # `promote` column holds how the lift went instead: `accepted`, `muxed` (irreducible,
 # made reducible with a multiplexer first), or why the function stayed a `cfg` island
 # (`exceptions`). The class is `pass`, `mismatch`,
@@ -72,7 +72,7 @@ function main(start, count, outfile, backend)
                 catch e
                     (:harness, oneline(sprint(showerror, e)))
                 end
-                col = backend isa ExitsBackend ? EXITS_LAST[] : promote
+                col = backend isa Union{ExitsBackend, SingleBackend} ? EXITS_LAST[] : promote
                 println(io, "$seed\t$T\t$ou\t$col\t$cls\t$msg")
                 flush(io)
             end
@@ -80,5 +80,6 @@ function main(start, count, outfile, backend)
     end
 end
 
-const BACKEND = Dict("legacy" => LEGACY, "cfg" => CFG, "exits" => EXITS)[get(ARGS, 4, "cfg")]
+const BACKEND = Dict("legacy" => LEGACY, "cfg" => CFG, "exits" => EXITS,
+                    "single" => SINGLE)[get(ARGS, 4, "cfg")]
 main(parse(Int, ARGS[1]), parse(Int, ARGS[2]), ARGS[3], BACKEND)

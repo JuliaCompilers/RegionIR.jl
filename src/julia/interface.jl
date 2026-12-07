@@ -5,16 +5,20 @@ const EH_KINDS = (K_JL_ENTER, K_JL_LEAVE, K_JL_POP_EXCEPTION, K_JL_THE_EXCEPTION
                   K_JL_UPSILON, K_JL_PHIC)
 
 """
-    lift!(ir; islands=:forbid) -> Union{LiftStats, Nothing}
+    lift!(ir; profile=:exits, islands=:forbid) -> Union{LiftStats, Nothing}
 
-Lift imported IR (in `:cfg` form) to the `:exits` profile. With `islands=:allow`,
-exception handling and irreducible control flow are kept as one `cfg` island (returning
-`nothing`). Otherwise exception handling is a `LiftError`, and irreducible control
-flow is first made reducible with multiplexers (counted in `LiftStats.muxes`), whose
-dispatch tests a discriminator: only such input gets one.
+Lift imported IR (in `:cfg` form) to `profile`, `:exits` or `:single_exit`. With
+`islands=:allow`, exception handling and irreducible control flow are kept as one `cfg`
+island (returning `nothing`). Otherwise exception handling is a `LiftError`, and
+irreducible control flow is made reducible with multiplexers (counted in
+`LiftStats.muxes`), whose dispatch tests a discriminator: for `:exits` only such input
+gets one; `:single_exit` also routes multi-entry continuations and multi-exit loops
+through multiplexers.
 """
-function lift!(ir::IR; islands::Symbol = :forbid)
-    check_profile_args(:exits, islands)
+function lift!(ir::IR; profile::Symbol = :exits, islands::Symbol = :forbid)
+    check_profile_args(profile, islands)
+    profile in (:exits, :single_exit) ||
+        throw(ArgumentError("lift! lifts to :exits or :single_exit, not :$profile"))
     os = collect(ops(ir, ROOT))
     length(os) == 2 && ir.op_kind[os[1].id] == K_CFG ||
         throw(ArgumentError("only IR in :cfg form, as imported, can be lifted"))
@@ -29,6 +33,8 @@ function lift!(ir::IR; islands::Symbol = :forbid)
     end
     a = CFGAnalysis(ir, cfg)
     check_terminators(ir, a)
+    !a.reducible && islands === :allow && return nothing
+    profile === :single_exit && return lift_single!(ir, cfg)
     muxes = 0
     if !a.reducible
         islands === :allow && return nothing
@@ -61,7 +67,7 @@ Import `code` and bring it to `profile`, verifying the result:
 function structurize(code::CC.IRCode; profile::Symbol = :exits, islands::Symbol = :forbid)
     check_profile_args(profile, islands)
     ir = IR(code)
-    profile === :exits && lift!(ir; islands)
+    profile === :cfg || lift!(ir; profile, islands)
     verify(ir; profile, islands)
     return ir
 end

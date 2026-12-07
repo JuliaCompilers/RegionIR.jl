@@ -1,0 +1,183 @@
+# The single-exit lift: execution against Julia, the profile, and what it builds.
+
+using RegionIR: IR, ROOT, Op, kind, ops, regions, operands, results, terminator, edges,
+                walk, verify, LiftError, K_CFG, K_IF, K_LOOP, K_BLOCK, K_YIELD, K_BREAK,
+                K_CONTINUE, K_RETURN, K_UNREACHABLE
+
+se_ops(ir) = (out = Op[]; walk(op -> push!(out, op), ir); out)
+se_ops(ir, k) = filter(op -> kind(ir, op) == k, se_ops(ir))
+
+# Lift `code` to `:single_exit`, verify it, export it, and compare with `f` (a function)
+# or with `code` itself run as is, on every input.
+function single_matches(f, code, inputs; muxes = nothing)
+    ir = IR(code)
+    st = RegionIR.lift!(ir; profile = :single_exit)
+    verify(ir; profile = :single_exit)
+    muxes === nothing || @test st.muxes == muxes
+    back = CC.IRCode(ir)
+    CC.verify_ir(back)
+    oc = rt_lower(back)
+    ref = f === nothing ? rt_lower(code) : f
+    return all(args -> isequal(ref(args...), oc(args...)), inputs), ir
+end
+
+# a loop whose exit is also reached by a path that skips it
+function se_bypass(n, c)
+    s = 0
+    if c
+        for i in 1:n
+            s += i
+        end
+    end
+    return s
+end
+
+# a value computed in the loop and read only on one of its exits
+function se_exit_value(v::Vector{Int}, t::Int)
+    for i in eachindex(v)
+        y = v[i] * 2
+        y == t && return y
+        v[i] < 0 && return -1
+    end
+    return 0
+end
+
+# both arms of a branch in a loop leave it, one by continuing
+function se_both(n)
+    s = 0
+    i = 0
+    while true
+        i += 1
+        i > n && break
+        if isodd(i)
+            s += i
+            continue
+        else
+            s -= 1
+        end
+    end
+    return s
+end
+
+# nested loops whose inner induction variable escapes both
+function se_nested(x::Float32)
+    j = 0
+    for i in 1:2
+        for outer j in 1:2
+            x = x * (i + j)
+        end
+    end
+    return x + j
+end
+
+@testset "single exit" begin
+
+@testset "execution" begin
+    for (f, tt, inputs) in (
+            (se_bypass, Tuple{Int, Bool}, [(n, c) for n in 0:3 for c in (true, false)]),
+            (se_exit_value, Tuple{Vector{Int}, Int}, [([1, 2, 3], 4), ([1, -2, 3], 6), ([1, 2], 9), (Int[], 0)]),
+            (se_both, Tuple{Int}, [(n,) for n in 0:6]),
+            (se_nested, Tuple{Float32}, [(1.5f0,)]),
+            (f1, Tuple{Int, Bool}, [(3, true)]),
+            (f2, Tuple{Vector{Int}, Int}, [([3, 9, 4], t) for t in (9, 4, 100)]),
+            (f3, Tuple{Int, Int}, [(1, 2), (-1, 2), (1, -2)]))
+        code, _ = only(Base.code_ircode(f, tt))
+        ok, _ = single_matches(f, code, inputs)
+        @test ok
+    end
+end
+
+@testset "the shapes of the exits lift" begin
+    add(a, b) = Expr(:call, GlobalRef(Base, :add_int), a, b)
+    mul(a, b) = Expr(:call, GlobalRef(Base, :mul_int), a, b)
+    lt(a, b) = Expr(:call, GlobalRef(Base, :slt_int), a, b)
+    # two entries and two latches with distinct values on all four edges
+    code = build_ir([
+        (stmts = [(GotoIfNot(Argument(2), 3), Any)], succs = [2, 3]),
+        (stmts = [(GotoNode(4), Any)], succs = [4]),
+        (stmts = [(GotoNode(4), Any)], succs = [4]),
+        (stmts = [(PhiNode(Int32[2, 3, 5, 6], Any[10, 20, SSAValue(7), SSAValue(10)]), Int),
+                  (lt(SSAValue(4), 100), Bool), (GotoIfNot(SSAValue(5), 7), Any)], succs = [5, 7]),
+        (stmts = [(add(SSAValue(4), 7), Int), (lt(SSAValue(7), 50), Bool),
+                  (GotoIfNot(SSAValue(8), 4), Any)], succs = [6, 4]),
+        (stmts = [(mul(SSAValue(4), 3), Int), (GotoNode(4), Any)], succs = [4]),
+        (stmts = [(ReturnNode(SSAValue(4)), Any)], succs = Int[]),
+    ], Any[Tuple{}, Bool])
+    entry_preds!(code)
+    ok, ir = single_matches(nothing, code, [(true,), (false,)])
+    @test ok
+    @test length(se_ops(ir, K_CONTINUE)) == 1     # one latch
+    # the entry block heads a loop whose back edge swaps two carries
+    code = build_ir([
+        (stmts = [(PhiNode(Int32[0, 2], Any[1, SSAValue(2)]), Int),
+                  (PhiNode(Int32[0, 2], Any[2, SSAValue(1)]), Int),
+                  (PhiNode(Int32[0, 2], Any[0, SSAValue(6)]), Int),
+                  (lt(SSAValue(3), Argument(2)), Bool), (GotoIfNot(SSAValue(4), 3), Any)], succs = [2, 3]),
+        (stmts = [(add(SSAValue(3), 1), Int), (GotoNode(1), Any)], succs = [1]),
+        (stmts = [(Expr(:call, GlobalRef(Base, :sub_int), SSAValue(1), SSAValue(2)), Int),
+                  (ReturnNode(SSAValue(8)), Any)], succs = Int[]),
+    ], Any[Tuple{}, Int])
+    entry_preds!(code)
+    ok, _ = single_matches(nothing, code, [(n,) for n in 0:5])
+    @test ok
+    # irreducible control flow: a multiplexer, then the lift
+    code = build_ir([
+        (stmts = [(GotoIfNot(Argument(2), 3), Any)], succs = [2, 3]),
+        (stmts = [(PhiNode(Int32[1, 4], Any[0, SSAValue(8)]), Int),
+                  (add(SSAValue(2), 1), Int), (GotoNode(3), Any)], succs = [3]),
+        (stmts = [(PhiNode(Int32[1, 2], Any[100, SSAValue(3)]), Int),
+                  (lt(SSAValue(5), 10), Bool), (GotoIfNot(SSAValue(6), 5), Any)], succs = [4, 5]),
+        (stmts = [(add(SSAValue(5), 2), Int), (GotoNode(2), Any)], succs = [2]),
+        (stmts = [(ReturnNode(SSAValue(5)), Any)], succs = Int[]),
+    ], Any[Tuple{}, Bool])
+    entry_preds!(code)
+    ok, _ = single_matches(nothing, code, [(true,), (false,)])
+    @test ok
+    # a phi narrower than its one input, and one without any
+    code = build_ir([
+        (stmts = [(Expr(:call, GlobalRef(Base, :identity), Argument(2)), Any),
+                  (GotoIfNot(Argument(3), 3), Any)], succs = [2, 3]),
+        (stmts = [(PhiNode(Int32[1], Any[SSAValue(1)]), Int),
+                  (ReturnNode(SSAValue(3)), Any)], succs = Int[]),
+        (stmts = [(ReturnNode(0), Any)], succs = Int[]),
+    ], Any[Tuple{}, Int, Bool])
+    entry_preds!(code)
+    ok, ir = single_matches(nothing, code, [(5, true), (5, false)])
+    @test ok
+    @test RegionIR.type(ir, only(results(ir, only(se_ops(ir, K_BLOCK))))) == Int
+end
+
+@testset "profile" begin
+    code, _ = only(Base.code_ircode(f2, Tuple{Vector{Int}, Int}))
+    single = structurize(code; profile = :single_exit)
+    @test isempty(verify(single; profile = :single_exit, throw = false))
+    # the exits lift returns from inside the loop, which single exit does not allow
+    exits = structurize(code)
+    msgs = [i.message for i in verify(exits; profile = :single_exit, throw = false)]
+    @test any(contains("core.return inside a loop"), msgs)
+    # single-exit output is also valid with exits
+    @test isempty(verify(single; profile = :exits, throw = false))
+    # one loop, and it is left only by breaking out of it
+    lp = only(se_ops(single, K_LOOP))
+    @test isempty(filter(op -> RegionIR.encloses(single, only(regions(single, lp)),
+                                                 RegionIR.parent(single, op)),
+                         se_ops(single, K_RETURN)))
+end
+
+@testset "exception handling stays an island" begin
+    function h(x)
+        try
+            x > 0 && error("no")
+            return 1
+        catch
+            return 2
+        end
+    end
+    code, _ = only(Base.code_ircode(h, Tuple{Int}))
+    err = try structurize(code; profile = :single_exit); nothing catch e; e end
+    @test err isa LiftError && err.reason === :exceptions
+    ir = structurize(code; profile = :single_exit, islands = :allow)
+    @test kind(ir, first(ops(ir, ROOT))) == K_CFG
+end
+
+end

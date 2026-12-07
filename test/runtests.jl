@@ -15,6 +15,8 @@ include("setup.jl")
     include("edit.jl")
     include("structurize.jl")
     include("scf.jl")
+    include("single.jl")
+    include("profiles.jl")
 end
 
 # a module of its own: the legacy files define globals and redefine names

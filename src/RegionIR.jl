@@ -50,6 +50,8 @@ include("dialects/scf.jl")
 include("structurize/cfg.jl")
 include("structurize/exits.jl")
 include("structurize/multiplex.jl")
+include("structurize/normalize.jl")
+include("structurize/single.jl")
 include("structurize/profiles.jl")
 include("structurize/loops.jl")
 
