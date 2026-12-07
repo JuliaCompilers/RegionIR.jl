@@ -776,7 +776,32 @@ end
     unlisten!(ir, f)
     RegionIR.insert!(ir, before(yop), K_TEST_EFFECT, s.x)
     @test length(seen) == 4
+
+    # a listener that removes itself, or adds another, while it is told of an event
+    ir, s = sample()
+    heard = Symbol[]
+    l1 = listen!(ir) do ir, ev
+        push!(heard, :first)
+        unlisten!(ir, l1)
+        listen!((ir, ev) -> push!(heard, :third), ir)
+    end
+    listen!((ir, ev) -> push!(heard, :second), ir)
+    RegionIR.insert!(ir, before(s.ifop), K_TEST_EFFECT, s.x)
+    @test heard == [:first, :second]
+    RegionIR.insert!(ir, before(s.ifop), K_TEST_EFFECT, s.x)
+    @test heard == [:first, :second, :second, :third]
+    # ... from the next event of the same edit on
+    ir, s = sample()
+    heard = Symbol[]
+    l1 = listen!(ir) do ir, ev
+        push!(heard, :first)
+        unlisten!(ir, l1)
+    end
+    listen!((ir, ev) -> push!(heard, :second), ir)
+    @test replace_uses!(ir, s.y => s.x) == 3
+    @test heard == [:first, :second, :second, :second]
 end
+
 
 @testset "random edit sequences" begin
     outcomes = Dict{Pair{Int, Symbol}, Int}()

@@ -34,10 +34,11 @@ end
 
 Call `f(ir, event::EditEvent)` after every edit of `ir`. Remove it with `unlisten!`.
 The edit is complete when `f` runs: an exception `f` throws propagates to the caller of
-the edit, which is not undone.
+the edit, which is not undone. A listener added or removed while an event is announced
+takes effect from the next event on.
 """
-listen!(f, ir::IR) = (push!(ir.listeners, f); f)
-unlisten!(ir::IR, f) = (filter!(g -> g !== f, ir.listeners); ir)
+listen!(f, ir::IR) = (ir.listeners = push!(copy(ir.listeners), f); f)
+unlisten!(ir::IR, f) = (ir.listeners = filter(g -> g !== f, ir.listeners); ir)
 
 """
     invalidate_facts!(ext, ir, event)
@@ -73,6 +74,8 @@ function notify!(ir::IR, evs::Vector{EditEvent})
     for ev in evs
         invalidate_facts!(ir.ext, ir, ev)
     end
+    # (`listen!` and `unlisten!` replace the list rather than change it, so each event
+    # goes to the listeners there were when it was announced)
     for ev in evs, f in ir.listeners
         f(ir, ev)
     end
