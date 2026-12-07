@@ -440,6 +440,21 @@ end
     back = CC.IRCode(r)
     @test isempty(differences(code, back))
     @test isempty(rt_compare(Any[], conditional_upsilon, rt_lower(back), [(-1,), (3,), (7,)]))
+    # an edit that leaves the arm with one of the upsilons unreachable: export leaves it
+    # out of the phic too
+    RegionIR.forget_facts!(r)
+    br = only(filter(op -> kind(r, op) == K_CONDBR &&
+                           any(u -> RegionIR.encloses(r, RegionIR.parent(r, u),
+                                                      RegionIR.entry_region(target(r, edges(r, op)[1]))) ||
+                                    RegionIR.parent(r, u) == RegionIR.entry_region(target(r, edges(r, op)[1])),
+                               ups), all_ops(r)))
+    skip = edges(r, br)[2]
+    RegionIR.replace_terminator!(r, RegionIR.parent(r, br), K_BR;
+                                 edges = ((target(r, skip), [unpack(r, o) for o in arguments(r, skip)]),))
+    verify(r; profile = :cfg)
+    back = CC.IRCode(r)
+    CC.verify_ir(back)
+    @test rt_lower(back)(7) == 0
 
     # a valueless upsilon (a variable undefined on that path), phics in two handlers,
     # and an `enter` whose region is entered with block arguments

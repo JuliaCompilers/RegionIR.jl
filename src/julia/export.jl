@@ -1,53 +1,75 @@
-# Export: an `IR` in `:cfg` form back to `IRCode`.
+# Export: an `IR` back to `IRCode`, structured or in `:cfg` form.
 #
-# Blocks are laid out in region order. A `br` to the next block falls through unless it
-# was imported from an explicit `GotoNode`; a block that would be empty gets one. Julia
-# requires the true edge of a `GotoIfNot` and the normal edge of an `EnterNode` to fall
-# through, so where that successor is not the next block a block that only jumps to it is
-# inserted. So it is for the first edge of a `condbr` or `enter` whose two edges reach the
-# same block, so that the two edges come from different predecessors (a phi lists each
-# once) and a `GotoIfNot` does not jump to the block it falls through to (Julia rejects
-# that). The first block's phis take their entry input (edge 0) from the
-# `cfg` operation's operands.
+# A layout pass walks the region tree and cuts it into basic blocks, in order: an
+# operation that owns regions ends the block it is in, each of its regions starts one
+# (except a `block`'s body, which only the `block` enters and which continues where it
+# is), and its completion, if a transfer laid out in its regions reaches it, starts the
+# block after them. A region's arguments, and the results of an operation that owns
+# regions, become phis at the start of the block where their region starts or their
+# operation completes; every transfer into them is recorded with the block it actually
+# leaves from, and supplies one input per phi. What follows an operation that never
+# completes is not exported, nor is a block of a `cfg` that only such code branches to.
+#
+# Within a `cfg` operation blocks keep their order. A `br` to the next block falls
+# through unless it was imported from an explicit `GotoNode`; a block that would be
+# empty gets one. Julia requires the true edge of a `GotoIfNot` and the normal edge of
+# an `EnterNode` to fall through, so where that successor is not the next block a block
+# that only jumps to it is inserted. So it is for the first edge of a `condbr` or `enter`
+# whose two edges reach the same block, so that the two edges come from different
+# predecessors (a phi lists each once) and a `GotoIfNot` does not jump to the block it
+# falls through to (Julia rejects that). A `cfg` at the start of the function is entered
+# by the function itself: its first block is the function's first, and its phis take
+# their entry input (edge 0) from the `cfg` operation's operands. Exporting what
+# [`IR(::IRCode)`](@ref IR) imported therefore reproduces it.
 
 """
     IRCode(ir::IR) -> IRCode
 
-Export `ir`, which must be in `:cfg` form (as [`IR(::IRCode)`](@ref IR) produces), to
-Julia IR.
+Export `ir`, imported from Julia IR and then possibly edited or lifted, to Julia IR.
 """
 function CC.IRCode(ir::IR)
     info = julia_info(ir)
-    cfg = cfg_of(ir)
-    ex = Exporter(ir, info, cfg)
-    layout!(ex)
+    ex = Exporter(ir, info)
+    live_targets!(ex, ROOT, Set{Target}())
+    entry = new_block!(ex, Value[])
+    layout_region!(ex, ROOT, entry)
     emit!(ex)
     return assemble(ex)
 end
 
-# The `cfg` operation of a function in `:cfg` form: `[cfg; unreachable]` at the root.
-function cfg_of(ir::IR)
-    os = collect(ops(ir, ROOT))
-    length(os) == 2 && ir.op_kind[os[1].id] == K_CFG && ir.op_kind[os[2].id] == K_UNREACHABLE &&
-        isempty(results(ir, os[1])) ||
-        throw(ArgumentError("only IR in :cfg form can be exported to IRCode for now"))
-    return os[1]
+# How a block ends.
+const END_GOTO = 0x01       # jump to `dest`, falling through where it is the next block
+const END_COND = 0x02       # `GotoIfNot cond, dest`; falls through to the next block
+const END_STMT = 0x03       # the statement of terminator `op` (`return`, `unreachable`, `enter`)
+
+mutable struct OutBlock
+    phis::Vector{Value}         # values defined at its start
+    ops::Vector{Op}             # operations, one statement each
+    ends::UInt8
+    dest::Target                # where END_GOTO and END_COND jump
+    op::Op                      # the operation whose location and flags the jump has
+    explicit::Bool              # END_GOTO: a `GotoNode` even if it falls through
+    cond::Operand               # END_COND
+    trampoline::Bool            # only jumps for the block before it: `op`'s location,
+                                # no flags, type or call info
 end
 
-# One basic block of the output: a region, or a trampoline that jumps to `target`.
-struct OutBlock
-    region::Region              # NO_REGION for a trampoline
-    target::Region              # trampoline: where it jumps
-    edge::Edge                  # trampoline: the edge whose arguments it forwards
+# A transfer into a target, from output block `from` (0: the function's entry), with one
+# operand per phi.
+struct Transfer
+    from::Int
+    target::Target
+    args::Vector{Operand}
 end
 
 mutable struct Exporter
     ir::IR
     info::JuliaInfo
-    cfg::Op
     blocks::Vector{OutBlock}
-    number::Dict{Region, Int}           # block number of each region
-    via::Dict{Edge, Int}                # edges routed through a trampoline
+    start::Dict{Target, Int}            # the block each target starts
+    transfers::Vector{Transfer}
+    reached::Set{Target}                # targets of the transfers laid out
+    live::Set{Region}                   # the blocks of `cfg`s that are laid out
     # the statement stream
     stmt::Vector{Any}
     type::Vector{Any}
@@ -56,50 +78,231 @@ mutable struct Exporter
     loc::Vector{Loc}
     ranges::Vector{UnitRange{Int}}
     ssa::Dict{Value, Int}
-    phis::Vector{Tuple{Int, Region}}    # (statement, block) of each phi to fill in
     used::BitVector                     # per value: whether anything uses it
 end
 
-Exporter(ir, info, cfg) = Exporter(ir, info, cfg, OutBlock[], Dict{Region, Int}(),
-                                   Dict{Edge, Int}(), Any[], Any[], UInt32[], Any[], Loc[],
-                                   UnitRange{Int}[], Dict{Value, Int}(), Tuple{Int, Region}[],
-                                   used_values(ir))
+Exporter(ir::IR, info::JuliaInfo) =
+    Exporter(ir, info, OutBlock[], Dict{Target, Int}(), Transfer[], Set{Target}(),
+             Set{Region}(), Any[], Any[], UInt32[], Any[], Loc[], UnitRange{Int}[],
+             Dict{Value, Int}(), used_values(ir))
 
 # `IR_FLAG_UNUSED` where import found it and the statement's values are still unused (a
 # terminator has none to use)
 unused_flag(ex::Exporter, was::Bool, vs) =
     was && !any(v -> ex.used[v.id], vs) ? UNUSED_FLAG : UInt32(0)
 
-const NO_EDGE = Edge(NO_OP, 0)
+const NO_TARGET = Target(0x00, 0)
 
-# Decide the block order: each region, followed by the trampolines its terminator needs.
-function layout!(ex::Exporter)
+function new_block!(ex::Exporter, phis)
+    push!(ex.blocks, OutBlock(collect(Value, phis), Op[], 0x00, NO_TARGET, NO_OP, false,
+                              ABSENT_OPERAND, false))
+    return length(ex.blocks)
+end
+
+function goto!(ex::Exporter, bi::Int, t::Target, op::Op; explicit::Bool = false)
+    b = ex.blocks[bi]
+    b.ends = END_GOTO
+    b.dest = t
+    b.op = op
+    b.explicit = explicit
+end
+
+function transfer!(ex::Exporter, from::Int, t::Target, args)
+    push!(ex.transfers, Transfer(from, t, collect(Operand, args)))
+    push!(ex.reached, t)
+end
+
+
+## layout
+
+# Add to `acc` the targets of the transfers in region `r` that are made, and record in
+# `ex.live` the blocks of each `cfg` that its entry reaches through them. What follows
+# an operation that nothing completes makes no transfer.
+function live_targets!(ex::Exporter, r::Region, acc::Set{Target})
     ir = ex.ir
-    rs = collect(regions(ir, ex.cfg))
-    for (k, r) in enumerate(rs)
-        push!(ex.blocks, OutBlock(r, NO_REGION, NO_EDGE))
-        ex.number[r] = length(ex.blocks)
-        t = terminator(ir, r)
-        next = k < length(rs) ? rs[k + 1] : NO_REGION
-        kd = ir.op_kind[t.id]
-        if kd == K_CONDBR || kd == K_JL_ENTER
-            es = edges(ir, t)
-            fall = entry_region(target(ir, es[1]))
-            both = length(es) == 2 && entry_region(target(ir, es[2])) == fall
-            if fall != next || both
-                push!(ex.blocks, OutBlock(NO_REGION, fall, es[1]))
-                ex.via[es[1]] = length(ex.blocks)
+    for op in ops(ir, r)
+        k = ir.op_kind[op.id]
+        if isterminator(k)
+            foreach(e -> push!(acc, target(ir, e)), edges(ir, op))
+            return
+        elseif ownsregions(k)
+            inner = Set{Target}()
+            if k == K_CFG
+                first_r = first(regions(ir, op))
+                push!(ex.live, first_r)
+                work = [first_r]
+                while !isempty(work)
+                    out = Set{Target}()
+                    live_targets!(ex, pop!(work), out)
+                    union!(inner, out)
+                    for t in out
+                        isentry(t) && ir.reg_owner[t.id] == op || continue
+                        b = entry_region(t)
+                        b in ex.live || (push!(ex.live, b); push!(work, b))
+                    end
+                end
+            else
+                foreach(sub -> live_targets!(ex, sub, inner), regions(ir, op))
             end
+            union!(acc, inner)
+            completion(op) in inner || return
         end
     end
 end
 
-block_number(ex::Exporter, r::Region) = ex.number[r]
+# Lay out the operations of region `r` from block `cur` on.
+function layout_region!(ex::Exporter, r::Region, cur::Int)
+    ir = ex.ir
+    for op in ops(ir, r)
+        k = ir.op_kind[op.id]
+        if isterminator(k)
+            layout_terminator!(ex, op, cur, NO_REGION)
+            return
+        elseif ownsregions(k)
+            cur = layout_owner!(ex, op, cur)
+            cur == 0 && return          # it never completes: the rest is dead
+        else
+            push!(ex.blocks[cur].ops, op)
+        end
+    end
+    error("region $r has no terminator")
+end
 
-# The block an edge comes from in the output: its terminator's, or its trampoline.
-function edge_source_block(ex::Exporter, e::Edge)
-    haskey(ex.via, e) && return ex.via[e]
-    return ex.number[ex.ir.op_parent[e.op.id]]
+# Lay out `op`, which owns regions, entered from block `cur`; returns the block that
+# starts where it completes, or 0 if nothing completes it.
+function layout_owner!(ex::Exporter, op::Op, cur::Int)
+    ir = ex.ir
+    k = ir.op_kind[op.id]
+    rs = regions(ir, op)
+    if k == K_IF
+        then_r, else_r = rs
+        b = ex.blocks[cur]
+        b.ends = END_COND
+        b.cond = operands(ir, op)[1]
+        b.dest = entry(else_r)
+        b.op = op
+        layout_entry!(ex, then_r)
+        layout_entry!(ex, else_r)
+    elseif k == K_LOOP
+        body = only(rs)
+        goto!(ex, cur, entry(body), op)
+        transfer!(ex, cur, entry(body), operands(ir, op))
+        layout_entry!(ex, body)
+    elseif k == K_BLOCK
+        layout_region!(ex, only(rs), cur)
+    elseif k == K_CFG
+        live = Region[r for r in rs if r in ex.live]
+        next(i) = i < length(live) ? live[i + 1] : NO_REGION
+        first_r = first(live)
+        b = ex.blocks[cur]
+        if cur == 1 && isempty(b.phis) && isempty(b.ops) && isempty(ex.start)
+            # the function enters it, and nothing else enters the function's first block
+            append!(b.phis, arguments(ir, first_r))
+            ex.start[entry(first_r)] = cur
+            transfer!(ex, 0, entry(first_r), operands(ir, op))
+            layout_cfg_block!(ex, first_r, next(1), cur)
+        else
+            goto!(ex, cur, entry(first_r), op)
+            transfer!(ex, cur, entry(first_r), operands(ir, op))
+            layout_cfg_block!(ex, first_r, next(1), new_block!(ex, arguments(ir, first_r)))
+        end
+        for i in 2:length(live)
+            layout_cfg_block!(ex, live[i], next(i), new_block!(ex, arguments(ir, live[i])))
+        end
+    else
+        throw(ArgumentError("cannot export $k to Julia IR"))
+    end
+    completion(op) in ex.reached || return 0
+    c = new_block!(ex, results(ir, op))
+    ex.start[completion(op)] = c
+    return c
+end
+
+function layout_entry!(ex::Exporter, r::Region)
+    bi = new_block!(ex, arguments(ex.ir, r))
+    ex.start[entry(r)] = bi
+    layout_region!(ex, r, bi)
+end
+
+# Lay out block `r` of a `cfg` from output block `bi` on; `next` is the block laid out
+# after it.
+function layout_cfg_block!(ex::Exporter, r::Region, next::Region, bi::Int)
+    ir = ex.ir
+    ex.start[entry(r)] = bi
+    cur = bi
+    for op in ops(ir, r)
+        k = ir.op_kind[op.id]
+        if isterminator(k)
+            layout_terminator!(ex, op, cur, next)
+            return
+        elseif ownsregions(k)
+            cur = layout_owner!(ex, op, cur)
+            cur == 0 && return
+        else
+            push!(ex.blocks[cur].ops, op)
+        end
+    end
+end
+
+# The terminator `t` ends block `cur`. In a `cfg`, `next` is the block that follows.
+function layout_terminator!(ex::Exporter, t::Op, cur::Int, next::Region)
+    ir = ex.ir
+    k = ir.op_kind[t.id]
+    b = ex.blocks[cur]
+    if k == K_BR || k == K_CONTINUE || k == K_BREAK
+        e = only(edges(ir, t))
+        tg = target(ir, e)
+        goto!(ex, cur, tg, t; explicit = k == K_BR && ex.info.goto[t])
+        transfer!(ex, cur, tg, arguments(ir, e))
+    elseif k == K_YIELD
+        e = edges(ir, t)
+        isempty(e) && throw(ArgumentError("$t yields to an operation that cannot complete"))
+        tg = target(ir, first(e))
+        goto!(ex, cur, tg, t)
+        transfer!(ex, cur, tg, arguments(ir, first(e)))
+    elseif k == K_CONDBR || k == K_JL_ENTER
+        es = edges(ir, t)
+        fall = target(ir, es[1])
+        both = length(es) == 2 && target(ir, es[2]) == fall
+        if k == K_CONDBR
+            b.ends = END_COND
+            b.cond = operands(ir, t)[1]
+            b.dest = target(ir, es[2])
+            b.op = t
+        else
+            # Julia reaches a handler through a block of its own, so a phi there cannot
+            # take a value on that edge: values cross it through upsilons and phics
+            length(es) == 2 && !all(isabsent, arguments(ir, es[2])) &&
+                throw(ArgumentError("$t: the handler edge of an enter cannot carry values to Julia IR"))
+            b.ends = END_STMT
+            b.op = t
+        end
+        if fall != entry(next) || both
+            tb = new_block!(ex, Value[])
+            goto!(ex, tb, fall, t; explicit = true)
+            ex.blocks[tb].trampoline = true
+            transfer!(ex, tb, fall, arguments(ir, es[1]))
+        else
+            transfer!(ex, cur, fall, arguments(ir, es[1]))
+        end
+        k == K_CONDBR && transfer!(ex, cur, b.dest, arguments(ir, es[2]))
+    elseif k == K_RETURN || k == K_UNREACHABLE
+        b.ends = END_STMT
+        b.op = t
+    else
+        throw(ArgumentError("cannot export $k to Julia IR"))
+    end
+end
+
+
+## emission
+
+# Whether block `bi`, which ends in a jump, needs a `GotoNode` for it.
+function emits_goto(ex::Exporter, bi::Int)
+    b = ex.blocks[bi]
+    b.explicit && return true
+    ex.start[b.dest] == bi + 1 || return true
+    return isempty(b.phis) && isempty(b.ops)        # a block needs a statement
 end
 
 function push_stmt!(ex::Exporter, @nospecialize(stmt), @nospecialize(T), flag, @nospecialize(inf), loc)
@@ -131,100 +334,85 @@ function emit!(ex::Exporter)
     ir = ex.ir
     # number the values first: a phi input can come from a later block
     n = 0
-    for ob in ex.blocks
-        if ob.region == NO_REGION
+    for (bi, b) in enumerate(ex.blocks)
+        for v in b.phis
+            ex.ssa[v] = (n += 1)
+        end
+        for op in b.ops
+            ex.ssa[only(results(ir, op))] = (n += 1)
+        end
+        if b.ends == END_STMT
             n += 1
-            continue
-        end
-        for a in arguments(ir, ob.region)
-            ex.ssa[a] = (n += 1)
-        end
-        for op in ops(ir, ob.region)
-            k = ir.op_kind[op.id]
-            if !isterminator(k)
-                ex.ssa[only(results(ir, op))] = (n += 1)
-            elseif k == K_JL_ENTER
-                ex.ssa[only(results(ir, op))] = (n += 1)
-            elseif emits_terminator(ex, ob, op)
-                n += 1
-            end
+            ir.op_kind[b.op.id] == K_JL_ENTER && (ex.ssa[only(results(ir, b.op))] = n)
+        elseif b.ends == END_COND || emits_goto(ex, bi)
+            n += 1
         end
     end
-    for (bi, ob) in enumerate(ex.blocks)
+    for (bi, b) in enumerate(ex.blocks)
         start = length(ex.stmt) + 1
-        if ob.region == NO_REGION
-            t = ob.edge.op
-            push_stmt!(ex, Core.GotoNode(ex.number[ob.target]), Any, UInt32(0),
-                       CC.NoCallInfo(), ir.op_loc[t.id])
-        else
-            emit_block!(ex, bi, ob.region)
-        end
+        emit_block!(ex, bi, b)
         push!(ex.ranges, start:length(ex.stmt))
     end
     @assert length(ex.stmt) == n
     fill_phis!(ex)
 end
 
-# Whether the terminator of `ob` becomes a statement, or the block falls through.
-function emits_terminator(ex::Exporter, ob::OutBlock, t::Op)
-    ir = ex.ir
-    ir.op_kind[t.id] == K_BR || return true
-    bi = ex.number[ob.region]
-    tgt = entry_region(target(ir, only(edges(ir, t))))
-    ex.info.goto[t] && return true
-    bi < length(ex.blocks) && ex.blocks[bi + 1].region == tgt || return true
-    # a block needs at least one statement
-    return isempty(arguments(ir, ob.region)) && first_op(ir, ob.region) == t
-end
-
-function emit_block!(ex::Exporter, bi::Int, r::Region)
+function emit_block!(ex::Exporter, bi::Int, b::OutBlock)
     ir, info = ex.ir, ex.info
-    for a in arguments(ir, r)
-        flag = info.arg_flags[a] & ~UNUSED_FLAG | unused_flag(ex, info.arg_unused[a], (a,))
-        i = push_stmt!(ex, nothing, value_type(ex, a), flag, CC.NoCallInfo(), info.arg_loc[a])
-        @assert i == ex.ssa[a]
-        push!(ex.phis, (i, r))
+    for v in b.phis
+        flag = info.arg_flags[v] & ~UNUSED_FLAG | unused_flag(ex, info.arg_unused[v], (v,))
+        i = push_stmt!(ex, nothing, value_type(ex, v), flag, CC.NoCallInfo(), info.arg_loc[v])
+        @assert i == ex.ssa[v]
     end
-    for op in ops(ir, r)
+    for op in b.ops
+        v = only(results(ir, op))
+        flag = ir.op_flags[op.id] & ~UNUSED_FLAG | unused_flag(ex, info.unused[op], (v,))
+        i = push_stmt!(ex, export_stmt(ex, op, ir.op_kind[op.id]), value_type(ex, v), flag,
+                       info.info[op], ir.op_loc[op.id])
+        @assert i == ex.ssa[v]
+    end
+    op = b.op
+    if b.trampoline
+        push_stmt!(ex, Core.GotoNode(ex.start[b.dest]), Any, UInt32(0), CC.NoCallInfo(),
+                   ir.op_loc[op.id])
+    elseif b.ends == END_GOTO
+        emits_goto(ex, bi) || return
+        push_term!(ex, op, Core.GotoNode(ex.start[b.dest]))
+    elseif b.ends == END_COND
+        push_term!(ex, op, Core.GotoIfNot(export_operand(ex, b.cond), ex.start[b.dest]))
+    elseif b.ends == END_STMT
         k = ir.op_kind[op.id]
-        loc = ir.op_loc[op.id]
-        flag = ir.op_flags[op.id] & ~UNUSED_FLAG | unused_flag(ex, info.unused[op], results(ir, op))
-        inf = info.info[op]
-        if !isterminator(k)
-            v = only(results(ir, op))
-            i = push_stmt!(ex, export_stmt(ex, op, k), value_type(ex, v), flag, inf, loc)
-            @assert i == ex.ssa[v]
-            continue
-        end
-        emits_terminator(ex, ex.blocks[bi], op) || continue
-        T = ir.op_nres[op.id] == 0 ? info.stmt_type[op] : value_type(ex, only(results(ir, op)))
-        stmt = if k == K_BR
-            Core.GotoNode(ex.number[entry_region(target(ir, only(edges(ir, op))))])
-        elseif k == K_CONDBR
-            dest = ex.number[entry_region(target(ir, edges(ir, op)[2]))]
-            Core.GotoIfNot(export_operand(ex, operands(ir, op)[1]), dest)
-        elseif k == K_RETURN
+        stmt = if k == K_RETURN
             Core.ReturnNode(export_operand(ex, operands(ir, op)[1]))
         elseif k == K_UNREACHABLE
             Core.ReturnNode()
-        elseif k == K_JL_ENTER
+        else # K_JL_ENTER
             es = edges(ir, op)
-            # Julia reaches a handler through a block of its own, so a phi there cannot
-            # take a value on that edge: values cross it through upsilons and phics
-            length(es) == 2 && !all(isabsent, arguments(ir, es[2])) &&
-                throw(ArgumentError("$op: the handler edge of an enter cannot carry values to Julia IR"))
-            handler = length(es) == 2 ? ex.number[entry_region(target(ir, es[2]))] : 0
+            handler = length(es) == 2 ? ex.start[target(ir, es[2])] : 0
             sc = operands(ir, op)
             isempty(sc) ? Core.EnterNode(handler) :
                           Core.EnterNode(handler, export_operand(ex, sc[1]))
-        elseif k == K_YIELD && isempty(operands(ir, op))
-            Core.ReturnNode()           # completes the cfg, which is followed by unreachable
-        else
-            throw(ArgumentError("cannot export $k in :cfg form"))
         end
-        i = push_stmt!(ex, stmt, T, flag, inf, loc)
+        i = push_term!(ex, op, stmt)
         k == K_JL_ENTER && @assert i == ex.ssa[only(results(ir, op))]
+    else
+        error("block $bi has no end")
     end
+end
+
+# The statement of a terminator, or of the jump an operation that owns regions makes,
+# with that operation's location and flags.
+function push_term!(ex::Exporter, op::Op, @nospecialize(stmt))
+    ir, info = ex.ir, ex.info
+    res = results(ir, op)
+    if isterminator(ir.op_kind[op.id])
+        T = isempty(res) ? info.stmt_type[op] : value_type(ex, only(res))
+        flag = ir.op_flags[op.id] & ~UNUSED_FLAG | unused_flag(ex, info.unused[op], res)
+        inf = info.info[op]
+    else
+        T, flag, inf = Any, ir.op_flags[op.id] & ~UNUSED_FLAG, CC.NoCallInfo()
+    end
+    return push_stmt!(ex, stmt, T, flag, inf, ir.op_loc[op.id])
 end
 
 function export_stmt(ex::Exporter, op::Op, k::Kind)
@@ -237,7 +425,9 @@ function export_stmt(ex::Exporter, op::Op, k::Kind)
     elseif k == K_JL_UPSILON
         return isempty(args) ? Core.UpsilonNode() : Core.UpsilonNode(only(args))
     elseif k == K_JL_PHIC
-        vals = Any[Core.SSAValue(ex.ssa[only(results(ir, token(o)))]) for o in operands(ir, op)]
+        # an upsilon in code that is not exported never runs
+        vals = Any[Core.SSAValue(ex.ssa[v]) for o in operands(ir, op)
+                   for v in (only(results(ir, token(o))),) if haskey(ex.ssa, v)]
         return Core.PhiCNode(vals)
     elseif k == K_JL_INVOKE
         return Expr(:invoke, attributes(ir, op).target, args...)
@@ -249,39 +439,33 @@ function export_stmt(ex::Exporter, op::Op, k::Kind)
     return Expr(head, args...)
 end
 
-# Each block argument becomes a phi with one input per incoming edge. An absent input is
-# left out, which means the same as listing the edge with an unassigned value.
+# Each phi gets one input per transfer into its target. An absent input is left out,
+# which means the same as listing the edge with an unassigned value.
 function fill_phis!(ex::Exporter)
     ir = ex.ir
-    incoming_edges = Dict{Region, Vector{Edge}}()
-    for r in regions(ir, ex.cfg)
-        t = terminator(ir, r)
-        isexplicit(ir, t) || continue
-        for e in edges(ir, t)
-            tg = target(ir, e)
-            isentry(tg) || continue
-            push!(get!(Vector{Edge}, incoming_edges, Region(tg.id)), e)
-        end
+    preds = Dict{Target, Vector{Transfer}}()
+    for tr in ex.transfers
+        push!(get!(Vector{Transfer}, preds, tr.target), tr)
     end
-    entry_block = first(regions(ir, ex.cfg))
-    for (i, r) in ex.phis
-        k = i - first(ex.ranges[ex.number[r]]) + 1
-        preds = Int32[]
-        vals = Any[]
-        if r == entry_block
-            o = operands(ir, ex.cfg)[k]
-            if !isabsent(o)
-                push!(preds, Int32(0))
+    for (t, trs) in preds
+        haskey(ex.start, t) || continue     # an exit
+        b = ex.blocks[ex.start[t]]
+        phis = isentry(t) ? arguments(ir, entry_region(t)) : results(ir, completed_op(t))
+        for (k, v) in enumerate(phis)
+            edges_ = Int32[]
+            vals = Any[]
+            for tr in trs
+                o = tr.args[k]
+                isabsent(o) && continue
+                push!(edges_, Int32(tr.from))
                 push!(vals, export_operand(ex, o))
             end
+            ex.stmt[ex.ssa[v]] = Core.PhiNode(edges_, vals)
         end
-        for e in get(incoming_edges, r, Edge[])
-            o = arguments(ir, e)[k]
-            isabsent(o) && continue
-            push!(preds, Int32(edge_source_block(ex, e)))
-            push!(vals, export_operand(ex, o))
-        end
-        ex.stmt[i] = Core.PhiNode(preds, vals)
+    end
+    # phis nothing transfers into
+    for b in ex.blocks, v in b.phis
+        ex.stmt[ex.ssa[v]] === nothing && (ex.stmt[ex.ssa[v]] = Core.PhiNode())
     end
 end
 
