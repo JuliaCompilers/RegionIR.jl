@@ -47,10 +47,11 @@ end
     verify(ir; profile=nothing, islands=:forbid, throw=true) -> Vector{VerifierIssue}
 
 Check that `ir` is well formed: region structure and order, kind schemas, operand roles,
-visibility of every use, edge targets and the arity of every transfer. With a `profile`
-(`:cfg` or `:exits`), also that `ir` has that form; `islands=:allow` lets an `:exits`
-IR keep unstructured `cfg` islands. Throws a `VerifierError` listing the problems, or
-returns them when `throw=false`.
+the definition each value records, visibility of every use, edge targets, the arity of
+every transfer and the checks of each kind. With a `profile` (`:cfg`, `:exits` or
+`:single_exit`, see [`structurize`](@ref)), also that `ir` has that form; with
+`islands=:allow`, `:exits` and `:single_exit` IR may keep unstructured `cfg` islands.
+Throws a `VerifierError` listing the problems, or returns them when `throw=false`.
 """
 function verify(ir::IR; profile::Union{Nothing, Symbol} = nothing, islands::Symbol = :forbid,
                 throw::Bool = true)
