@@ -59,6 +59,12 @@ terminator shows. Generic passes and the verifier use only this.
   [`remove_input!`](@ref), which check and apply them. An owner without them cannot have
   the signatures of its entry successors changed generically; its dialect supplies the
   edit instead.
+
+Like a kind's `check` (see [`register_kind!`](@ref)), the answers may depend on `op`'s own
+operands, attributes and signature, the structure and signatures of its regions, and the
+kinds and region positions of the operations around it, but not on the operands or
+attributes of other operations: the editing primitives check again only what an edit
+can change under that rule.
 """
 struct RegionOwner
     entry_successors::Any
@@ -129,6 +135,10 @@ Operands are `OperandRole`s or symbols; a name ending in `...` is variadic. `res
 `attributes` lists the names and types of the kind's attributes. `check(ir, op)`, if
 given, returns the problems with `op` that the description cannot express (which
 terminator ends each region, operand relations), as strings; the verifier reports them.
+It may depend on `op`'s own operands, attributes and signature, the structure and
+signatures of its regions, and the kinds and region positions of the operations around
+it, but not on the operands or attributes of other operations: a checked edit runs again
+only the checks that can see it under that rule.
 """
 function register_kind!(dialect::Symbol, name::Symbol;
                         operands = OperandRole[], results::Int = 0,

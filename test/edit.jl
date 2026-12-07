@@ -80,6 +80,10 @@ const EXT_PICK = RegionIR.register_kind!(:ext, :pick; operands = [:x], regions =
         entry_operands = (ir, op, t) -> [1],
         region_successors = (ir, op, r) -> [completion(op)]))
 
+# `needs_value %x`: its check asks for a value, not a literal.
+const EXT_NEEDS_VALUE = RegionIR.register_kind!(:ext, :needs_value; operands = [:x],
+    check = (ir, op) -> RegionIR.isvalue(operands(ir, op)[1]) ? String[] : ["needs a value"])
+
 # x -> y = x + 1; z = if c (y * y) else (x); loop i from z: if i < 10 continue i + y else break i
 function sample()
     ir = IR([Int, Bool])
@@ -575,6 +579,33 @@ end
     return!(b, x)
     verify(ir)
     @test refused(() -> setoperand!(ir, Use(rl, 1), Literal(false)), ir)
+    # ... wherever inside it that is
+    ir = IR([Int])
+    x = only(arguments(ir, ROOT))
+    b = Builder(ir)
+    rl = add!(b, EXT_RELOOP, Literal(true); regions = 1)
+    bb = Builder(ir, only(regions(ir, rl)))
+    blk = add!(bb, RegionIR.K_BLOCK; regions = 1)
+    continue!(Builder(ir, only(regions(ir, blk))), only(regions(ir, rl)))
+    unreachable!(bb)
+    return!(b, x)
+    verify(ir)
+    @test refused(() -> setoperand!(ir, Use(rl, 1), Literal(false)), ir)
+    setoperand!(ir, Use(rl, 1), Literal(true))
+    @test well_formed(ir)
+    # the check of every operation an edit changes runs, inside an owner it changes too
+    ir = IR([Int])
+    x = only(arguments(ir, ROOT))
+    b = Builder(ir)
+    g = add!(b, EXT_GROW, x; regions = 1, region_args = ((Int,),))
+    bb = Builder(ir, only(regions(ir, g)))
+    nv = add!(bb, EXT_NEEDS_VALUE, x)
+    yield!(bb)
+    return!(b, x)
+    verify(ir)
+    uses(ir, x)
+    @test refused(() -> replace_uses!(ir, x => Literal(0)), ir)
+    @test refused(() -> setoperand!(ir, Use(nv, 1), Literal(0)), ir)
 
     # a hook that grows one target must leave the owner's other targets fitting
     ir = IR([Int])

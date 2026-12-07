@@ -427,27 +427,57 @@ function operand_for(ir::IR, u::Use, @nospecialize(x))
     return o
 end
 
-# Write operands that `operand_for` accepted, all of them, then announce them. What an
-# owner does with its regions (what it forwards, where they may go) can depend on its
-# operands, so with checks on, an owner whose own operands changed is verified again with
-# everything in it, and everything undone if it no longer fits.
+# Write operands that `operand_for` accepted, all of them, then announce them. With
+# checks on, what an operand can change is checked again, and everything undone if it no
+# longer fits: the kind check of each operation whose operands changed, and an owner
+# itself, whose region-owner interface may read its operands. Nothing else may read them
+# (see `register_kind!`), unless what the interface answers for an owner changed: then
+# the transfers into its regions, which can sit anywhere inside them, are verified as
+# well, with everything else nested in it.
 function write_operands!(ir::IR, todo::Vector{Tuple{Use, Operand}})
     old = Operand[ir.operands[ir.op_opnd[u.op.id] + u.index] for (u, _) in todo]
+    edited = CHECK_EDITS[] ?
+        unique!(Op[u.op for (u, _) in todo
+                   if ownsregions(ir.op_kind[u.op.id]) ||
+                      kindinfo(ir.op_kind[u.op.id]).check !== nothing]) :
+        Op[]
+    before = Any[ownsregions(ir.op_kind[op.id]) ? owner_answers(ir, op) : nothing
+                 for op in edited]
     for (u, o) in todo
         write_word!(ir, u, o)
     end
-    if CHECK_EDITS[]
-        owners = unique!(Op[u.op for (u, _) in todo
-                            if ownsregions(ir.op_kind[u.op.id]) && u.index <= ir.op_nown[u.op.id]])
-        if !isempty(owners)
-            undo() = for ((u, _), o) in zip(todo, old)
-                write_word!(ir, u, o)
-            end
-            checked(v -> foreach(op -> verify_op!(v, op), owners), undo, ir,
-                    "setting operands of $(join(owners, ", "))")
+    if !isempty(edited)
+        undo() = for ((u, _), o) in zip(todo, old)
+            write_word!(ir, u, o)
         end
+        function check(v)
+            for (op, answers) in zip(edited, before)
+                if !ownsregions(ir.op_kind[op.id])
+                    verify_kind_check!(v, op)
+                elseif answers !== nothing && owner_answers(ir, op) == answers
+                    verify_one!(v, op, nothing)
+                else
+                    verify_op!(v, op)
+                end
+            end
+        end
+        checked(check, undo, ir, "setting operands of $(join(edited, ", "))")
     end
     notify!(ir, EditEvent[EditEvent(:operand, u.op, u) for (u, _) in todo])
+end
+
+# Everything the region-owner interface answers for `op`, to compare before and after an
+# edit; `nothing` if it throws, and then the edit verifies all of `op`.
+function owner_answers(ir::IR, op::Op)
+    try
+        ts = entry_successors(ir, op)
+        rsuccs = [region_successors(ir, op, r) for r in regions(ir, op)]
+        targets = unique!(vcat(ts, rsuccs...))
+        return (ts, [entry_operands(ir, op, t) for t in ts], rsuccs,
+                [produced(ir, op, t) for t in targets], reentry_regions(ir, op))
+    catch
+        return nothing
+    end
 end
 
 function write_word!(ir::IR, u::Use, o::Operand)

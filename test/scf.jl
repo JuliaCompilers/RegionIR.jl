@@ -202,6 +202,17 @@ end
         RegionIR.CHECK_EDITS[] = true
     end
     @test any(contains("`upper` has type Int64"), scf_problems(ir))
+    # a checked edit of the loop's own operands runs its check
+    ir = counted_ir(1, 10, 1; inclusive = true)
+    RegionIR.forget_facts!(ir)
+    fo = first(ops(ir, ROOT))
+    err = try
+        RegionIR.setoperand!(ir, RegionIR.Use(fo, 3), Literal(0))
+    catch err
+        err
+    end
+    @test err isa ArgumentError && contains(err.msg, "step 0 is not positive")
+    @test isempty(scf_problems(ir))
     # constant ranges the contract excludes
     @test any(contains("not on the step grid"), scf_problems(counted_ir(Int8(1), Int8(6), Int8(2); inclusive = true)))
     @test isempty(scf_problems(counted_ir(Int8(1), Int8(7), Int8(2); inclusive = true)))
