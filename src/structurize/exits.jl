@@ -335,12 +335,14 @@ loc_of_block(ir::IR, r::Region, default::Loc) =
     (f = ir.reg_first[r.id]; f == 0 ? default : ir.op_loc[f])
 
 # Move the straight-line operations of block `x` to `b`.
-function move_ops!(L::Lift, x::Int, b::Builder)
-    ir = L.ir
-    r = L.a.blocks[x]
+move_ops!(L::Lift, x::Int, b::Builder) = move_body!(L.ir, L.a.blocks[x], b)
+
+# Move the operations of region `r` before its terminator to `b`, keeping their ids.
+function move_body!(ir::IR, r::Region, b::Builder)
     t = terminator(ir, r)
+    stop = t === nothing ? Int32(0) : t.id
     cur = ir.reg_first[r.id]
-    while cur != t.id
+    while cur != stop
         op = Op(cur)
         cur = ir.op_next[cur]
         unlink!(ir, op)
@@ -468,23 +470,4 @@ function frame_op(L::Lift, kind::UInt8, block::Int)
 end
 
 # Replace every use of an aliased block argument by its input.
-function substitute!(L::Lift)
-    ir = L.ir
-    isempty(L.subst) && return
-    function resolve_operand(o::Operand)
-        while isvalue(o)
-            n = get(L.subst, value(o), nothing)
-            n === nothing && return o
-            o = n
-        end
-        return o
-    end
-    for id in 1:nops(ir)
-        ir.op_kind[id] == NO_KIND && continue
-        base = ir.op_opnd[id]
-        for i in 1:ir.op_nopnd[id]
-            o = ir.operands[base + i]
-            isvalue(o) && haskey(L.subst, value(o)) && (ir.operands[base + i] = resolve_operand(o))
-        end
-    end
-end
+substitute!(L::Lift) = substitute_values!(L.ir, L.subst)

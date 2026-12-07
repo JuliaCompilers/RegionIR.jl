@@ -147,6 +147,11 @@ function verify_op!(v::Verifier, op::Op)
     elseif ki.terminator == OWNER_DIRECTED
         verify_owner_directed!(v, op)
     end
+    if ki.check !== nothing
+        for msg in ki.check(ir, op)
+            issue!(v, op, msg)
+        end
+    end
 end
 
 function verify_use!(v::Verifier, user::Op, i::Integer, val::Value)

@@ -901,3 +901,29 @@ function setattributes!(ir::IR, op::Op; kwargs...)
     notify!(ir, :attributes, op)
     return op
 end
+
+
+# For the bulk rewrites of whole passes (the lifts, loop expansion), which hold back
+# events and drop the use index: make every operand that names a key of `subst` name
+# what it maps to instead, following chains (`a => b`, `b => c`). One sweep of the
+# operand words of every live operation.
+function substitute_values!(ir::IR, subst::Dict{Value, Operand})
+    isempty(subst) && return
+    ir.useindex === nothing || error("substitute_values! needs the use index dropped")
+    function resolve_operand(o::Operand)
+        while isvalue(o)
+            n = get(subst, value(o), nothing)
+            n === nothing && return o
+            o = n
+        end
+        return o
+    end
+    for id in 1:nops(ir)
+        ir.op_kind[id] == NO_KIND && continue
+        base = ir.op_opnd[id]
+        for i in 1:ir.op_nopnd[id]
+            o = ir.operands[base + i]
+            isvalue(o) && haskey(subst, value(o)) && (ir.operands[base + i] = resolve_operand(o))
+        end
+    end
+end

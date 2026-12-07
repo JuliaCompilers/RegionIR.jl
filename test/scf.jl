@@ -1,0 +1,176 @@
+# The `scf` dialect: counted and condition loops, their verification, and their exact
+# expansion into `core` control flow for export.
+
+using RegionIR: IR, ROOT, Literal, Builder, add!, value!, yield!, return!, break!,
+                regions, arguments, results, operands, terminator, ops, verify, kind,
+                completion, entry, expand_loops!, K_SCF_FOR, K_SCF_WHILE, K_SCF_CONDITION,
+                K_IF, K_LOOP, K_BREAK, K_CONTINUE, K_YIELD, K_JL_CALL
+
+scf_problems(ir) = [i.message for i in verify(ir; throw = false)]
+
+# `for iv in lo:st:hi` (or `lo:st:hi-1` when not inclusive), counting the iterations and
+# keeping the last induction variable: returns `(count, last)`.
+function counted_ir(lo::T, hi::T, st::T; inclusive::Bool) where {T}
+    ir = IR([Any])
+    b = Builder(ir)
+    fo = add!(b, K_SCF_FOR, Literal(lo), Literal(hi), Literal(st), Literal(0), Literal(lo);
+              types = (Int, T), regions = 1, region_args = ((T, Int, T),),
+              attributes = (; inclusive))
+    body = only(regions(ir, fo))
+    iv, n, _ = arguments(ir, body)
+    bb = Builder(ir, body)
+    yield!(bb, value!(bb, K_JL_CALL, Literal(Core.Intrinsics.add_int), n, Literal(1); type = Int), iv)
+    tup = value!(b, K_JL_CALL, Literal(tuple), results(ir, fo)...; type = Tuple{Int, T})
+    return!(b, tup)
+    ir.ext = fresh_info(Any[Tuple{}])
+    return ir
+end
+
+function run_expanded(ir, args...)
+    expand_loops!(ir)
+    verify(ir; profile = :exits)
+    back = CC.IRCode(ir)
+    CC.verify_ir(back)
+    return rt_lower(back)(args...)
+end
+
+# `while` whose before region takes `i` and whose after region and results take
+# `(i, i < 10)`: the acceptance case of PLAN §3.5. Returns its first result.
+function while_ir()
+    ir = IR([Any, Int])
+    x = arguments(ir, ROOT)[2]
+    b = Builder(ir)
+    wh = add!(b, K_SCF_WHILE, x; types = (Int, Bool), regions = 2,
+              region_args = ((Int,), (Int, Bool)))
+    before, after = regions(ir, wh)
+    i, = arguments(ir, before)
+    bb = Builder(ir, before)
+    c = value!(bb, K_JL_CALL, Literal(Core.Intrinsics.slt_int), i, Literal(10); type = Bool)
+    add!(bb, K_SCF_CONDITION, c, i, c)
+    ab = Builder(ir, after)
+    j, _ = arguments(ir, after)
+    yield!(ab, value!(ab, K_JL_CALL, Literal(Core.Intrinsics.add_int), j, Literal(1); type = Int))
+    return!(b, first(results(ir, wh)))
+    ir.ext = fresh_info(Any[Tuple{}, Int])
+    return ir, wh
+end
+
+@testset "scf" begin
+
+@testset "counted loops at the edges of their types" begin
+    for (lo, hi, st, inclusive, want) in (
+            (typemax(Int) - 1, typemax(Int), 1, true, (2, typemax(Int))),
+            (0x00, 0xff, 0x01, true, (256, 0xff)),
+            (Int8(120), Int8(127), Int8(1), true, (8, Int8(127))),
+            (Int8(1), Int8(127), Int8(2), true, (64, Int8(127))),
+            (UInt8(0x70), UInt8(0x90), UInt8(1), true, (33, 0x90)),
+            (5, 1, 1, true, (0, 5)),                # empty: the initial carries
+            (0, 10, 3, false, (4, 9)),
+            (5, 5, 1, false, (0, 5)),
+            (0xf0, 0xff, 0x01, false, (15, 0xfe)))
+        ir = counted_ir(lo, hi, st; inclusive)
+        @test isempty(scf_problems(ir))
+        @test run_expanded(ir) == want
+        @test isempty(filter(op -> kind(ir, op) == K_SCF_FOR, collect(ops(ir, ROOT))))
+    end
+end
+
+@testset "while with differing signatures" begin
+    ir, wh = while_ir()
+    @test isempty(scf_problems(ir))
+    res = collect(results(ir, wh))
+    expand_loops!(ir)
+    # the loop took over the results, and they kept their ids
+    lp = only(filter(op -> kind(ir, op) == K_LOOP, collect(ops(ir, ROOT))))
+    @test collect(results(ir, lp)) == res
+    back = CC.IRCode(ir)
+    CC.verify_ir(back)
+    oc = rt_lower(back)
+    @test oc(3) == 10       # runs the after region until the condition fails
+    @test oc(20) == 20      # completes from the before region at once
+    # expanding again changes nothing
+    printed = sprint(show, MIME"text/plain"(), ir)
+    expand_loops!(ir)
+    @test sprint(show, MIME"text/plain"(), ir) == printed
+end
+
+@testset "nested loops" begin
+    # a counted loop in a while's after region: sum of 1:j for each j the while visits
+    ir = IR([Any, Int])
+    x = arguments(ir, ROOT)[2]
+    b = Builder(ir)
+    wh = add!(b, K_SCF_WHILE, x, Literal(0); types = (Int, Int), regions = 2,
+              region_args = ((Int, Int), (Int, Int)))
+    before, after = regions(ir, wh)
+    i, acc = arguments(ir, before)
+    bb = Builder(ir, before)
+    c = value!(bb, K_JL_CALL, Literal(Core.Intrinsics.slt_int), i, Literal(4); type = Bool)
+    add!(bb, K_SCF_CONDITION, c, i, acc)
+    ab = Builder(ir, after)
+    j, a = arguments(ir, after)
+    fo = add!(ab, K_SCF_FOR, Literal(1), j, Literal(1), a; types = (Int,), regions = 1,
+              region_args = ((Int, Int),), attributes = (; inclusive = true))
+    fb = Builder(ir, only(regions(ir, fo)))
+    k, s = arguments(ir, only(regions(ir, fo)))
+    yield!(fb, value!(fb, K_JL_CALL, Literal(Core.Intrinsics.add_int), s, k; type = Int))
+    j1 = value!(ab, K_JL_CALL, Literal(Core.Intrinsics.add_int), j, Literal(1); type = Int)
+    yield!(ab, j1, only(results(ir, fo)))
+    return!(b, last(results(ir, wh)))
+    ir.ext = fresh_info(Any[Tuple{}, Int])
+    @test isempty(scf_problems(ir))
+    @test run_expanded(ir, 1) == 1 + 3 + 6       # j = 1, 2, 3
+end
+
+@testset "verification" begin
+    # a before region that yields instead of testing
+    ir = IR([Any, Int])
+    x = arguments(ir, ROOT)[2]
+    b = Builder(ir)
+    wh = add!(b, K_SCF_WHILE, x; types = (Int,), regions = 2, region_args = ((Int,), (Int,)))
+    before, after = regions(ir, wh)
+    yield!(Builder(ir, before), only(arguments(ir, before)))
+    yield!(Builder(ir, after), only(arguments(ir, after)))
+    return!(b, only(results(ir, wh)))
+    @test any(contains("before region ends in core.yield"), scf_problems(ir))
+
+    # a condition outside a while
+    ir = IR([Any, Bool])
+    c = arguments(ir, ROOT)[2]
+    b = Builder(ir)
+    iff = add!(b, K_IF, c; regions = 2)
+    add!(Builder(ir, regions(ir, iff)[1]), K_SCF_CONDITION, c)
+    yield!(Builder(ir, regions(ir, iff)[2]))
+    return!(b, Literal(0))
+    @test any(contains("only the before region"), scf_problems(ir))
+
+    # a break out of a counted loop, a zero step, mismatched types
+    ir = counted_ir(1, 10, 1; inclusive = true)
+    fo = first(ops(ir, ROOT))
+    body = only(regions(ir, fo))
+    y = terminator(ir, body)
+    RegionIR.unlink!(ir, y)
+    RegionIR.kill!(ir, y)
+    bb = Builder(ir, body)
+    break!(bb, fo, Literal(0), Literal(1))
+    @test any(contains("breaks out of it"), scf_problems(ir))
+    @test any(contains("ends in core.break"), scf_problems(ir))
+    ir = counted_ir(1, 10, 0; inclusive = false)
+    @test any(contains("step 0 is not positive"), scf_problems(ir))
+    ir = counted_ir(Int8(1), Int8(10), Int8(1); inclusive = true)
+    words = RegionIR.all_operands(ir, first(ops(ir, ROOT)))
+    RegionIR.CHECK_EDITS[] = false
+    try
+        RegionIR.setoperand!(ir, RegionIR.Use(first(ops(ir, ROOT)), 2), Literal(10))
+    finally
+        RegionIR.CHECK_EDITS[] = true
+    end
+    @test any(contains("`upper` has type Int64"), scf_problems(ir))
+end
+
+@testset "export asks for expansion" begin
+    ir, _ = while_ir()
+    err = try CC.IRCode(ir); nothing catch e; e end
+    @test err isa ArgumentError && occursin("expand_loops!", err.msg)
+end
+
+end

@@ -209,6 +209,8 @@ function layout_owner!(ex::Exporter, op::Op, cur::Int)
         for i in 2:length(live)
             layout_cfg_block!(ex, live[i], next(i), new_block!(ex, arguments(ir, live[i])))
         end
+    elseif k == K_SCF_FOR || k == K_SCF_WHILE
+        throw(ArgumentError("cannot export $k to Julia IR; expand it first with `expand_loops!`"))
     else
         throw(ArgumentError("cannot export $k to Julia IR"))
     end
