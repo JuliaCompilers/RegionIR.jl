@@ -59,6 +59,12 @@ terminator shows. Generic passes and the verifier use only this.
   [`remove_input!`](@ref), which check and apply them. An owner without them cannot have
   the signatures of its entry successors changed generically; its dialect supplies the
   edit instead.
+
+Like a kind's `check` (see [`register_kind!`](@ref)), the answers may depend on `op`'s own
+operands, attributes and signature, the structure and signatures of its regions, and the
+kinds and region positions of the operations around it, but not on the operands or
+attributes of other operations: the editing primitives check again only what an edit
+can change under that rule.
 """
 struct RegionOwner
     entry_successors::Any
@@ -108,7 +114,7 @@ const KIND_BY_NAME = Dict{Tuple{Symbol, Symbol}, Kind}()
 # The dialects registered at load time by this package; their kind numbers are fixed.
 const BUILTIN_DIALECTS = Set{Symbol}()
 
-kindinfo(k::Kind) = @inbounds KINDS[k.id]
+kindinfo(k::Kind) = KINDS[k.id]
 dialect(k::Kind) = kindinfo(k).dialect
 kindname(k::Kind) = kindinfo(k).name
 
@@ -129,6 +135,10 @@ Operands are `OperandRole`s or symbols; a name ending in `...` is variadic. `res
 `attributes` lists the names and types of the kind's attributes. `check(ir, op)`, if
 given, returns the problems with `op` that the description cannot express (which
 terminator ends each region, operand relations), as strings; the verifier reports them.
+It may depend on `op`'s own operands, attributes and signature, the structure and
+signatures of its regions, and the kinds and region positions of the operations around
+it, but not on the operands or attributes of other operations: a checked edit runs again
+only the checks that can see it under that rule.
 """
 function register_kind!(dialect::Symbol, name::Symbol;
                         operands = OperandRole[], results::Int = 0,
@@ -231,7 +241,8 @@ ownsregions(k::Kind) = kindinfo(k).owner !== nothing
 # A literal or attribute must not hold an IR handle: the use index, substitution and the
 # verifier would not see it. Values that refer to IR belong in operands. The check walks
 # the whole object graph: tuples, arrays and the fields of any struct (so `Dict`s, `Set`s,
-# `QuoteNode`s and user types too), with cycle detection. It does not descend into
+# `QuoteNode`s and user types too), with cycle detection, skipping what cannot hold a
+# handle judged from its type (a `Vector{Int}`, a `String`). It does not descend into
 # modules, types, methods and code instances, which cannot hold a handle of this IR. A
 # quoted `SSAValue` or `GlobalRef` is Julia data and is accepted.
 
@@ -269,21 +280,58 @@ may_hold_handle_elt(@nospecialize(T)) = isconcretetype(T) ? may_hold_handle(T) :
 
 Whether the Julia object `x` holds an IR handle anywhere in its object graph.
 """
-embeds_ir(@nospecialize(x)) = _embeds_ir(x, Base.IdSet{Any}())
+embeds_ir(@nospecialize(x)) = first(scan_payload(x))
 
-function _embeds_ir(@nospecialize(x), seen::Base.IdSet{Any})
-    x isa IRHandle && return true
-    T = typeof(x)
-    may_hold_handle(T) || return false
-    ismutable(x) && (x in seen ? (return false) : push!(seen, x))
-    if x isa Union{Array, Core.GenericMemory, Core.SimpleVector}
-        for i in eachindex(x)
-            isassigned(x, i) && _embeds_ir(x[i], seen) && return true
+# Whether `x` holds an IR handle, and (if not) whether it reaches a mutable object that
+# could come to hold one.
+function scan_payload(@nospecialize(x))
+    x isa IRHandle && return true, false
+    may_hold_handle(typeof(x)) || return false, false
+    # depth first, with a stack of its own: a payload can nest arbitrarily deep
+    w = PayloadWalk(Any[x], Base.IdSet{Any}(), IdDict{Any, Bool}())
+    changeable = false
+    while !isempty(w.stack)
+        y = pop!(w.stack)
+        if ismutable(y)
+            y in w.seen && continue
+            push!(w.seen, y)
+            changeable = true
         end
-        return false
+        found = y isa Union{Array, Core.GenericMemory} ? visit_elements!(w, y) :
+                y isa Core.SimpleVector ? visit_elements!(w, y) : visit_fields!(w, y)
+        found && return true, changeable
     end
-    for i in 1:nfields(x)
-        isdefined(x, i) && _embeds_ir(getfield(x, i), seen) && return true
+    return false, changeable
+end
+
+struct PayloadWalk
+    stack::Vector{Any}
+    seen::Base.IdSet{Any}
+    may_hold::IdDict{Any, Bool}     # `may_hold_handle` per type, without its lock
+end
+
+# Whether `y` is a handle; if not, and it could hold one, it is searched later.
+function visit!(w::PayloadWalk, @nospecialize(y))
+    y isa IRHandle && return true
+    T = typeof(y)
+    may = get(w.may_hold, T, nothing)
+    if may === nothing
+        may = w.may_hold[T] = may_hold_handle(T)
+    end
+    may && push!(w.stack, y)
+    return false
+end
+
+function visit_elements!(w::PayloadWalk, a)
+    for i in eachindex(a)
+        isassigned(a, i) && visit!(w, a[i]) && return true
+    end
+    return false
+end
+
+function visit_fields!(w::PayloadWalk, @nospecialize(y))
+    for i in 1:nfields(y)
+        isdefined(y, i) && visit!(w, getfield(y, i)) && return true
     end
     return false
 end

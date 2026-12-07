@@ -87,6 +87,7 @@ function unchecked(f)
 end
 
 struct HoldsValue; v::Any; end
+mutable struct Chain; next::Any; end
 struct HoldsBits; v::Value; end
 
 @testset "core" begin
@@ -158,6 +159,22 @@ end
     # a stray SSAValue is not silently taken as a literal
     @test_throws ArgumentError add!(b, K_TEST_ADD, Core.SSAValue(1), x; types = (Int,))
     @test_throws ArgumentError add!(b, K_TEST_ADD, 1, x; types = (Int,))
+
+    # an edge pairs its target with its arguments as a tuple, a pair or a vector, and
+    # operands, types and edges come as tuples or vectors
+    for edge in ((function_exit, ()), function_exit => [], Any[function_exit, ()],
+                 Union{RegionIR.Target, Tuple{}}[function_exit, ()])
+        ir = IR([Int])
+        x, = arguments(ir, ROOT)
+        b = Builder(ir)
+        y = value!(b, K_TEST_ADD, [x, Literal(1)]...; type = Int)
+        add!(b, K_RETURN, y; edges = [edge])
+        @test isempty(problems(ir))
+    end
+    @test_throws ArgumentError add!(Builder(IR([Int])), K_RETURN, Literal(1);
+                                    edges = [(1, ())])
+    @test_throws ArgumentError add!(Builder(IR([Int])), K_TEST_EFFECT, Literal(1);
+                                    flags = 1.0)
 end
 
 @testset "multiple results and attributes" begin
@@ -582,6 +599,21 @@ end end
     add!(b2, K_TEST_EFFECT, later)
     @test has_problem(ir, "not visible")
 
+    # problems come in preorder: the arm before what follows the `if`
+    ir = IR([Bool, Int])
+    c, x = arguments(ir, ROOT)
+    b = Builder(ir)
+    local ev, tu
+    if!(b, c) do t, e, _
+        ev = value!(e, K_TEST_ADD, x, x; type = Int)
+        tu = value!(t, K_TEST_ADD, ev, x; type = Int)
+        yield!(t)
+        yield!(e)
+    end
+    ru = value!(b, K_TEST_ADD, ev, x; type = Int)
+    return!(b, x)
+    @test [i.op for i in verify(ir; throw = false)] == [def(ir, tu).op, def(ir, ru).op]
+
     # an outer value inside a nested region is fine
     ir = IR([Bool, Int])
     c, x = arguments(ir, ROOT)
@@ -594,6 +626,59 @@ end end
     unreachable!(b)
     @test isempty(problems(ir))
 end end
+
+@testset "verifier: definitions" begin
+    # each result and argument records where it is defined
+    ir, lp = sum_loop()
+    body = only(regions(ir, lp))
+    i, acc = arguments(ir, body)
+    @test isempty(problems(ir))
+    ir.val_index[i.id], ir.val_index[acc.id] = ir.val_index[acc.id], ir.val_index[i.id]
+    @test count(m -> occursin("does not record its definition", m), problems(ir)) == 2
+    ir.val_index[i.id], ir.val_index[acc.id] = ir.val_index[acc.id], ir.val_index[i.id]
+    ir.val_def[i.id] = -ROOT.id
+    @test has_problem(ir, "argument 1 ($i) of region $body does not record")
+    ir.val_def[i.id] = -body.id
+    n, = arguments(ir, ROOT)
+    ir.val_index[n.id] = 2
+    @test has_problem(ir, "argument 1 ($n) of region $ROOT does not record")
+    ir.val_index[n.id] = 1
+    res = only(results(ir, lp))
+    ir.val_index[res.id] = 2
+    @test has_problem(ir, "result 1 ($res) does not record")
+    ir.val_index[res.id] = 1
+    # a handle that names no value is reported, not looked up
+    push!(ir.reg_args[ROOT.id], Value(0))
+    @test has_problem(ir, "argument 2 (%0) of region $ROOT does not record")
+    pop!(ir.reg_args[ROOT.id])
+    # the function exit is one target
+    ret = terminator(ir, ROOT)
+    ir.edge_target[ir.op_edges[ret.id] + 1] = RegionIR.Target(0x03, 42)
+    @test has_problem(ir, "must target the function exit")
+end
+
+@testset "verifier: deep nesting" begin
+    # `block`s nested 10,000 deep: verifying and walking do not recurse on the stack
+    ir = IR([Int])
+    x, = arguments(ir, ROOT)
+    b = Builder(ir)
+    outer = b
+    inner = Builder[]
+    for _ in 1:10_000
+        op = add!(b, K_BLOCK; regions = 1)
+        push!(inner, b)
+        b = Builder(ir, only(regions(ir, op)))
+    end
+    yield!(b)
+    foreach(yield!, inner[2:end])
+    return!(outer, x)
+    @test isempty(problems(ir))
+    @test isempty(verify(ir; profile = :exits, throw = false))
+    @test isempty(verify(ir; profile = :single_exit, throw = false))
+    n = 0
+    RegionIR.walk(_ -> n += 1, ir)
+    @test n == 2 * 10_000 + 1
+end
 
 @testset "hidden handles in payloads" begin
     ir = IR([Int])
@@ -621,6 +706,23 @@ end end
     cyc = Any[1]
     push!(cyc, cyc)
     add!(b, K_TEST_ADD, Literal(cyc), x; types = (Int,))
+    # however deep the object, without exhausting the stack
+    chain(n, last) = foldl((c, _) -> Chain(c), 1:n; init = Chain(last))
+    @test_throws ArgumentError add!(b, K_TEST_ADD, Literal(chain(200_000, x)), x;
+                                    types = (Int,))
+    add!(b, K_TEST_ADD, Literal(chain(200_000, nothing)), x; types = (Int,))
+    # a literal that reaches a mutable object is checked again by the verifier
+    ir2 = IR([Int])
+    x2, = arguments(ir2, ROOT)
+    b2 = Builder(ir2)
+    arr = Any[0]
+    add!(b2, K_TEST_ADD, Literal(arr), x2; types = (Int,))
+    add!(b2, K_TEST_ADD, Literal((arr,)), x2; types = (Int,))
+    add!(b2, K_TEST_ADD, Literal((1, :a)), x2; types = (Int,))
+    return!(b2, x2)
+    @test isempty(problems(ir2)) && length(ir2.literal_mutable) == 2
+    arr[1] = x2
+    @test count(m -> occursin("literal pool holds an IR handle", m), problems(ir2)) == 2
     return!(b, x)
     @test isempty(problems(ir))
 end
@@ -791,6 +893,16 @@ end
     @test sort!(collect(m); by = first) == [Op(5) => 3, Op(200) => 4]
     delete!(m, Op(5))
     @test m[Op(5)] == -1 && length(m) == 1
+    # the handle of nothing is never stored
+    @test m[RegionIR.NO_OP] == -1 && get(m, RegionIR.NO_OP, 0) == 0
+    @test !haskey(m, RegionIR.NO_OP) && !haskey(RegionIR.OpMap{Int}(0), RegionIR.NO_OP)
+    @test delete!(m, RegionIR.NO_OP) === m
+    @test_throws ArgumentError m[RegionIR.NO_OP] = 1
+    # a copy keeps the default and is independent
+    c = copy(m)
+    @test c isa RegionIR.OpMap{Int} && c[Op(99)] == -1 && c[Op(200)] == 4
+    c[Op(200)] = 5
+    @test m[Op(200)] == 4
 end
 
 @testset "a terminator's edges may carry its own results" begin unchecked() do

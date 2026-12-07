@@ -80,6 +80,10 @@ const EXT_PICK = RegionIR.register_kind!(:ext, :pick; operands = [:x], regions =
         entry_operands = (ir, op, t) -> [1],
         region_successors = (ir, op, r) -> [completion(op)]))
 
+# `needs_value %x`: its check asks for a value, not a literal.
+const EXT_NEEDS_VALUE = RegionIR.register_kind!(:ext, :needs_value; operands = [:x],
+    check = (ir, op) -> RegionIR.isvalue(operands(ir, op)[1]) ? String[] : ["needs a value"])
+
 # x -> y = x + 1; z = if c (y * y) else (x); loop i from z: if i < 10 continue i + y else break i
 function sample()
     ir = IR([Int, Bool])
@@ -301,6 +305,20 @@ end
     @test well_formed(ir)
 end
 
+@testset "walking while editing" begin
+    # an edit at a visited operation, which keeps the regions being walked
+    ir, s = sample()
+    then_r, else_r = regions(ir, s.ifop)
+    seen = Op[]
+    walk(ir) do op
+        push!(seen, op)
+        op == terminator(ir, then_r) &&
+            replace!(ir, s.ifop, K_IF, s.c; types = (Int,), regions = :keep)
+    end
+    @test terminator(ir, else_r) in seen && terminator(ir, ROOT) in seen
+    @test well_formed(ir)
+end
+
 @testset "operands and types" begin
     ir, s = sample()
     yop = def(ir, s.y).op
@@ -483,6 +501,48 @@ end
     @test well_formed(ir)
 end
 
+@testset "handles that name nothing are refused" begin
+    ir, s = sample()
+    uses(ir, s.x)
+    ret = terminator(ir, ROOT)
+    body = only(regions(ir, s.lp))
+    gone = RegionIR.insert!(ir, before(s.ifop), K_TEST_ADD, s.x, s.x; types = (Int,))
+    erase!(ir, gone)
+    @test refused(() -> add_input!(ir, completion(gone), Int; value = _ -> s.x), ir)
+    @test refused(() -> add_input!(ir, entry(Region(Int32(999))), Int; value = _ -> s.x), ir)
+    @test refused(() -> remove_input!(ir, Slot(entry(ROOT), 7)), ir)
+    @test refused(() -> remove_input!(ir, Slot(RegionIR.function_exit, 1)), ir)
+    @test refused(() -> replace_uses!(ir, Value(Int32(999)) => s.x), ir)
+    @test refused(() -> replace_uses!(ir, Value(Int32(0)) => s.x), ir)
+    @test refused(() -> replace_uses!(ir, only(results(ir, gone)) => s.x), ir)
+    @test refused(() -> setoperand!(ir, Use(ret, 5), s.x), ir)
+    # a loop replaced together with its body
+    replace!(ir, s.lp, K_TEST_ADD, s.z, s.z)
+    @test refused(() -> add_input!(ir, entry(body), Int; value = _ -> s.x), ir)
+    @test refused(() -> remove_input!(ir, Slot(entry(body), 1)), ir)
+    @test refused(() -> add_input!(ir, completion(s.lp), Int; value = _ -> s.x), ir)
+
+    ir, s = sample_cfg()
+    uses(ir, s.x)
+    cfg = first(ops(ir, ROOT))
+    t2 = terminator(ir, regions(ir, cfg)[2])
+    @test refused(() -> redirect!(ir, Edge(t2, 1), entry(Region(Int32(999))), []), ir)
+    @test refused(() -> redirect!(ir, Edge(t2, 1), completion(Op(Int32(999))), []), ir)
+    @test refused(() -> redirect!(ir, Edge(t2, 3), entry(regions(ir, cfg)[4]), [s.x]), ir)
+    ret = terminator(ir, ROOT)
+    @test refused(() -> redirect!(ir, Edge(ret, 1), RegionIR.Target(0x03, 42), []), ir)
+    @test refused(() -> replace_terminator!(ir, Region(Int32(999)), RegionIR.K_UNREACHABLE), ir)
+
+    # arguments of the wrong kind
+    ir, s = sample()
+    ret = terminator(ir, ROOT)
+    @test refused(() -> RegionIR.insert!(ir, before(ret), K_TEST_EFFECT, s.x; flags = 1.0), ir)
+    @test refused(() -> RegionIR.insert!(ir, before(ret), K_TEST_EFFECT, s.x;
+                                         attributes = 1), ir)
+    eff = RegionIR.insert!(ir, before(ret), K_TEST_EFFECT, s.x)
+    @test refused(() -> replace!(ir, eff, K_TEST_EFFECT, s.x; attributes = 1), ir)
+end
+
 @testset "replacing a terminator checks its cfg" begin
     # b1 branches to b2, which defines y and goes to b4, or to b3, which returns; b4 uses y
     ir = IR([Bool, Int])
@@ -561,6 +621,33 @@ end
     return!(b, x)
     verify(ir)
     @test refused(() -> setoperand!(ir, Use(rl, 1), Literal(false)), ir)
+    # ... wherever inside it that is
+    ir = IR([Int])
+    x = only(arguments(ir, ROOT))
+    b = Builder(ir)
+    rl = add!(b, EXT_RELOOP, Literal(true); regions = 1)
+    bb = Builder(ir, only(regions(ir, rl)))
+    blk = add!(bb, RegionIR.K_BLOCK; regions = 1)
+    continue!(Builder(ir, only(regions(ir, blk))), only(regions(ir, rl)))
+    unreachable!(bb)
+    return!(b, x)
+    verify(ir)
+    @test refused(() -> setoperand!(ir, Use(rl, 1), Literal(false)), ir)
+    setoperand!(ir, Use(rl, 1), Literal(true))
+    @test well_formed(ir)
+    # the check of every operation an edit changes runs, inside an owner it changes too
+    ir = IR([Int])
+    x = only(arguments(ir, ROOT))
+    b = Builder(ir)
+    g = add!(b, EXT_GROW, x; regions = 1, region_args = ((Int,),))
+    bb = Builder(ir, only(regions(ir, g)))
+    nv = add!(bb, EXT_NEEDS_VALUE, x)
+    yield!(bb)
+    return!(b, x)
+    verify(ir)
+    uses(ir, x)
+    @test refused(() -> replace_uses!(ir, x => Literal(0)), ir)
+    @test refused(() -> setoperand!(ir, Use(nv, 1), Literal(0)), ir)
 
     # a hook that grows one target must leave the owner's other targets fitting
     ir = IR([Int])
@@ -689,7 +776,32 @@ end
     unlisten!(ir, f)
     RegionIR.insert!(ir, before(yop), K_TEST_EFFECT, s.x)
     @test length(seen) == 4
+
+    # a listener that removes itself, or adds another, while it is told of an event
+    ir, s = sample()
+    heard = Symbol[]
+    l1 = listen!(ir) do ir, ev
+        push!(heard, :first)
+        unlisten!(ir, l1)
+        listen!((ir, ev) -> push!(heard, :third), ir)
+    end
+    listen!((ir, ev) -> push!(heard, :second), ir)
+    RegionIR.insert!(ir, before(s.ifop), K_TEST_EFFECT, s.x)
+    @test heard == [:first, :second]
+    RegionIR.insert!(ir, before(s.ifop), K_TEST_EFFECT, s.x)
+    @test heard == [:first, :second, :second, :third]
+    # ... from the next event of the same edit on
+    ir, s = sample()
+    heard = Symbol[]
+    l1 = listen!(ir) do ir, ev
+        push!(heard, :first)
+        unlisten!(ir, l1)
+    end
+    listen!((ir, ev) -> push!(heard, :second), ir)
+    @test replace_uses!(ir, s.y => s.x) == 3
+    @test heard == [:first, :second, :second, :second]
 end
+
 
 @testset "random edit sequences" begin
     outcomes = Dict{Pair{Int, Symbol}, Int}()

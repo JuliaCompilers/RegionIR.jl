@@ -141,7 +141,8 @@ Slot(t::Target, k::Integer) = Slot(t, Int32(k))
     IdMap{H, T}(default)
 
 A side table keyed by handles of type `H` (`Op`, `Value` or `Region`): a dense vector
-that grows on demand and answers `default` for ids it has not stored. Ids are never
+that grows on demand and answers `default` for ids it has not stored (id 0, the handle
+of nothing, included). Ids are never
 reused, so an entry stays attached to its handle for the life of the `IR`.
 """
 mutable struct IdMap{H, T} <: AbstractDict{H, T}
@@ -155,11 +156,9 @@ const OpMap{T} = IdMap{Op, T}
 const ValueMap{T} = IdMap{Value, T}
 const RegionMap{T} = IdMap{Region, T}
 
-Base.getindex(m::IdMap{H}, h::H) where {H} =
-    h.id <= length(m.data) && m.set[h.id] ? m.data[h.id] : m.default
-Base.get(m::IdMap{H}, h::H, default) where {H} =
-    h.id <= length(m.data) && m.set[h.id] ? m.data[h.id] : default
-Base.haskey(m::IdMap{H}, h::H) where {H} = h.id <= length(m.data) && m.set[h.id]
+Base.haskey(m::IdMap{H}, h::H) where {H} = 1 <= h.id <= length(m.data) && m.set[h.id]
+Base.getindex(m::IdMap{H}, h::H) where {H} = haskey(m, h) ? m.data[h.id] : m.default
+Base.get(m::IdMap{H}, h::H, default) where {H} = haskey(m, h) ? m.data[h.id] : default
 function Base.setindex!(m::IdMap{H, T}, x, h::H) where {H, T}
     h.id >= 1 || throw(ArgumentError("cannot store a value for id 0"))
     if h.id > length(m.data)
@@ -177,13 +176,14 @@ function Base.setindex!(m::IdMap{H, T}, x, h::H) where {H, T}
     return m
 end
 function Base.delete!(m::IdMap{H}, h::H) where {H}
-    if h.id <= length(m.data)
+    if haskey(m, h)
         m.set[h.id] = false
         m.data[h.id] = m.default
     end
     return m
 end
 Base.length(m::IdMap) = count(m.set)
+Base.copy(m::IdMap{H, T}) where {H, T} = IdMap{H, T}(copy(m.data), copy(m.set), m.default)
 function Base.iterate(m::IdMap{H}, i::Int = 1) where {H}
     i = findnext(m.set, i)
     i === nothing && return nothing

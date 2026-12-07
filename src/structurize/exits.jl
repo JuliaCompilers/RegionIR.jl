@@ -298,8 +298,8 @@ function tree!(L::Lift, x::Int, b::Builder, init::Union{Nothing, Vector{Operand}
     args = collect(arguments(ir, a.blocks[x]))
     if a.header[x]
         loc = loc_of_block(ir, a.blocks[x], b.loc)
-        lp = add!(b, K_LOOP, init...; regions = 1,
-                  region_args = (Any[type(ir, v) for v in args],), loc)
+        lp = emit!(b, K_LOOP, Vector{Any}(init); regions = 1,
+                   region_args = [Any[type(ir, v) for v in args]], loc)
         body = only(regions(ir, lp))
         adopt_arguments!(ir, body, args)
         L.stats.loops += 1
@@ -308,7 +308,7 @@ function tree!(L::Lift, x::Int, b::Builder, init::Union{Nothing, Vector{Operand}
         move_ops!(L, x, bb)
         run!(L, Step(STEP_WITHIN, x, 1, bb, nothing, NO_EDGE_))
         pop!(L.frames)
-        add!(b, K_UNREACHABLE; loc)
+        emit!(b, K_UNREACHABLE; loc)
         return nothing
     end
     init === nothing || bind_one_input!(L, args, init, edge, b)
@@ -332,8 +332,10 @@ function bind_one_input!(L::Lift, args::Vector{Value}, init::Vector{Operand}, ed
     end
     isempty(kept) && return
     loc = edge == NO_EDGE_ ? b.loc : ir.op_loc[edge.op.id]
-    blk = add!(b, K_BLOCK; types = Any[type(ir, args[k]) for k in kept], regions = 1, loc)
-    add!(Builder(ir, at_end(only(regions(ir, blk)))), K_YIELD, init[kept]...; loc)
+    blk = emit!(b, K_BLOCK, NO_ANYS, Any[type(ir, args[k]) for k in kept]; regions = 1,
+                loc)
+    emit!(Builder(ir, at_end(only(regions(ir, blk)))), K_YIELD, Vector{Any}(init[kept]);
+          loc)
     adopt_results!(ir, blk, args[kept])
     L.stats.retaining += 1
     L.stats.retained += length(kept)
@@ -369,8 +371,8 @@ function within!(L::Lift, x::Int, k::Int, b::Builder)
     y = ys[k]
     args = collect(arguments(ir, a.blocks[y]))
     t = terminator(ir, a.blocks[x])
-    blk = add!(b, K_BLOCK; types = Any[type(ir, v) for v in args], regions = 1,
-               loc = ir.op_loc[t.id])
+    blk = emit!(b, K_BLOCK, NO_ANYS, Any[type(ir, v) for v in args]; regions = 1,
+                loc = ir.op_loc[t.id])
     L.stats.blocks += 1
     push!(L.frames, Frame(FRAME_BLOCK, y, blk))
     run!(L, Step(STEP_WITHIN, x, k + 1, Builder(ir, at_end(only(regions(ir, blk))); loc = b.loc),
@@ -396,11 +398,11 @@ function terminator!(L::Lift, x::Int, b::Builder)
         e1, e2 = a.succs[x]
         nest = nested_edge(L, x, e1, e2)
         loc, flags = ir.op_loc[t.id], ir.op_flags[t.id]
-        iff = add!(b, K_IF, operands(ir, t)[1]; regions = 2, loc, flags)
+        iff = emit!(b, K_IF, Any[operands(ir, t)[1]]; regions = 2, loc, flags)
         L.stats.ifs += 1
         then_r, else_r = regions(ir, iff)
         arm, empty_arm = nest == 1 ? (then_r, else_r) : (else_r, then_r)
-        add!(Builder(ir, at_end(empty_arm)), K_YIELD; loc)
+        emit!(Builder(ir, at_end(empty_arm)), K_YIELD; loc)
         run!(L, branch_step(x, nest, Builder(ir, at_end(arm); loc)))
         return branch_step(x, 3 - nest, b)
     elseif k == K_YIELD
@@ -439,7 +441,8 @@ function branch!(L::Lift, x::Int, e::CFGEdge, b::Builder)
     y = e.to
     if isback(a, x, y)
         lp = frame_op(L, FRAME_LOOP, y)
-        add!(b, K_CONTINUE; edges = ((entry(only(regions(ir, lp))), args),), loc, flags)
+        body = only(regions(ir, lp))
+        emit!(b, K_CONTINUE; edges = EdgeSpec[(entry(body), Vector{Any}(args))], loc, flags)
         count_slots!(L, args)
     elseif ismerge(a, y)
         blk = frame_op(L, FRAME_BLOCK, y)
@@ -459,9 +462,9 @@ function transfer!(L::Lift, b::Builder, t::Target, args, loc, flags; owner::Op)
     ir = L.ir
     r, _, _ = resolve(ir, b.pos)
     if ir.reg_owner[r.id] == owner
-        add!(b, K_YIELD, args...; loc, flags)
+        emit!(b, K_YIELD, Vector{Any}(args); loc, flags)
     else
-        add!(b, K_BREAK; edges = ((t, args),), loc, flags)
+        emit!(b, K_BREAK; edges = EdgeSpec[(t, Vector{Any}(args))], loc, flags)
     end
     count_slots!(L, args)
 end

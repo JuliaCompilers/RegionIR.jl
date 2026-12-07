@@ -45,7 +45,6 @@ function lift!(ir::IR; profile::Symbol = :exits, islands::Symbol = :forbid,
     end
     muxes = 0
     if !a.reducible
-        islands === :allow && return nothing
         drop_useindex!(ir)
         ir.sealing += 1             # hold back the events of half-done edits
         try
@@ -68,14 +67,17 @@ Import `code` and bring it to `profile`, verifying the result:
 
 - `:exits` (the default): structured control flow whose exits stay exits: `break` to the
   completion of any enclosing operation, `continue` to any enclosing loop, `return`
-  anywhere. Irreducible control flow and
-  exception handling cannot be lifted yet: with `islands=:allow` the function stays one
-  unstructured `cfg` island, otherwise they are a [`LiftError`](@ref).
+  anywhere.
 - `:single_exit`: structured control flow every region of which is left only through its
   owner (`yield` to it, `continue` and `break` to the nearest loop, `return` outside
   loops). With `promote` (the default for it), loops become `scf.for` and `scf.while`
   where that is proved to do the same; export needs [`expand_loops!`](@ref) then.
 - `:cfg`: the imported form, one `cfg` operation with a block per basic block.
+
+Irreducible control flow is made reducible first, with multiplexers that dispatch on a
+discriminator. Exception handling cannot be lifted yet: it is a [`LiftError`](@ref).
+With `islands=:allow`, a function with either stays one unstructured `cfg` island
+instead.
 """
 function structurize(code::CC.IRCode; profile::Symbol = :exits, islands::Symbol = :forbid,
                      promote::Bool = profile === :single_exit)

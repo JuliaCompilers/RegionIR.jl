@@ -75,9 +75,9 @@ if!(f, b::Builder, cond; types = ()) =
 Insert a loop whose body starts with one argument per initial value; `f(body, args, op)`
 fills the body (`op` is the loop, for `continue` and `break`). `types` are the result types, which `break`s supply.
 """
-function loop!(f, b::Builder, init...; types = (), carry_types = nothing)
-    carry_types = carry_types === nothing ? [operand_type(b.ir, x) for x in init] :
-                                            collect(Any, carry_types)
+function loop!(f, b::Builder, @nospecialize(init...); types = (), carry_types = nothing)
+    carry_types = carry_types === nothing ?
+                  Any[operand_type(b.ir, x) for x in anyvec(init)] : anyvec(carry_types)
     return build!(b, K_LOOP, init...; types, regions = 1, region_args = (carry_types,)) do op
         body = only(regions(b.ir, op))
         f(only(region_builders(b, op)), collect(arguments(b.ir, body)), op)
@@ -100,7 +100,7 @@ Insert a `cfg` island with one block per entry of `block_args`, which lists each
 argument types; the first block is entered with `init`. `f(builders, op)` fills the
 blocks, given a vector with one builder per block.
 """
-function cfg!(f, b::Builder, block_args, init...; types = ())
+function cfg!(f, b::Builder, block_args, @nospecialize(init...); types = ())
     isempty(block_args) && throw(ArgumentError("a cfg needs at least one block"))
     return build!(op -> f(region_builders(b, op), op), b, K_CFG, init...; types,
                   regions = length(block_args), region_args = block_args)
@@ -111,18 +111,21 @@ operand_type(ir::IR, l::Literal) = Core.Typeof(l.value)
 operand_type(ir::IR, @nospecialize(x)) = Any
 
 """Insert `yield values...`."""
-yield!(b::Builder, values...) = add!(b, K_YIELD, values...)
+yield!(b::Builder, @nospecialize(values...)) = add!(b, K_YIELD, values...)
 """Insert `br` to the entry of block `r`."""
-br!(b::Builder, r::Region, args...) = add!(b, K_BR; edges = ((entry(r), args),))
+br!(b::Builder, r::Region, @nospecialize(args...)) =
+    add!(b, K_BR; edges = EdgeSpec[(entry(r), anyvec(args))])
 """Insert `condbr cond`, to `then_r` with `then_args` or to `else_r` with `else_args`."""
 condbr!(b::Builder, cond, (then_r, then_args)::Pair, (else_r, else_args)::Pair) =
     add!(b, K_CONDBR, cond; edges = ((entry(then_r), then_args), (entry(else_r), else_args)))
 """Insert `continue` to loop `loop` (or to the entry of region `loop`), with `args`."""
-continue!(b::Builder, loop::Op, args...) =
+continue!(b::Builder, loop::Op, @nospecialize(args...)) =
     continue!(b, only(reentry_regions(b.ir, loop)), args...)
-continue!(b::Builder, r::Region, args...) = add!(b, K_CONTINUE; edges = ((entry(r), args),))
+continue!(b::Builder, r::Region, @nospecialize(args...)) =
+    add!(b, K_CONTINUE; edges = EdgeSpec[(entry(r), anyvec(args))])
 """Insert `break` to the completion of `op`, with `values`."""
-break!(b::Builder, op::Op, values...) = add!(b, K_BREAK; edges = ((completion(op), values),))
+break!(b::Builder, op::Op, @nospecialize(values...)) =
+    add!(b, K_BREAK; edges = EdgeSpec[(completion(op), anyvec(values))])
 """Insert `return value`."""
 return!(b::Builder, value) = add!(b, K_RETURN, value; edges = ((function_exit, ()),))
 """Insert `unreachable`."""

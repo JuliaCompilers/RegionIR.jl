@@ -36,9 +36,10 @@
 # not lifted. Counts depend on the Julia version: PLAN.md section 1 was measured on 1.13.4
 # with IRStructurizer 0.8.1.
 
-using Core: PhiNode, EnterNode
+using Core: PhiNode
 
 include(joinpath(@__DIR__, "shapes.jl"))
+include(joinpath(@__DIR__, "corpus.jl"))
 
 const JS = Base.JuliaSyntax
 
@@ -52,8 +53,6 @@ const NAMED = Any[
     ("shapes.f2", f2, Tuple{Vector{Int}, Int}),
     ("shapes.f3", f3, Tuple{Int, Int}),
 ]
-
-const SWEEP_MODULES = (Base, Base.Sort, Base.Math, Base.Unicode, Base.Ryu, Base.JuliaSyntax)
 
 const COLUMNS = (:ops, :extracts, :exit_values, :absent, :discrim, :loops, :whiles, :fors)
 
@@ -207,8 +206,6 @@ const PROVENANCE = (:branch, :init, :forwarded, :aliased, :retained, :repair)
 
 ## measurement
 
-has_eh(ir) = any(s -> s isa EnterNode, ir.stmts.stmt)
-
 function measure((run, count), ir)
     r = count(run(ir))              # also the warm-up
     t = minimum(1:3) do _
@@ -252,32 +249,6 @@ function report_named(lifts)
         println("| ", join([name, lname, (string(getfield(r, k)) for k in PROVENANCE)...], " | "), " |")
     end
     println()
-end
-
-function sweep_cases()
-    cases = Any[]
-    seen = Set{Any}()
-    for m in SWEEP_MODULES, name in names(m; all=true)
-        isdefined(m, name) || continue
-        f = getfield(m, name)
-        f isa Function || continue
-        for meth in methods(f)
-            sig = meth.sig
-            sig isa DataType || continue
-            all(isconcretetype, sig.parameters[2:end]) || continue
-            sig in seen && continue
-            push!(seen, sig)
-            irs = try
-                Base.code_ircode_by_type(sig)
-            catch
-                continue
-            end
-            for (ir, _) in irs
-                push!(cases, (sig, ir))
-            end
-        end
-    end
-    return cases
 end
 
 function report_sweep(lifts)

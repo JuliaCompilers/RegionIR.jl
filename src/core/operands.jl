@@ -48,7 +48,9 @@ const ABSENT_OPERAND = Operand(TAG_ABSENT, 0)
 
 A literal operand: the Julia object `x`, interned by `===`. Any object can be a literal,
 including a `GlobalRef` or an `SSAValue`, which as literals are data and never a binding
-reference or a use.
+reference or a use. It may not hold an IR handle: one that does is refused when it is
+first given to the IR, and if a mutable object it holds comes to hold one afterwards,
+[`verify`](@ref) reports it.
 """
 struct Literal
     value::Any

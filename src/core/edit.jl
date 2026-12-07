@@ -34,10 +34,11 @@ end
 
 Call `f(ir, event::EditEvent)` after every edit of `ir`. Remove it with `unlisten!`.
 The edit is complete when `f` runs: an exception `f` throws propagates to the caller of
-the edit, which is not undone.
+the edit, which is not undone. A listener added or removed while an event is announced
+takes effect from the next event on.
 """
-listen!(f, ir::IR) = (push!(ir.listeners, f); f)
-unlisten!(ir::IR, f) = (filter!(g -> g !== f, ir.listeners); ir)
+listen!(f, ir::IR) = (ir.listeners = push!(copy(ir.listeners), f); f)
+unlisten!(ir::IR, f) = (ir.listeners = filter(g -> g !== f, ir.listeners); ir)
 
 """
     invalidate_facts!(ext, ir, event)
@@ -73,6 +74,8 @@ function notify!(ir::IR, evs::Vector{EditEvent})
     for ev in evs
         invalidate_facts!(ir.ext, ir, ev)
     end
+    # (`listen!` and `unlisten!` replace the list rather than change it, so each event
+    # goes to the listeners there were when it was announced)
     for ev in evs, f in ir.listeners
         f(ir, ev)
     end
@@ -120,6 +123,19 @@ function check_alive(ir::IR, words, dies = _ -> false)
             isalive(ir, t) && !dies(t) ||
                 edit_error("a token names $t, which does not exist or is erased by this edit")
         end
+    end
+end
+
+# A target must exist: the entry of a region, the completion of an operation, or the
+# function exit.
+function check_target(ir::IR, t::Target)
+    if isentry(t)
+        isalive(ir, Region(t.id)) ||
+            edit_error("$t: region ^$(t.id) does not exist or was erased")
+    elseif iscompletion(t)
+        isalive(ir, Op(t.id)) || edit_error("$t: $(Op(t.id)) does not exist or was erased")
+    else
+        t == function_exit || edit_error("$t is not a target")
     end
 end
 
@@ -213,10 +229,13 @@ function anchor_loc(ir::IR, pos::Position)
     return o === nothing ? NO_LOC : ir.op_loc[o.id]
 end
 
-# `check=false` is the builder's: it fills regions that are not complete yet.
-function create!(ir::IR, pos::Position, k::Kind, operands; types = (), attributes = (;),
-                 edges = (), regions::Integer = 0, region_args = (),
-                 loc::Union{Nothing, Loc} = nothing, flags = nothing, check::Bool = true)
+# The builder's and `insert!`'s, with its arguments collected (see `anyvec`). `check=false`
+# is the builder's: it fills regions that are not complete yet.
+Base.@nospecializeinfer function create!(
+        ir::IR, pos::Position, k::Kind, operands::Vector{Any}, types::Vector{Any},
+        edges::Vector{EdgeSpec}, @nospecialize(attributes::NamedTuple), regions::Int,
+        region_args::Vector{Vector{Any}}, loc::Union{Nothing, Loc},
+        flags::Union{Nothing, UInt32}, check::Bool)
     resolve(ir, pos)                # throws before anything is created if `pos` is stale
     length(region_args) in (0, regions) ||
         edit_error("$k: `region_args` must list the arguments of every region")
@@ -230,10 +249,8 @@ function create!(ir::IR, pos::Position, k::Kind, operands; types = (), attribute
         any(own -> encloses(ir, own, r), RegionIR.regions(ir, ir.building)) ||
             edit_error("$k: while $(ir.building) is built, builders add only inside it")
     end
-    rargs = Vector{Any}[collect(Any, Ts) for Ts in region_args]
     loc = loc === nothing ? anchor_loc(ir, pos) : loc
-    op = new_op!(ir, k, collect(Any, operands), collect(Any, edges), collect(Any, types);
-                 attributes, regions, loc, flags)
+    op = new_op!(ir, k, operands, edges, types, attributes, regions, loc, flags)
     # (the builder may name operations it has yet to create with tokens, such as the
     # upsilons of a Julia `phic`, and fill them in later; values it must have)
     try
@@ -242,7 +259,7 @@ function create!(ir::IR, pos::Position, k::Kind, operands; types = (), attribute
         kill!(ir, op)
         rethrow()
     end
-    for (r, Ts) in zip(RegionIR.regions(ir, op), rargs), T in Ts
+    for (r, Ts) in zip(RegionIR.regions(ir, op), region_args), T in Ts
         add_region_arg!(ir, r, T)
     end
     link!(ir, op, pos)
@@ -271,10 +288,12 @@ defaults to that of the anchor: the operation next to `pos`, or the owner of the
 An operation that owns regions is built with a [`Builder`](@ref) instead, which fills
 them before anything else sees them.
 """
-Base.insert!(ir::IR, pos::Position, k::Kind, operands...; types = (), attributes = (;),
-             edges = (), regions::Integer = 0, loc::Union{Nothing, Loc} = nothing,
-             flags = nothing) =
-    create!(ir, pos, k, operands; types, attributes, edges, regions, loc, flags)
+Base.insert!(ir::IR, pos::Position, k::Kind, @nospecialize(operands...); types = (),
+             attributes = (;), edges = (), regions::Integer = 0,
+             loc::Union{Nothing, Loc} = nothing, flags = nothing) =
+    create!(ir, pos, k, anyvec(operands), anyvec(types), edgevec(k, edges),
+            attrtuple(k, attributes), Int(regions), NO_REGION_ARGS, loc, flagword(flags),
+            true)
 
 # Mark `op` and everything nested in it as erased, without unlinking `op` itself.
 function kill!(ir::IR, op::Op)
@@ -408,7 +427,8 @@ function operand_for(ir::IR, u::Use, @nospecialize(x))
     op = u.op
     checkop(ir, op)
     check_idle(ir)
-    1 <= u.index <= ir.op_nopnd[op.id] || throw(BoundsError(all_operands(ir, op), u.index))
+    1 <= u.index <= ir.op_nopnd[op.id] ||
+        edit_error("$op has $(ir.op_nopnd[op.id]) operands, not $(u.index)")
     o = encode!(ir, x)
     if u.index <= ir.op_nown[op.id]
         check_role(kindinfo(ir.op_kind[op.id]), u.index, o)
@@ -424,27 +444,57 @@ function operand_for(ir::IR, u::Use, @nospecialize(x))
     return o
 end
 
-# Write operands that `operand_for` accepted, all of them, then announce them. What an
-# owner does with its regions (what it forwards, where they may go) can depend on its
-# operands, so with checks on, an owner whose own operands changed is verified again with
-# everything in it, and everything undone if it no longer fits.
+# Write operands that `operand_for` accepted, all of them, then announce them. With
+# checks on, what an operand can change is checked again, and everything undone if it no
+# longer fits: the kind check of each operation whose operands changed, and an owner
+# itself, whose region-owner interface may read its operands. Nothing else may read them
+# (see `register_kind!`), unless what the interface answers for an owner changed: then
+# the transfers into its regions, which can sit anywhere inside them, are verified as
+# well, with everything else nested in it.
 function write_operands!(ir::IR, todo::Vector{Tuple{Use, Operand}})
     old = Operand[ir.operands[ir.op_opnd[u.op.id] + u.index] for (u, _) in todo]
+    edited = CHECK_EDITS[] ?
+        unique!(Op[u.op for (u, _) in todo
+                   if ownsregions(ir.op_kind[u.op.id]) ||
+                      kindinfo(ir.op_kind[u.op.id]).check !== nothing]) :
+        Op[]
+    before = Any[ownsregions(ir.op_kind[op.id]) ? owner_answers(ir, op) : nothing
+                 for op in edited]
     for (u, o) in todo
         write_word!(ir, u, o)
     end
-    if CHECK_EDITS[]
-        owners = unique!(Op[u.op for (u, _) in todo
-                            if ownsregions(ir.op_kind[u.op.id]) && u.index <= ir.op_nown[u.op.id]])
-        if !isempty(owners)
-            undo() = for ((u, _), o) in zip(todo, old)
-                write_word!(ir, u, o)
-            end
-            checked(v -> foreach(op -> verify_op!(v, op), owners), undo, ir,
-                    "setting operands of $(join(owners, ", "))")
+    if !isempty(edited)
+        undo() = for ((u, _), o) in zip(todo, old)
+            write_word!(ir, u, o)
         end
+        function check(v)
+            for (op, answers) in zip(edited, before)
+                if !ownsregions(ir.op_kind[op.id])
+                    verify_kind_check!(v, op)
+                elseif answers !== nothing && owner_answers(ir, op) == answers
+                    verify_one!(v, op, nothing)
+                else
+                    verify_op!(v, op)
+                end
+            end
+        end
+        checked(check, undo, ir, "setting operands of $(join(edited, ", "))")
     end
     notify!(ir, EditEvent[EditEvent(:operand, u.op, u) for (u, _) in todo])
+end
+
+# Everything the region-owner interface answers for `op`, to compare before and after an
+# edit; `nothing` if it throws, and then the edit verifies all of `op`.
+function owner_answers(ir::IR, op::Op)
+    try
+        ts = entry_successors(ir, op)
+        rsuccs = [region_successors(ir, op, r) for r in regions(ir, op)]
+        targets = unique!(vcat(ts, rsuccs...))
+        return (ts, [entry_operands(ir, op, t) for t in ts], rsuccs,
+                [produced(ir, op, t) for t in targets], reentry_regions(ir, op))
+    catch
+        return nothing
+    end
 end
 
 function write_word!(ir::IR, u::Use, o::Operand)
@@ -470,6 +520,7 @@ function replace_uses!(ir::IR, pairs::Pair...)
     for (v, _) in pairs
         v isa Value || edit_error("replace_uses! takes value => replacement pairs")
         v in vs && edit_error("$v is replaced twice")
+        isalive(ir, v) || edit_error("$v does not exist or was erased")
         push!(vs, v)
     end
     todo = Tuple{Use, Operand}[(u, operand_for(ir, u, x)) for (v, x) in pairs for u in uses(ir, v)]
@@ -491,20 +542,28 @@ replacement (a `break` to `op` then completes the replacement), which must accep
 as they are; otherwise they are erased with `op`. A replacement with new regions is
 built with a [`Builder`](@ref) next to `op` instead.
 """
-function replace!(ir::IR, op::Op, k::Kind, operands...; types = nothing,
+function replace!(ir::IR, op::Op, k::Kind, @nospecialize(operands...); types = nothing,
                   attributes = (;), edges = (), regions = nothing,
                   loc::Union{Nothing, Loc} = nothing, flags = nothing)
-    checkop(ir, op)
-    check_idle(ir)
     regions === nothing || regions === :keep ||
         edit_error("$k: a replacement with new regions is built with a `Builder`")
+    return replace_op!(ir, op, k, anyvec(operands),
+                       types === nothing ? nothing : anyvec(types), edgevec(k, edges),
+                       attrtuple(k, attributes), regions === :keep, loc, flagword(flags))
+end
+
+Base.@nospecializeinfer function replace_op!(
+        ir::IR, op::Op, k::Kind, operands::Vector{Any}, types::Union{Nothing, Vector{Any}},
+        edges::Vector{EdgeSpec}, @nospecialize(attributes::NamedTuple), keep_regions::Bool,
+        loc::Union{Nothing, Loc}, flags::Union{Nothing, UInt32})
+    checkop(ir, op)
+    check_idle(ir)
     oldk = ir.op_kind[op.id]
     isterminator(k) == isterminator(oldk) ||
         edit_error("replace a terminator by a terminator, and only that")
     old_results = collect(results(ir, op))
-    types = types === nothing ? Any[ir.val_type[v.id] for v in old_results] : collect(Any, types)
+    types = types === nothing ? Any[ir.val_type[v.id] for v in old_results] : types
     keep_results = length(types) == length(old_results)
-    keep_regions = regions === :keep
     if keep_results
         for (v, T) in zip(old_results, types)
             check_type(ir, T, ir.val_type[v.id], "result $v of $op")
@@ -518,8 +577,7 @@ function replace!(ir::IR, op::Op, k::Kind, operands...; types = nothing,
     isempty(live) || edit_error("$op, or values inside it, are still used: $live")
     loc = loc === nothing ? ir.op_loc[op.id] : loc
     nreg = keep_regions ? length(RegionIR.regions(ir, op)) : 0
-    new = new_op!(ir, k, collect(Any, operands), collect(Any, edges), types;
-                  attributes, regions = nreg, loc, flags)
+    new = new_op!(ir, k, operands, edges, types, attributes, nreg, loc, flags)
     try
         # the replacement may not use what this edit erases: `op` itself, its results
         # unless they carry over, and what is inside it unless its regions do
@@ -603,7 +661,9 @@ isexplicit_terminator(ir::IR, op::Op) =
 
 Replace the terminator of region `r`; see [`replace!`](@ref).
 """
-function replace_terminator!(ir::IR, r::Region, k::Kind, operands...; kwargs...)
+function replace_terminator!(ir::IR, r::Region, k::Kind, @nospecialize(operands...);
+                             kwargs...)
+    isalive(ir, r) || edit_error("region $r does not exist or was erased")
     t = terminator(ir, r)
     t === nothing && edit_error("region $r has no terminator")
     return replace!(ir, t, k, operands...; kwargs...)
@@ -622,7 +682,9 @@ function redirect!(ir::IR, e::Edge, t::Target, args)
     checkop(ir, op)
     check_idle(ir)
     isexplicit(ir, op) || edit_error("only an explicit terminator's edges can be redirected")
-    1 <= e.k <= ir.op_nedges[op.id] || throw(BoundsError(edges(ir, op), e.k))
+    1 <= e.k <= ir.op_nedges[op.id] ||
+        edit_error("$op has $(ir.op_nedges[op.id]) edges, not $(e.k)")
+    check_target(ir, t)
     want = length(signature(ir, t))
     length(args) == want || edit_error("$t takes $want arguments, got $(length(args))")
     newargs = Operand[encode!(ir, x) for x in args]
@@ -743,6 +805,7 @@ be used.
 """
 function add_input!(ir::IR, t::Target, @nospecialize(T); value)
     check_idle(ir)
+    check_target(ir, t)
     isexit(t) && edit_error("the function exit has no slots")
     incs = incoming(ir, t)
     check_signature_editable(ir, incs, t, :grow_entry)
@@ -803,6 +866,10 @@ incoming transfer. Refused, changing nothing, while the value the slot binds is 
 function remove_input!(ir::IR, s::Slot)
     check_idle(ir)
     t = s.target
+    check_target(ir, t)
+    isexit(t) && edit_error("the function exit has no slots")
+    n = length(signature(ir, t))
+    1 <= s.k <= n || edit_error("$t has $n slots, not $(s.k)")
     v = binding(ir, s)
     nuses(ir, v) == 0 || edit_error("$v is still used")
     incs = incoming(ir, t)

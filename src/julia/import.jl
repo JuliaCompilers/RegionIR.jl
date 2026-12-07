@@ -272,8 +272,8 @@ function import_block!(st::Importer, blk::Int, r::Region, rs, region_of, phis, l
         op = if stmt isa Core.PhiNode
             import_error(st, "PhiNode after the start of its block")
         elseif stmt isa Core.PiNode
-            add!(b, K_JL_PI, import_operand(st, stmt.val); types = (W,), flags,
-                 attributes = (; type = stmt.typ))
+            emit!(b, K_JL_PI, Any[import_operand(st, stmt.val)], Any[W]; flags,
+                  attributes = (; type = stmt.typ))
         elseif stmt isa Core.UpsilonNode
             args = isdefined(stmt, :val) ? (import_operand(st, stmt.val),) : ()
             add!(b, K_JL_UPSILON, args...; types = (W,), flags)
@@ -290,7 +290,7 @@ function import_block!(st::Importer, blk::Int, r::Region, rs, region_of, phis, l
         elseif stmt isa Expr
             import_expr!(st, b, stmt, W, flags)
         else
-            add!(b, K_JL_VALUE, import_operand(st, stmt); types = (W,), flags)
+            emit!(b, K_JL_VALUE, Any[import_operand(st, stmt)], Any[W]; flags)
         end
         res = only(results(ir, op))
         st.ssa[i] = res
@@ -311,7 +311,7 @@ function import_block!(st::Importer, blk::Int, r::Region, rs, region_of, phis, l
             unreachable!(b)
         elseif length(succs) == 1
             r2, args = target_args(only(succs))
-            br!(b, r2, args...)
+            emit!(b, K_BR; edges = EdgeSpec[(entry(r2), args)])
         else
             import_error(st, "a block without a terminator has $(length(succs)) successors")
         end
@@ -323,18 +323,18 @@ function import_block!(st::Importer, blk::Int, r::Region, rs, region_of, phis, l
     flags = stmts.flag[term]
     op = if stmt isa Core.GotoNode
         r2, args = target_args(stmt.label)
-        op = add!(b, K_BR; edges = ((entry(r2), args),), flags)
+        op = emit!(b, K_BR; edges = EdgeSpec[(entry(r2), args)], flags)
         info.goto[op] = true
         op
     elseif stmt isa Core.GotoIfNot
         rt, at = target_args(blk + 1)
         rf, af = target_args(stmt.dest)
-        add!(b, K_CONDBR, import_operand(st, stmt.cond);
-             edges = ((entry(rt), at), (entry(rf), af)), flags)
+        emit!(b, K_CONDBR, Any[import_operand(st, stmt.cond)];
+              edges = EdgeSpec[(entry(rt), at), (entry(rf), af)], flags)
     elseif stmt isa Core.ReturnNode
         if isdefined(stmt, :val)
-            add!(b, K_RETURN, import_operand(st, stmt.val); edges = ((function_exit, ()),),
-                 flags)
+            emit!(b, K_RETURN, Any[import_operand(st, stmt.val)];
+                  edges = EdgeSpec[(function_exit, Any[])], flags)
         else
             add!(b, K_UNREACHABLE; flags)
         end
@@ -383,15 +383,15 @@ function import_expr!(st::Importer, b::Builder, e::Expr, @nospecialize(W), flags
         isempty(e.args) && import_error(st, "`$head` without a target")
         k = head === :invoke ? K_JL_INVOKE : K_JL_INVOKE_MODIFY
         ops = Any[import_operand(st, a) for a in e.args[2:end]]
-        return add!(b, k, ops...; types = (W,), flags, attributes = (; target = e.args[1]))
+        return emit!(b, k, ops, Any[W]; flags, attributes = (; target = e.args[1]))
     end
     if head === :(=) && length(e.args) == 2 && e.args[2] isa Expr
         # Julia 1.11 can assign the result of an expression to a global directly: import
         # the expression as an operation of its own, then assign its result
         rhs = import_expr!(st, b, e.args[2], Any, flags)
         st.info_op = rhs
-        return add!(b, codec_kind(:(=)), import_operand(st, e.args[1]),
-                    only(results(st.ir, rhs)); types = (W,), flags)
+        return emit!(b, codec_kind(:(=)), Any[import_operand(st, e.args[1]),
+                     only(results(st.ir, rhs))], Any[W]; flags)
     end
     codec = get(CODECS, head, nothing)
     codec === nothing && import_error(st, "no codec for `Expr` head `$head`")
@@ -400,5 +400,5 @@ function import_expr!(st::Importer, b::Builder, e::Expr, @nospecialize(W), flags
     else
         ops = Any[(check_no_refs(st, a); Literal(a)) for a in e.args]
     end
-    return add!(b, codec.kind, ops...; types = (W,), flags)
+    return emit!(b, codec.kind, ops, Any[W]; flags)
 end

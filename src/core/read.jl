@@ -207,10 +207,33 @@ end
 
 """Every operation nested in `r`, in preorder (an operation before its regions' contents)."""
 function walk(f, ir::IR, r::Region)
-    for op in ops(ir, r)
-        f(op)
-        for sub in regions(ir, op)
-            walk(f, ir, sub)
+    # With a stack of its own, so that how deeply the IR nests is not limited by Julia's.
+    # A frame per operation whose regions are being walked: the operation to resume with
+    # after them, its regions as they were when it was visited, and the next of them.
+    stack = Tuple{Int32, Vector{Region}, Int}[]
+    cur = ir.reg_first[r.id]
+    while true
+        if cur != 0
+            op = cur
+            cur = ir.op_next[op]
+            f(Op(op))
+            checkop(ir, Op(op))
+            i = ir.op_regions[op]
+            if i != 0
+                push!(stack, (cur, ir.region_lists[i], 1))
+                cur = Int32(0)
+            end
+        elseif isempty(stack)
+            return
+        else
+            resume, rs, k = stack[end]
+            if k <= length(rs)
+                stack[end] = (resume, rs, k + 1)
+                cur = ir.reg_first[rs[k].id]
+            else
+                pop!(stack)
+                cur = resume
+            end
         end
     end
 end

@@ -47,10 +47,11 @@ end
     verify(ir; profile=nothing, islands=:forbid, throw=true) -> Vector{VerifierIssue}
 
 Check that `ir` is well formed: region structure and order, kind schemas, operand roles,
-visibility of every use, edge targets and the arity of every transfer. With a `profile`
-(`:cfg` or `:exits`), also that `ir` has that form; `islands=:allow` lets an `:exits`
-IR keep unstructured `cfg` islands. Throws a `VerifierError` listing the problems, or
-returns them when `throw=false`.
+the definition each value records, visibility of every use, edge targets, the arity of
+every transfer and the checks of each kind. With a `profile` (`:cfg`, `:exits` or
+`:single_exit`, see [`structurize`](@ref)), also that `ir` has that form; with
+`islands=:allow`, `:exits` and `:single_exit` IR may keep unstructured `cfg` islands.
+Throws a `VerifierError` listing the problems, or returns them when `throw=false`.
 """
 function verify(ir::IR; profile::Union{Nothing, Symbol} = nothing, islands::Symbol = :forbid,
                 throw::Bool = true)
@@ -66,45 +67,95 @@ end
 
 issue!(v::Verifier, op::Op, msg) = (push!(v.issues, VerifierIssue(op, msg)); nothing)
 
+# A literal is checked for handles when it is first used; only one that reaches a
+# mutable object can have come to hold one since.
 function verify_payloads!(v::Verifier)
-    for x in v.ir.literals
-        embeds_ir(x) && issue!(v, NO_OP, "the literal pool holds an IR handle: $(repr(x))")
+    for id in v.ir.literal_mutable
+        x = v.ir.literals[id]
+        embeds_ir(x) && issue!(v, NO_OP, "the literal pool holds an IR handle: $(summary(x))")
     end
 end
 
+"""Verify region `r` and everything nested in it."""
 function verify_region!(v::Verifier, r::Region)
-    ir = v.ir
-    prev = Int32(0)
-    cur = ir.reg_first[r.id]
-    if cur == 0
-        issue!(v, something(owner(ir, r), NO_OP), "region $r is empty; it needs a terminator")
-        return
-    end
-    while cur != 0
-        op = Op(cur)
-        if ir.op_kind[cur] == NO_KIND
-            issue!(v, op, "erased operation is still linked into $r")
-        elseif ir.op_parent[cur] != r || ir.op_prev[cur] != prev
-            issue!(v, op, "linked into $r but its parent or predecessor disagree")
-        else
-            last = ir.op_next[cur] == 0
-            if isterminator(ir.op_kind[cur]) && !last
-                issue!(v, op, "terminator in the middle of region $r")
-            elseif !isterminator(ir.op_kind[cur]) && last
-                issue!(v, op, "region $r does not end in a terminator")
-            end
-            verify_op!(v, op)
-        end
-        prev = cur
-        cur = ir.op_next[cur]
-    end
-    ir.reg_last[r.id] == prev || issue!(v, NO_OP, "region $r: last operation is out of date")
+    verify_arguments!(v, r)
+    verify_regions!(v, (r,))
 end
 
+"""Verify `op` and everything nested in it."""
 function verify_op!(v::Verifier, op::Op)
+    nested = Region[]
+    verify_one!(v, op, nested)
+    verify_regions!(v, nested)
+end
+
+# The regions `rs` and everything nested in them, in preorder, with a stack of its own so
+# that how deeply the IR nests is not limited by Julia's. A frame per region being
+# verified: the operation verified last and the next one (once started), so that it
+# resumes after the regions of an operation nested in it.
+function verify_regions!(v::Verifier, rs)
+    ir = v.ir
+    stack = Tuple{Region, Int32, Int32, Bool}[(r, Int32(0), Int32(0), false)
+                                             for r in Iterators.reverse(rs)]
+    nested = Region[]
+    while !isempty(stack)
+        r, prev, cur, started = pop!(stack)
+        if !started
+            cur = ir.reg_first[r.id]
+            if cur == 0
+                issue!(v, something(owner(ir, r), NO_OP),
+                       "region $r is empty; it needs a terminator")
+                continue
+            end
+        end
+        while cur != 0
+            op = Op(cur)
+            if ir.op_kind[cur] == NO_KIND
+                issue!(v, op, "erased operation is still linked into $r")
+            elseif ir.op_parent[cur] != r || ir.op_prev[cur] != prev
+                issue!(v, op, "linked into $r but its parent or predecessor disagree")
+            else
+                last = ir.op_next[cur] == 0
+                if isterminator(ir.op_kind[cur]) && !last
+                    issue!(v, op, "terminator in the middle of region $r")
+                elseif !isterminator(ir.op_kind[cur]) && last
+                    issue!(v, op, "region $r does not end in a terminator")
+                end
+                verify_one!(v, op, nested)
+            end
+            prev = cur
+            cur = ir.op_next[cur]
+            isempty(nested) || break
+        end
+        if !isempty(nested)
+            push!(stack, (r, prev, cur, true))
+            for sub in Iterators.reverse(nested)
+                push!(stack, (sub, Int32(0), Int32(0), false))
+            end
+            empty!(nested)
+        else
+            ir.reg_last[r.id] == prev ||
+                issue!(v, NO_OP, "region $r: last operation is out of date")
+        end
+    end
+end
+
+function verify_arguments!(v::Verifier, r::Region)
+    ir = v.ir
+    for (k, a) in enumerate(ir.reg_args[r.id])
+        1 <= a.id <= nvalues(ir) && ir.val_def[a.id] == -r.id && ir.val_index[a.id] == k ||
+            issue!(v, something(owner(ir, r), NO_OP),
+                   "argument $k ($a) of region $r does not record its definition")
+    end
+end
+
+# `op` itself; its regions are added to `pending` in order, or left alone if that is
+# `nothing`.
+function verify_one!(v::Verifier, op::Op, pending::Union{Nothing, Vector{Region}})
     ir = v.ir
     k = ir.op_kind[op.id]
     ki = kindinfo(k)
+    nissues = length(v.issues)
     try
         check_schema(ki, ir.op_nown[op.id], ir.op_nedges[op.id], ir.op_nres[op.id],
                      length(regions(ir, op)), ir.op_attrs[op.id])
@@ -113,7 +164,8 @@ function verify_op!(v::Verifier, op::Op)
         issue!(v, op, err.msg)
     end
     for (k, res) in enumerate(results(ir, op))
-        ir.val_def[res.id] == op.id && ir.val_index[res.id] == k ||
+        1 <= res.id <= nvalues(ir) && ir.val_def[res.id] == op.id &&
+            ir.val_index[res.id] == k ||
             issue!(v, op, "result $k ($res) does not record its definition")
     end
 
@@ -137,10 +189,12 @@ function verify_op!(v::Verifier, op::Op)
     end
 
     if ki.owner !== nothing
-        for r in regions(ir, op)
+        rs = regions(ir, op)
+        for r in rs
             ir.reg_owner[r.id] == op || issue!(v, op, "region $r does not record its owner")
-            verify_region!(v, r)
+            verify_arguments!(v, r)
         end
+        pending === nothing || append!(pending, rs)
         verify_owner!(v, op)
     end
     if ki.terminator == EXPLICIT
@@ -148,7 +202,8 @@ function verify_op!(v::Verifier, op::Op)
     elseif ki.terminator == OWNER_DIRECTED
         verify_owner_directed!(v, op)
     end
-    verify_kind_check!(v, op)
+    # (a kind's check may assume what is checked above)
+    length(v.issues) == nissues && verify_kind_check!(v, op)
 end
 
 # What the kind of `op` checks beyond its description (`register_kind!`'s `check`).
@@ -362,7 +417,8 @@ function verify_explicit!(v::Verifier, term::Op, ki::KindInfo)
                  any(r -> encloses(ir, r, r0), regions(ir, Op(t.id)))
             ok || (issue!(v, term, "edge $(e.k) must complete an enclosing operation, not $t"); continue)
         elseif class == EDGE_EXIT
-            isexit(t) || (issue!(v, term, "edge $(e.k) must target the function exit, not $t"); continue)
+            t == function_exit ||
+                (issue!(v, term, "edge $(e.k) must target the function exit, not $t"); continue)
         end
         check_arity!(v, e, t)
     end
