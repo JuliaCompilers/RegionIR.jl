@@ -102,6 +102,12 @@ const JL_SV_TEST = ScopedValue(1)
 @noinline jl_readsv_test() = JL_SV_TEST[]
 
 # A value that is defined on only one path into a catch: the upsilon sits in one arm.
+# a call inlined into the function: two frames, in different methods and lines
+@noinline jl_loc_leaf(x) = Base.inferencebarrier(x)::Int
+const JL_LOC_LINE = @__LINE__
+@inline jl_loc_inner(x) = jl_loc_leaf(x) + 1
+jl_loc_outer(x) = 2 * jl_loc_inner(x)
+
 function conditional_upsilon(x::Int)
     y = 0
     try
@@ -737,6 +743,19 @@ end
     stack = source_location(r, op)
     @test !isempty(stack)
     @test any(n -> endswith(string(n.file), "julia.jl"), stack)
+    # outermost first, each frame with its method
+    name(m) = m isa Core.MethodInstance ? m.def.name : m isa Method ? m.name : m
+    code, _ = only(Base.code_ircode(jl_loc_outer, (Int,)))
+    r = IR(code)
+    leaf = only(op for op in all_ops(r) if kind(r, op) in (K_JL_INVOKE, K_JL_CALL) &&
+                something(callee(r, op), nothing) === jl_loc_leaf)
+    stack = source_location(r, leaf)
+    @test [name(f.method) for f in stack] == [:jl_loc_outer, :jl_loc_inner]
+    @test [f.line for f in stack] == [JL_LOC_LINE + 2, JL_LOC_LINE + 1]
+    @test all(f -> endswith(string(f.file), "julia.jl"), stack)
+    @test stack[1] isa RegionIR.SourceLocation
+    # what import adds has no location
+    @test source_location(r, first(ops(r, ROOT))) == RegionIR.SourceLocation[]
 end
 
 end

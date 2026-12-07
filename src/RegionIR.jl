@@ -25,7 +25,8 @@ public IR, Op, Value, Region, Use, Edge, Target, Slot, Kind, Operand,
        listen!, unlisten!, EditEvent,
        invalidate_facts!, refines, CHECK_EDITS, forget_facts!,
        JuliaInfo, julia_info, ImportError, structurize, code_structured, lattice,
-       known_constant, callee, source_location, imported_statement, statement,
+       known_constant, callee, source_location, SourceLocation, imported_statement,
+       statement,
        LiftError, natural_loop, expand_loops!, expand_loop!, promote_loops!,
        add_carry!, remove_carry!, add_payload!, remove_payload!, extract_continuations!
 

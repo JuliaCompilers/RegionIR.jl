@@ -112,15 +112,33 @@ function callee(ir::IR, op::Op)
 end
 
 """
-    source_location(ir, op) -> Vector{LineNumberNode}
+    SourceLocation(method, file::Symbol, line::Int32)
 
-Where `op` comes from, innermost first: one entry per inlined frame.
+One frame of where an operation comes from: line `line` of `file`, in `method`, which is
+what Julia's debug information names: usually a `MethodInstance` (or a `Method`), a
+`Symbol` where it names no method (`Symbol("macro expansion")`, a top-level thunk), or
+`nothing`.
+"""
+struct SourceLocation
+    method::Any
+    file::Symbol
+    line::Int32
+end
+Base.show(io::IO, loc::SourceLocation) = print(io, loc.method, " at ", loc.file, ":", loc.line)
+
+"""
+    source_location(ir, op) -> Vector{SourceLocation}
+
+Where `op` comes from: one frame per level of inlining, outermost first, so the first is
+in the function `ir` was imported from and the last is the code that holds the statement.
+Empty if `op` has no location (operations a lift creates get their anchor's, see
+[`insert!`](@ref)).
 """
 function source_location(ir::IR, op::Op)
     info = julia_info(ir)
     loc = location(ir, op)
     @static if VERSION >= v"1.12-"
-        loc == NO_LOC && return LineNumberNode[]
+        loc == NO_LOC && return SourceLocation[]
         # `buildLineInfoNode` reads a statement's location from a stream; give it one
         # that holds just this location
         di = info.debuginfo
@@ -130,18 +148,18 @@ function source_location(ir::IR, op::Op)
         tmp.edges = di.edges
         tmp.firstline = di.firstline
         stack = Base.IRShow.buildLineInfoNode(tmp, nothing, 1)
-        return [LineNumberNode(Int(n.line), n.file) for n in stack]
+        return SourceLocation[SourceLocation(n.method, n.file, n.line) for n in stack]
     else
-        loc[1] == 0 && return LineNumberNode[]
-        out = LineNumberNode[]
+        loc[1] == 0 && return SourceLocation[]
+        out = SourceLocation[]
         lt = info.debuginfo
         i = Int(loc[1])
-        while i != 0
+        while i != 0            # from the innermost frame out
             n = lt[i]
-            push!(out, LineNumberNode(Int(n.line), n.file))
+            push!(out, SourceLocation(n.method, n.file, n.line))
             i = Int(n.inlined_at)
         end
-        return out
+        return reverse!(out)
     end
 end
 
