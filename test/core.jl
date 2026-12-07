@@ -158,6 +158,22 @@ end
     # a stray SSAValue is not silently taken as a literal
     @test_throws ArgumentError add!(b, K_TEST_ADD, Core.SSAValue(1), x; types = (Int,))
     @test_throws ArgumentError add!(b, K_TEST_ADD, 1, x; types = (Int,))
+
+    # an edge pairs its target with its arguments as a tuple, a pair or a vector, and
+    # operands, types and edges come as tuples or vectors
+    for edge in ((function_exit, ()), function_exit => [], Any[function_exit, ()],
+                 Union{RegionIR.Target, Tuple{}}[function_exit, ()])
+        ir = IR([Int])
+        x, = arguments(ir, ROOT)
+        b = Builder(ir)
+        y = value!(b, K_TEST_ADD, [x, Literal(1)]...; type = Int)
+        add!(b, K_RETURN, y; edges = [edge])
+        @test isempty(problems(ir))
+    end
+    @test_throws ArgumentError add!(Builder(IR([Int])), K_RETURN, Literal(1);
+                                    edges = [(1, ())])
+    @test_throws ArgumentError add!(Builder(IR([Int])), K_TEST_EFFECT, Literal(1);
+                                    flags = 1.0)
 end
 
 @testset "multiple results and attributes" begin

@@ -31,13 +31,14 @@ Insert an operation. `types` gives its result types. `edges` pairs each target w
 arguments, for explicit terminators. `regions` is the number of regions it owns and
 `region_args` the argument types of each.
 """
-function add!(b::Builder, k::Kind, operands...;
+function add!(b::Builder, k::Kind, @nospecialize(operands...);
               types = (), attributes::NamedTuple = (;), edges = (), regions::Integer = 0,
               region_args = (), loc::Loc = b.loc, flags = nothing)
     # the builder may hold regions that are not complete yet, so it does not check
     # visibility; `verify` does once the IR is built
-    op = create!(b.ir, b.pos, k, operands; types, attributes, edges, regions, region_args,
-                 loc, flags, check = false)
+    op = create!(b.ir, b.pos, k, anyvec(operands), anyvec(types), edgevec(k, edges),
+                 attributes, Int(regions), regionargvec(region_args), loc, flagword(flags),
+                 false)
     return advance!(b, op)
 end
 
@@ -46,7 +47,7 @@ end
 
 Insert an operation with one result and return the result.
 """
-value!(b::Builder, k::Kind, operands...; type = Any, kwargs...) =
+value!(b::Builder, k::Kind, @nospecialize(operands...); type = Any, kwargs...) =
     only(results(b.ir, add!(b, k, operands...; types = (type,), kwargs...)))
 
 """The only result of `op`."""
@@ -73,7 +74,7 @@ listeners hear nothing until the outermost operation is sealed. If `fill` throws
 operation does not verify, it is removed with everything in it, nothing is announced,
 and the error is rethrown.
 """
-function build!(fill, b::Builder, k::Kind, operands...; kwargs...)
+function build!(fill, b::Builder, k::Kind, @nospecialize(operands...); kwargs...)
     ir = b.ir
     pos0 = b.pos
     check_placement(ir, k, pos0)

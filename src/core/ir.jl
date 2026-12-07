@@ -160,16 +160,90 @@ function add_region_arg!(ir::IR, r::Region, @nospecialize(T))
     return v
 end
 
+# The arguments of the builder and the editing primitives come as tuples and vectors of
+# any length and element types. They are collected into vectors of fixed types before
+# anything else sees them, without compiling code for each shape: otherwise every new
+# combination of operand spellings or arity compiles the creation of an operation again.
+# (`nfields` and `getfield` are builtins, and `@nospecializeinfer` keeps inference from
+# specializing these functions on what they are given.)
+
+"""One explicit edge as `new_op!` takes it: the target and its arguments."""
+const EdgeSpec = Tuple{Target, Vector{Any}}
+
+# Shared empty vectors for what most operations do not have; never mutated.
+const NO_ANYS = Any[]
+const NO_EDGES = EdgeSpec[]
+const NO_REGION_ARGS = Vector{Any}[]
+
+"""The elements of a tuple or other collection, in a `Vector{Any}` (which may be `xs`
+itself, or shared: do not mutate it)."""
+Base.@nospecializeinfer function anyvec(@nospecialize(xs))
+    xs isa Vector{Any} && return xs
+    xs === () && return NO_ANYS
+    v = Any[]
+    if xs isa Tuple
+        for i in 1:nfields(xs)
+            push!(v, getfield(xs, i))
+        end
+    else
+        for x in xs
+            push!(v, x)
+        end
+    end
+    return v
+end
+
+"""The edges of an operation, each a target paired with its arguments (a 2-tuple, a
+`Pair` or a 2-element vector), as `EdgeSpec`s."""
+Base.@nospecializeinfer function edgevec(k::Kind, @nospecialize(edges))
+    edges isa Vector{EdgeSpec} && return edges
+    edges === () && return NO_EDGES
+    out = EdgeSpec[]
+    for e in anyvec(edges)
+        if e isa Tuple && nfields(e) == 2
+            t, args = getfield(e, 1), getfield(e, 2)
+        elseif e isa Pair
+            t, args = getfield(e, :first), getfield(e, :second)
+        elseif e isa AbstractVector && length(e) == 2
+            t, args = e
+        else
+            t = args = nothing
+        end
+        t isa Target ||
+            throw(ArgumentError("$k: an edge must pair a Target with its arguments"))
+        push!(out, (t, anyvec(args)))
+    end
+    return out
+end
+
+"""Flags as given (an integer), or `nothing` for the kind's default."""
+function flagword(@nospecialize(flags))
+    flags === nothing && return nothing
+    flags isa Integer || throw(ArgumentError("flags must be an integer, not $(repr(flags))"))
+    return convert(UInt32, flags)::UInt32
+end
+
+"""Attributes as given, which must be a `NamedTuple`."""
+attrtuple(k::Kind, @nospecialize(attributes)) = attributes isa NamedTuple ? attributes :
+    throw(ArgumentError("$k: attributes must be a NamedTuple"))
+
+"""The argument types of each region, as vectors."""
+Base.@nospecializeinfer regionargvec(@nospecialize(region_args)) =
+    region_args === () ? NO_REGION_ARGS :
+                         Vector{Any}[anyvec(Ts) for Ts in anyvec(region_args)]
+
 """
-    new_op!(ir, kind, operands, edges, types; attributes, regions, loc, flags) -> Op
+    new_op!(ir, kind, operands, edges, types, attributes, regions, loc, flags) -> Op
 
 Create an unlinked operation. `operands` are its own operands; `edges` pairs each target
 with its arguments; `types` gives one type per result; `regions` is the number of regions
-to create. Checks the kind's schema but not the context: that is the verifier's job.
+to create; `flags` is `nothing` for the kind's default. Checks the kind's schema but not
+the context: that is the verifier's job.
 """
-function new_op!(ir::IR, k::Kind, operands, edges, types;
-                 attributes = (;), regions::Integer = 0, loc::Loc = NO_LOC,
-                 flags::Union{Nothing, Integer} = nothing)
+Base.@nospecializeinfer function new_op!(
+        ir::IR, k::Kind, operands::Vector{Any}, edges::Vector{EdgeSpec}, types::Vector{Any},
+        @nospecialize(attributes::NamedTuple), regions::Int, loc::Loc,
+        flags::Union{Nothing, UInt32})
     ki = kindinfo(k)
     try
         check_schema(ki, length(operands), length(edges), length(types), regions, attributes)
@@ -179,7 +253,7 @@ function new_op!(ir::IR, k::Kind, operands, edges, types;
     end
     # encode and check everything before touching the columns, so a failure leaves the
     # IR as it was (interning a literal is harmless)
-    flg = flags === nothing ? ki.effects : convert(UInt32, flags)
+    flg = flags === nothing ? ki.effects : flags
     words = Operand[]
     for (i, x) in enumerate(operands)
         o = try
@@ -194,7 +268,6 @@ function new_op!(ir::IR, k::Kind, operands, edges, types;
     nown = length(words)
     edge_rows = Tuple{Target, Int32, Int32}[]
     for (t, args) in edges
-        t isa Target || throw(ArgumentError("$k: an edge must pair a Target with its arguments"))
         push!(edge_rows, (t, Int32(length(words)), Int32(length(args))))
         for x in args
             o = try

@@ -213,10 +213,13 @@ function anchor_loc(ir::IR, pos::Position)
     return o === nothing ? NO_LOC : ir.op_loc[o.id]
 end
 
-# `check=false` is the builder's: it fills regions that are not complete yet.
-function create!(ir::IR, pos::Position, k::Kind, operands; types = (), attributes = (;),
-                 edges = (), regions::Integer = 0, region_args = (),
-                 loc::Union{Nothing, Loc} = nothing, flags = nothing, check::Bool = true)
+# The builder's and `insert!`'s, with its arguments collected (see `anyvec`). `check=false`
+# is the builder's: it fills regions that are not complete yet.
+Base.@nospecializeinfer function create!(
+        ir::IR, pos::Position, k::Kind, operands::Vector{Any}, types::Vector{Any},
+        edges::Vector{EdgeSpec}, @nospecialize(attributes::NamedTuple), regions::Int,
+        region_args::Vector{Vector{Any}}, loc::Union{Nothing, Loc},
+        flags::Union{Nothing, UInt32}, check::Bool)
     resolve(ir, pos)                # throws before anything is created if `pos` is stale
     length(region_args) in (0, regions) ||
         edit_error("$k: `region_args` must list the arguments of every region")
@@ -230,10 +233,8 @@ function create!(ir::IR, pos::Position, k::Kind, operands; types = (), attribute
         any(own -> encloses(ir, own, r), RegionIR.regions(ir, ir.building)) ||
             edit_error("$k: while $(ir.building) is built, builders add only inside it")
     end
-    rargs = Vector{Any}[collect(Any, Ts) for Ts in region_args]
     loc = loc === nothing ? anchor_loc(ir, pos) : loc
-    op = new_op!(ir, k, collect(Any, operands), collect(Any, edges), collect(Any, types);
-                 attributes, regions, loc, flags)
+    op = new_op!(ir, k, operands, edges, types, attributes, regions, loc, flags)
     # (the builder may name operations it has yet to create with tokens, such as the
     # upsilons of a Julia `phic`, and fill them in later; values it must have)
     try
@@ -242,7 +243,7 @@ function create!(ir::IR, pos::Position, k::Kind, operands; types = (), attribute
         kill!(ir, op)
         rethrow()
     end
-    for (r, Ts) in zip(RegionIR.regions(ir, op), rargs), T in Ts
+    for (r, Ts) in zip(RegionIR.regions(ir, op), region_args), T in Ts
         add_region_arg!(ir, r, T)
     end
     link!(ir, op, pos)
@@ -271,10 +272,12 @@ defaults to that of the anchor: the operation next to `pos`, or the owner of the
 An operation that owns regions is built with a [`Builder`](@ref) instead, which fills
 them before anything else sees them.
 """
-Base.insert!(ir::IR, pos::Position, k::Kind, operands...; types = (), attributes = (;),
-             edges = (), regions::Integer = 0, loc::Union{Nothing, Loc} = nothing,
-             flags = nothing) =
-    create!(ir, pos, k, operands; types, attributes, edges, regions, loc, flags)
+Base.insert!(ir::IR, pos::Position, k::Kind, @nospecialize(operands...); types = (),
+             attributes = (;), edges = (), regions::Integer = 0,
+             loc::Union{Nothing, Loc} = nothing, flags = nothing) =
+    create!(ir, pos, k, anyvec(operands), anyvec(types), edgevec(k, edges),
+            attrtuple(k, attributes), Int(regions), NO_REGION_ARGS, loc, flagword(flags),
+            true)
 
 # Mark `op` and everything nested in it as erased, without unlinking `op` itself.
 function kill!(ir::IR, op::Op)
@@ -491,20 +494,28 @@ replacement (a `break` to `op` then completes the replacement), which must accep
 as they are; otherwise they are erased with `op`. A replacement with new regions is
 built with a [`Builder`](@ref) next to `op` instead.
 """
-function replace!(ir::IR, op::Op, k::Kind, operands...; types = nothing,
+function replace!(ir::IR, op::Op, k::Kind, @nospecialize(operands...); types = nothing,
                   attributes = (;), edges = (), regions = nothing,
                   loc::Union{Nothing, Loc} = nothing, flags = nothing)
-    checkop(ir, op)
-    check_idle(ir)
     regions === nothing || regions === :keep ||
         edit_error("$k: a replacement with new regions is built with a `Builder`")
+    return replace_op!(ir, op, k, anyvec(operands),
+                       types === nothing ? nothing : anyvec(types), edgevec(k, edges),
+                       attrtuple(k, attributes), regions === :keep, loc, flagword(flags))
+end
+
+Base.@nospecializeinfer function replace_op!(
+        ir::IR, op::Op, k::Kind, operands::Vector{Any}, types::Union{Nothing, Vector{Any}},
+        edges::Vector{EdgeSpec}, @nospecialize(attributes::NamedTuple), keep_regions::Bool,
+        loc::Union{Nothing, Loc}, flags::Union{Nothing, UInt32})
+    checkop(ir, op)
+    check_idle(ir)
     oldk = ir.op_kind[op.id]
     isterminator(k) == isterminator(oldk) ||
         edit_error("replace a terminator by a terminator, and only that")
     old_results = collect(results(ir, op))
-    types = types === nothing ? Any[ir.val_type[v.id] for v in old_results] : collect(Any, types)
+    types = types === nothing ? Any[ir.val_type[v.id] for v in old_results] : types
     keep_results = length(types) == length(old_results)
-    keep_regions = regions === :keep
     if keep_results
         for (v, T) in zip(old_results, types)
             check_type(ir, T, ir.val_type[v.id], "result $v of $op")
@@ -518,8 +529,7 @@ function replace!(ir::IR, op::Op, k::Kind, operands...; types = nothing,
     isempty(live) || edit_error("$op, or values inside it, are still used: $live")
     loc = loc === nothing ? ir.op_loc[op.id] : loc
     nreg = keep_regions ? length(RegionIR.regions(ir, op)) : 0
-    new = new_op!(ir, k, collect(Any, operands), collect(Any, edges), types;
-                  attributes, regions = nreg, loc, flags)
+    new = new_op!(ir, k, operands, edges, types, attributes, nreg, loc, flags)
     try
         # the replacement may not use what this edit erases: `op` itself, its results
         # unless they carry over, and what is inside it unless its regions do
@@ -603,7 +613,8 @@ isexplicit_terminator(ir::IR, op::Op) =
 
 Replace the terminator of region `r`; see [`replace!`](@ref).
 """
-function replace_terminator!(ir::IR, r::Region, k::Kind, operands...; kwargs...)
+function replace_terminator!(ir::IR, r::Region, k::Kind, @nospecialize(operands...);
+                             kwargs...)
     t = terminator(ir, r)
     t === nothing && edit_error("region $r has no terminator")
     return replace!(ir, t, k, operands...; kwargs...)
