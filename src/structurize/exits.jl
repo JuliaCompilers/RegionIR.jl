@@ -78,7 +78,8 @@ argument of the `cfg` (and each of its operands, for the entry block) is one *sl
 `forwarded` counts the `loop` operands that are results of the `block` before the loop,
 which no edge argument stands for; `absent` the absent values among the slots carried.
 Nothing else is carried, so the transfers and loop operands of the output hold exactly
-`branch_slots + init_slots + retained + forwarded` operands.
+`branch_slots + init_slots + retained + forwarded` operands. `whiles` and `fors` count
+the loops promotion (`promote_loops!`) made `scf.while` and `scf.for`.
 """
 mutable struct LiftStats
     loops::Int
@@ -92,8 +93,10 @@ mutable struct LiftStats
     forwarded::Int
     absent::Int
     muxes::Int              # multiplexers made before the lift (irreducible input)
+    whiles::Int             # loops promoted to `scf.while`
+    fors::Int               # and to `scf.for`
 end
-LiftStats() = LiftStats(0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0)
+LiftStats() = LiftStats(0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0)
 
 const FRAME_LOOP = 0x01         # a loop headed by block `block`
 const FRAME_BLOCK = 0x02        # a `block` followed by block `block`

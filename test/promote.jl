@@ -1,0 +1,615 @@
+# Loop promotion: single-exit loops to `scf.for` and `scf.while` only where proved,
+# compared with Julia's execution (after `expand_loops!`), including loops that wrap.
+# The cases follow IRStructurizer's counted-loop branch (`tb/forop-inclusive-bounds`,
+# its PLAN.md §1 and §8, and its tests).
+
+using RegionIR: IR, Op, ROOT, kind, ops, regions, arguments, results, operands, terminator,
+                attributes, walk, verify, structurize, expand_loops!, promote_loops!,
+                Builder, add!, value!, yield!, return!, Literal, completion, entry,
+                K_SCF_FOR, K_SCF_WHILE, K_SCF_CONDITION, K_LOOP, K_IF, K_YIELD, K_BREAK,
+                K_CONTINUE, K_UNREACHABLE, K_JL_CALL
+
+pr_ops(ir, k) = (out = Op[]; walk(op -> kind(ir, op) == k && push!(out, op), ir); out)
+pr_count(ir) = (fors = length(pr_ops(ir, K_SCF_FOR)), whiles = length(pr_ops(ir, K_SCF_WHILE)),
+                loops = length(pr_ops(ir, K_LOOP)))
+inclusive_flags(ir) = [attributes(ir, op).inclusive for op in pr_ops(ir, K_SCF_FOR)]
+
+# `f` at `tt`, lifted to `:single_exit` with promotion (the default)
+promoted(f, tt; kwargs...) =
+    structurize(only(Base.code_ircode(f, tt))[1]; profile = :single_exit, kwargs...)
+
+# Expand the loops of promoted IR, export it and run it.
+function run_promoted(ir, args...)
+    expand_loops!(ir)
+    verify(ir; profile = :single_exit)
+    back = CC.IRCode(ir)
+    CC.verify_ir(back)
+    return rt_lower(back)(args...)
+end
+
+# Whether `f` promoted at the types of `inputs[1]` returns what `f` does on each input.
+function promoted_matches(f, inputs)
+    ir = promoted(f, Tuple{map(typeof, first(inputs))...})
+    expand_loops!(ir)
+    oc = rt_lower(CC.IRCode(ir))
+    return all(args -> isequal(oc(args...), f(args...)), inputs)
+end
+
+# A body that records its visits and throws on the fourth, so that a loop that wraps
+# around (or never ends) can be observed without hanging.
+const VISITS = Any[]
+@noinline function visit!(i)
+    push!(VISITS, i)
+    length(VISITS) >= 4 && error("too many visits")
+    return nothing
+end
+
+# Run `f(args...)`: the visits, and what it returned or `:threw`.
+function visits(f, args...)
+    empty!(VISITS)
+    r = try f(args...) catch; :threw end
+    return (copy(VISITS), r)
+end
+
+# A custom iterator with the unit-range protocol shape whose state wraps: it starts at
+# 0xfe and stops on equality with 0x00, so it visits fe, ff, 00.
+struct PrWrapIter end
+Base.iterate(::PrWrapIter) = (0xfe, 0xfe)
+Base.iterate(::PrWrapIter, s::UInt8) = s == 0x00 ? nothing : (s + 0x01, s + 0x01)
+
+# Effects in iterate's exit or advance arm keep their number of executions.
+struct PrEffectIter{OnExit} end
+Base.iterate(::PrEffectIter) = (Int8(1), Int8(1))
+function Base.iterate(::PrEffectIter{OnExit}, i::Int8) where OnExit
+    if i == Int8(3)
+        OnExit && visit!(99)
+        nothing
+    else
+        OnExit || visit!(Int(i))
+        (i + Int8(1), i + Int8(1))
+    end
+end
+
+# Equality selects the continuation, not the exit.
+struct PrEqualityContinues end
+Base.iterate(::PrEqualityContinues) = (0x01, 0x01)
+Base.iterate(::PrEqualityContinues, s::UInt8) = s == 0x03 ? (s + 0x01, s + 0x01) : nothing
+
+@noinline pr_opaque_range(a, b) = a:b
+
+# Julia's inlined unit-range `iterate` as a hand-built CFG (the shape 1.11 and 1.12
+# lower `for i in first:upper` to): the entry guard, and in the loop a branch yielding
+# `(next, done)`, `not_int(done)` and the exit branch, the loop on the flag's false
+# path in either polarity. `bound` is the argument the equality exit compares with (3:
+# the guard's, 4: one the guard never ordered); `cmp` is the guard's test. The loop
+# counts its iterations.
+function unit_range_guard_ir(; bound::Int = 3, cmp::Symbol = :slt_int, inverted::Bool = false)
+    guard = [(stmts = [(Expr(:call, GlobalRef(Base, cmp), Argument(3), Argument(2)), Bool),
+                       (GotoIfNot(SSAValue(1), 3), Any)], succs = [2, 3]),
+             (stmts = [(GotoNode(4), Any)], succs = [4]),
+             (stmts = [(GotoNode(4), Any)], succs = [4])]
+    flag = (PhiNode(Int32[2, 3], Any[true, false]), Bool)                  # %5
+    iv0 = (PhiNode(Int32[3], Any[Argument(2)]), Int)                      # %6
+    next_phi = Vector{Any}(undef, 2); next_phi[2] = SSAValue(16)
+    loop(h, merge) = [
+        (stmts = [(PhiNode(Int32[4, h + 5], Any[SSAValue(6), SSAValue(18)]), Int),   # %9 iv
+                  (PhiNode(Int32[4, h + 5], Any[0, SSAValue(13)]), Int),             # %10 count
+                  (GotoNode(h + 1), Any)], succs = [h + 1]),
+        (stmts = [(Expr(:call, GlobalRef(Core, :(===)), SSAValue(9), Argument(bound)), Bool),
+                  (Expr(:call, GlobalRef(Base, :add_int), SSAValue(10), 1), Int),
+                  (GotoIfNot(SSAValue(12), h + 3), Any)], succs = [h + 2, h + 3]),
+        (stmts = [(GotoNode(h + 4), Any)], succs = [h + 4]),
+        (stmts = [(Expr(:call, GlobalRef(Base, :add_int), SSAValue(9), 1), Int),
+                  (GotoNode(h + 4), Any)], succs = [h + 4]),
+        (stmts = [(PhiNode(Int32[h + 2, h + 3], next_phi), Int),
+                  (PhiNode(Int32[h + 2, h + 3], Any[true, false]), Bool),
+                  (Expr(:call, GlobalRef(Base, :not_int), SSAValue(19)), Bool),
+                  (GotoIfNot(SSAValue(20), h + 6), Any)], succs = [h + 5, h + 6]),
+        (stmts = [(GotoNode(h), Any)], succs = [h]),
+        (stmts = [(GotoNode(merge), Any)], succs = [merge]),
+    ]
+    exit_path(merge) = (stmts = [(GotoNode(merge), Any)], succs = [merge])
+    blocks = if inverted
+        vcat(guard,
+             [(stmts = [flag, iv0, (GotoIfNot(SSAValue(5), 6), Any)], succs = [5, 6]),
+              exit_path(13)],
+             loop(6, 13),
+             [(stmts = [(PhiNode(Int32[5, 12], Any[0, SSAValue(13)]), Int),
+                        (ReturnNode(SSAValue(24)), Any)], succs = Int[])])
+    else
+        vcat(guard,
+             [(stmts = [flag, iv0, (Expr(:call, GlobalRef(Base, :not_int), SSAValue(5)), Bool),
+                        (GotoIfNot(SSAValue(7), 12), Any)], succs = [5, 12])],
+             loop(5, 13),
+             [exit_path(13),
+              (stmts = [(PhiNode(Int32[11, 12], Any[SSAValue(13), 0]), Int),
+                        (ReturnNode(SSAValue(25)), Any)], succs = Int[])])
+    end
+    return current_worlds(entry_preds!(build_ir(blocks, Any[Tuple{}, Int, Int, Int])))
+end
+
+@testset "promotion" begin
+
+@testset "inclusive ranges ending at typemax" begin
+    tm_const() = (c = 0; for i in typemax(Int)-1:typemax(Int); c += 1; end; c)
+    u8_full() = (c = 0; for i in 0x00:0xff; c += 1; end; c)
+    i8_step() = (c = 0; for i in Int8(1):Int8(2):Int8(127); c += Int(i); end; c)
+    for (f, want) in ((tm_const, 2), (u8_full, 256), (i8_step, sum(1:2:127)))
+        ir = promoted(f, Tuple{})
+        @test pr_count(ir) == (fors = 1, whiles = 0, loops = 0)
+        @test inclusive_flags(ir) == [true]
+        @test run_promoted(ir) == want == f()
+    end
+    # a dynamic unit range whose end is typemax at run time: the guard proves it
+    count_range(a, b) = (s = 0; for i in a:b; s += 1; end; s)
+    for T in (Int, UInt8)
+        ir = promoted(count_range, Tuple{T, T})
+        @test pr_count(ir) == (fors = 1, whiles = 0, loops = 0)
+        @test inclusive_flags(ir) == [true]
+        expand_loops!(ir)
+        oc = rt_lower(CC.IRCode(ir))
+        for (a, b) in ((typemax(T) - T(1), typemax(T)), (typemax(T), typemax(T)),
+                       (T(5), T(1)), (T(1), T(5)), (typemin(T), typemin(T) + T(3)))
+            @test oc(a, b) == count_range(a, b)
+        end
+    end
+end
+
+@testset "refused: a wrapping `<=` loop" begin
+    # `while i <= n` over UInt8 entered with n = typemax: the increment wraps and the
+    # loop visits fe, ff, 00, 01, ... until the body throws. An inclusive counted loop
+    # would stop after ff. Without a constant bound proving `n < typemax`, it stays a
+    # while, wrapping included.
+    le_wrap(i::UInt8, n::UInt8) = (while i <= n; visit!(i); i += 0x01; end; i)
+    native = visits(le_wrap, 0xfe, 0xff)
+    @test native == ([0xfe, 0xff, 0x00, 0x01], :threw)
+    ir = promoted(le_wrap, Tuple{UInt8, UInt8})
+    @test pr_count(ir) == (fors = 0, whiles = 1, loops = 0)
+    expand_loops!(ir)
+    oc = rt_lower(CC.IRCode(ir))
+    @test visits(oc, 0xfe, 0xff) == native
+    @test visits(oc, 0x01, 0x03) == visits(le_wrap, 0x01, 0x03) == ([0x01, 0x02, 0x03], 0x04)
+    # a constant bound below typemax proves it
+    le_const(i::UInt8) = (while i <= 0xfe; i += 0x01; end; i)
+    ir = promoted(le_const, Tuple{UInt8})
+    @test pr_count(ir) == (fors = 1, whiles = 0, loops = 0)
+    @test inclusive_flags(ir) == [true]
+    expand_loops!(ir)
+    oc = rt_lower(CC.IRCode(ir))
+    for i in (0x00, 0xfd, 0xfe, 0xff)
+        @test oc(i) == le_const(i)       # the escaping induction variable, zero trips included
+    end
+end
+
+@testset "refused: a wrapping custom iterator" begin
+    # the iteration protocol has the unit-range shape, but nothing orders the entry: a
+    # counted loop with its `lower <= upper` guard would skip the whole loop
+    wrap_visits() = (for i in PrWrapIter(); visit!(i); end; nothing)
+    native = visits(wrap_visits)
+    @test native == ([0xfe, 0xff, 0x00], nothing)
+    ir = promoted(wrap_visits, Tuple{})
+    @test pr_count(ir) == (fors = 0, whiles = 0, loops = 1)
+    expand_loops!(ir)
+    @test visits(rt_lower(CC.IRCode(ir))) == native
+end
+
+@testset "refused: iterator effects and equality polarity" begin
+    consume(r) = (s = 0; for i in r; s += Int(i); end; s)
+    for on_exit in (true, false)
+        r = PrEffectIter{on_exit}()
+        native = visits(consume, r)
+        @test native[1] == (on_exit ? [99] : [1, 2])
+        ir = promoted(consume, Tuple{typeof(r)})
+        @test pr_count(ir).fors == 0
+        expand_loops!(ir)
+        @test visits(rt_lower(CC.IRCode(ir)), r) == native
+    end
+    r = PrEqualityContinues()
+    ir = promoted(consume, Tuple{typeof(r)})
+    @test pr_count(ir).fors == 0
+    @test run_promoted(ir, r) == consume(r) == 1
+end
+
+@testset "the unit-range guard, hand-built" begin
+    for inverted in (false, true)
+        code = unit_range_guard_ir(; inverted)
+        CC.verify_ir(code)
+        ir = structurize(code; profile = :single_exit)
+        @test pr_count(ir) == (fors = 1, whiles = 0, loops = 0)
+        expand_loops!(ir)
+        oc = rt_lower(CC.IRCode(ir))
+        for (a, b) in ((1, 5), (5, 1), (3, 3), (typemax(Int) - 1, typemax(Int)))
+            @test oc(a, b, b) == length(a:b)
+        end
+    end
+    # the equality exit compares with a value the guard never ordered
+    ir = structurize(unit_range_guard_ir(; bound = 4); profile = :single_exit)
+    @test pr_count(ir) == (fors = 0, whiles = 0, loops = 1)
+    @test run_promoted(ir, 1, 5, 5) == 5
+    # the guard's test has the wrong signedness for the induction variable
+    ir = structurize(unit_range_guard_ir(; cmp = :ult_int); profile = :single_exit)
+    @test pr_count(ir) == (fors = 0, whiles = 0, loops = 1)
+    @test run_promoted(ir, 1, 5, 5) == 5
+end
+
+@testset "what the next arm and the dispatch may hold" begin
+    # an equality-exit loop from -2 to 0 whose next arm divides by the induction variable,
+    # which inference flagged as safe to speculate there (the arm runs only for iv != 0);
+    # a counted loop would run it on the last iteration too, and divide by zero
+    code = build_ir([
+        (stmts = [(GotoNode(2), Any)], succs = [2]),
+        (stmts = [(PhiNode(Int32[1, 6], Any[-2, SSAValue(12)]), Int),
+                  (PhiNode(Int32[1, 6], Any[0, SSAValue(5)]), Int),
+                  (PhiNode(Int32[1, 6], Any[0, SSAValue(13)]), Int),
+                  (Expr(:call, GlobalRef(Base, :add_int), SSAValue(3), SSAValue(2)), Int),
+                  (Expr(:call, GlobalRef(Core, :(===)), SSAValue(2), 0), Bool),
+                  (GotoIfNot(SSAValue(6), 4), Any)], succs = [3, 4]),
+        (stmts = [(GotoNode(5), Any)], succs = [5]),
+        (stmts = [(Expr(:call, GlobalRef(Core.Intrinsics, :checked_sdiv_int), 10, SSAValue(2)), Int),
+                  (Expr(:call, GlobalRef(Base, :add_int), SSAValue(2), 1), Int),
+                  (GotoNode(5), Any)], succs = [5]),
+        (stmts = [(PhiNode(Int32[4], Any[SSAValue(10)]), Int),
+                  (PhiNode(Int32[4], Any[SSAValue(9)]), Int),
+                  (PhiNode(Int32[3, 4], Any[true, false]), Bool),
+                  (Expr(:call, GlobalRef(Base, :not_int), SSAValue(14)), Bool),
+                  (GotoIfNot(SSAValue(15), 7), Any)], succs = [6, 7]),
+        (stmts = [(GotoNode(2), Any)], succs = [2]),
+        (stmts = [(ReturnNode(SSAValue(5)), Any)], succs = Int[]),
+    ], Any[Tuple{}])
+    code.stmts.flag[9] = CC.IR_FLAGS_REMOVABLE | CC.IR_FLAG_CONSISTENT | CC.IR_FLAG_NOUB |
+                         CC.IR_FLAG_TERMINATES
+    code = current_worlds(entry_preds!(code))
+    @test rt_lower(code)() == -3
+    ir = structurize(code; profile = :single_exit)
+    @test pr_count(ir).fors == 0
+    @test run_promoted(ir) == -3
+    # a loop that only visits 0, whose next arm (never run) calls `===` with one argument
+    code = build_ir([
+        (stmts = [(GotoNode(2), Any)], succs = [2]),
+        (stmts = [(PhiNode(Int32[1, 6], Any[0, SSAValue(12)]), Int),
+                  (PhiNode(Int32[1, 6], Any[7, SSAValue(5)]), Int),
+                  (PhiNode(Int32[1, 6], Any[false, SSAValue(13)]), Bool),
+                  (Expr(:call, GlobalRef(Base, :add_int), SSAValue(3), SSAValue(2)), Int),
+                  (Expr(:call, GlobalRef(Core, :(===)), SSAValue(2), 0), Bool),
+                  (GotoIfNot(SSAValue(6), 4), Any)], succs = [3, 4]),
+        (stmts = [(GotoNode(5), Any)], succs = [5]),
+        (stmts = [(Expr(:call, GlobalRef(Core, :(===)), SSAValue(2)), Bool),
+                  (Expr(:call, GlobalRef(Base, :add_int), SSAValue(2), 1), Int),
+                  (GotoNode(5), Any)], succs = [5]),
+        (stmts = [(PhiNode(Int32[4], Any[SSAValue(10)]), Int),
+                  (PhiNode(Int32[4], Any[SSAValue(9)]), Bool),
+                  (PhiNode(Int32[3, 4], Any[true, false]), Bool),
+                  (Expr(:call, GlobalRef(Base, :not_int), SSAValue(14)), Bool),
+                  (GotoIfNot(SSAValue(15), 7), Any)], succs = [6, 7]),
+        (stmts = [(GotoNode(2), Any)], succs = [2]),
+        (stmts = [(ReturnNode(SSAValue(5)), Any)], succs = Int[]),
+    ], Any[Tuple{}])
+    code = current_worlds(entry_preds!(code))
+    @test rt_lower(code)() == 7
+    ir = structurize(code; profile = :single_exit)
+    @test pr_count(ir).fors == 0
+    @test run_promoted(ir) == 7
+    # the next arm, run only for iv = 1, knows its index is the constant 1 and reads a
+    # tuple with it; on the last iteration (iv = 2) neither would hold
+    code = build_ir([
+        (stmts = [(GotoNode(2), Any)], succs = [2]),
+        (stmts = [(PhiNode(Int32[1, 6], Any[1, SSAValue(13)]), Int),
+                  (PhiNode(Int32[1, 6], Any[3, SSAValue(5)]), Int),
+                  (PhiNode(Int32[1, 6], Any[0, SSAValue(14)]), Int),
+                  (Expr(:call, GlobalRef(Base, :add_int), SSAValue(3), SSAValue(4)), Int),
+                  (Expr(:call, GlobalRef(Core, :(===)), SSAValue(2), 2), Bool),
+                  (GotoIfNot(SSAValue(6), 4), Any)], succs = [3, 4]),
+        (stmts = [(GotoNode(5), Any)], succs = [5]),
+        (stmts = [(Expr(:call, GlobalRef(Base, :add_int), SSAValue(2), 0), Core.Const(1)),
+                  (Expr(:call, GlobalRef(Core, :getfield), (10,), SSAValue(9)), Int),
+                  (Expr(:call, GlobalRef(Base, :add_int), SSAValue(2), 1), Int),
+                  (GotoNode(5), Any)], succs = [5]),
+        (stmts = [(PhiNode(Int32[4], Any[SSAValue(11)]), Int),
+                  (PhiNode(Int32[4], Any[SSAValue(10)]), Int),
+                  (PhiNode(Int32[3, 4], Any[true, false]), Bool),
+                  (Expr(:call, GlobalRef(Base, :not_int), SSAValue(15)), Bool),
+                  (GotoIfNot(SSAValue(16), 7), Any)], succs = [6, 7]),
+        (stmts = [(GotoNode(2), Any)], succs = [2]),
+        (stmts = [(ReturnNode(SSAValue(5)), Any)], succs = Int[]),
+    ], Any[Tuple{}])
+    code = current_worlds(entry_preds!(code))
+    @test rt_lower(code)() == 13
+    ir = structurize(code; profile = :single_exit)
+    @test pr_count(ir).fors == 0
+    @test run_promoted(ir) == 13
+    # the next arm adds to a carry that is an `Int` only while the loop goes on (it
+    # becomes `nothing` on the way to the last iteration)
+    code = build_ir([
+        (stmts = [(GotoNode(2), Any)], succs = [2]),
+        (stmts = [(PhiNode(Int32[1, 6], Any[1, SSAValue(12)]), Int),
+                  (PhiNode(Int32[1, 6], Any[4, SSAValue(5)]), Int),
+                  (PhiNode(Int32[1, 6], Any[3, SSAValue(13)]), Union{Int, Nothing}),
+                  (Expr(:call, GlobalRef(Base, :add_int), SSAValue(3), SSAValue(2)), Int),
+                  (Expr(:call, GlobalRef(Core, :(===)), SSAValue(2), 2), Bool),
+                  (GotoIfNot(SSAValue(6), 4), Any)], succs = [3, 4]),
+        (stmts = [(GotoNode(5), Any)], succs = [5]),
+        (stmts = [(Expr(:call, GlobalRef(Base, :add_int), SSAValue(4), 10), Int),
+                  (Expr(:call, GlobalRef(Base, :add_int), SSAValue(2), 1), Int),
+                  (GotoNode(5), Any)], succs = [5]),
+        (stmts = [(PhiNode(Int32[4], Any[SSAValue(10)]), Int),
+                  (PhiNode(Int32[4], Any[nothing]), Nothing),
+                  (PhiNode(Int32[3, 4], Any[true, false]), Bool),
+                  (Expr(:call, GlobalRef(Base, :not_int), SSAValue(14)), Bool),
+                  (GotoIfNot(SSAValue(15), 7), Any)], succs = [6, 7]),
+        (stmts = [(GotoNode(2), Any)], succs = [2]),
+        (stmts = [(ReturnNode(SSAValue(5)), Any)], succs = Int[]),
+    ], Any[Tuple{}])
+    code = current_worlds(entry_preds!(code))
+    @test rt_lower(code)() == 7
+    ir = structurize(code; profile = :single_exit)
+    @test pr_count(ir).fors == 0
+    @test run_promoted(ir) == 7
+    # the loop goes on with the negated done flag and returns it: the dispatch's `not_int`
+    # has a value on each path of its own
+    code = build_ir([
+        (stmts = [(GotoNode(2), Any)], succs = [2]),
+        (stmts = [(PhiNode(Int32[1, 6], Any[-2, SSAValue(9)]), Int),
+                  (PhiNode(Int32[1, 6], Any[true, SSAValue(11)]), Bool),
+                  (Expr(:call, GlobalRef(Core, :(===)), SSAValue(2), 0), Bool),
+                  (GotoIfNot(SSAValue(4), 4), Any)], succs = [3, 4]),
+        (stmts = [(GotoNode(5), Any)], succs = [5]),
+        (stmts = [(Expr(:call, GlobalRef(Base, :add_int), SSAValue(2), 1), Int),
+                  (GotoNode(5), Any)], succs = [5]),
+        (stmts = [(PhiNode(Int32[4], Any[SSAValue(7)]), Int),
+                  (PhiNode(Int32[3, 4], Any[true, false]), Bool),
+                  (Expr(:call, GlobalRef(Base, :not_int), SSAValue(10)), Bool),
+                  (GotoIfNot(SSAValue(11), 7), Any)], succs = [6, 7]),
+        (stmts = [(GotoNode(2), Any)], succs = [2]),
+        (stmts = [(ReturnNode(SSAValue(11)), Any)], succs = Int[]),
+    ], Any[Tuple{}])
+    code = current_worlds(entry_preds!(code))
+    @test rt_lower(code)() == false
+    ir = structurize(code; profile = :single_exit)
+    @test pr_count(ir).fors == 0
+    @test run_promoted(ir) == false
+end
+
+@testset "dynamic unit ranges" begin
+    sum_opaque(a, b) = (s = 0; for i in pr_opaque_range(a, b); s += i; end; s)
+    sum_arg(r::UnitRange{Int}) = (s = 0; for i in r; s += i; end; s)
+    nested_dep(n) = (s = 0; for i in 1:n; for j in 1:i; s += i * j; end; end; s)
+    in_if(b::Bool, n) = (s = 0; if b; for i in 1:n; s += i; end; end; s)
+    last_iv(n) = (j = 0; for outer j in 1:n; end; j)
+    for (f, inputs, nfor) in ((sum_opaque, [(2, 5), (5, 2)], 1),
+                              (sum_arg, [(3:7,), (7:3,)], 1),
+                              (nested_dep, [(4,), (0,)], 2),
+                              (in_if, [(true, 4), (false, 4)], 1),
+                              (last_iv, [(3,), (0,)], 1))
+        ir = promoted(f, Tuple{map(typeof, first(inputs))...})
+        @test pr_count(ir) == (fors = nfor, whiles = 0, loops = 0)
+        @test all(inclusive_flags(ir))
+        @test promoted_matches(f, inputs)
+    end
+end
+
+@testset "header-tested loops" begin
+    # unit-step `<` promotes, whatever the bound
+    lt(n) = (i = 0; s = 0; while i < n; s += i; i += 1; end; s)
+    lt_iv(n) = (i = 0; while i < n; i += 1; end; i)      # the induction variable escapes
+    for f in (lt, lt_iv)
+        ir = promoted(f, Tuple{Int})
+        @test pr_count(ir) == (fors = 1, whiles = 0, loops = 0)
+        @test inclusive_flags(ir) == [false]
+        @test promoted_matches(f, [(n,) for n in (-1, 0, 5)])
+    end
+    # zero, negative and unknown steps are not counted loops
+    zero_step(i::UInt8, n::UInt8) = (while i < n; visit!(i); i += 0x00; end; i)
+    native = visits(zero_step, 0x01, 0x05)
+    ir = promoted(zero_step, Tuple{UInt8, UInt8})
+    @test pr_count(ir).fors == 0
+    expand_loops!(ir)
+    @test visits(rt_lower(CC.IRCode(ir)), 0x01, 0x05) == native
+    neg_step(n) = (i = 10; s = 0; while i < n; s += i; i += -1; end; s)
+    @test pr_count(promoted(neg_step, Tuple{Int})).fors == 0
+    @test promoted_matches(neg_step, [(5,)])
+    dyn_step(n, k) = (i = 0; s = 0; while i < n; s += i; i += k; end; s)
+    @test pr_count(promoted(dyn_step, Tuple{Int, Int})).fors == 0
+    @test promoted_matches(dyn_step, [(10, 3)])
+    # `<` with step 2 over Int8: the final update can wrap unless a constant bound says not
+    lt2(i::Int8, n::Int8) = (while i < n; visit!(i); i += Int8(2); end; i)
+    native = visits(lt2, Int8(126), Int8(127))
+    @test native == (Int8[126, -128, -126, -124], :threw)
+    ir = promoted(lt2, Tuple{Int8, Int8})
+    @test pr_count(ir) == (fors = 0, whiles = 1, loops = 0)
+    expand_loops!(ir)
+    @test visits(rt_lower(CC.IRCode(ir)), Int8(126), Int8(127)) == native
+    lt2_bad(i::Int8) = (while i < Int8(127); visit!(i); i += Int8(2); end; i)
+    lt2_ok(i::Int8) = (while i < Int8(126); visit!(i); i += Int8(2); end; i)
+    ir = promoted(lt2_bad, Tuple{Int8})
+    @test pr_count(ir).fors == 0
+    expand_loops!(ir)
+    @test visits(rt_lower(CC.IRCode(ir)), Int8(126)) == native
+    ir = promoted(lt2_ok, Tuple{Int8})
+    @test inclusive_flags(ir) == [false]
+    expand_loops!(ir)
+    oc = rt_lower(CC.IRCode(ir))
+    for a in (Int8(120), Int8(125), Int8(126), Int8(127))
+        @test visits(oc, a) == visits(lt2_ok, a)
+    end
+    # constant endpoints decide when the bound alone does not: 123 + 2k ends at 127
+    lt2_const() = (i = Int8(123); while i < Int8(127); visit!(i); i += Int8(2); end; i)
+    ir = promoted(lt2_const, Tuple{})
+    @test inclusive_flags(ir) == [false]
+    expand_loops!(ir)
+    @test visits(rt_lower(CC.IRCode(ir))) == visits(lt2_const) == (Int8[123, 125], Int8(127))
+    # a dynamic stepped range stays a general loop
+    stepped(n) = (s = 0; for i in 1:2:n; s += i; end; s)
+    ir = promoted(stepped, Tuple{Int})
+    @test pr_count(ir).fors == 0
+    @test promoted_matches(stepped, [(n,) for n in (-1, 0, 1, 6, 7)])
+    # `<=` with step 3: aligned, off the grid, and aligned with a wrapping final update
+    le3_aligned(x) = (i = Int8(1); s = 0; while i <= Int8(10); s += i * x; i += Int8(3); end; s)
+    le3_offgrid(x) = (i = Int8(1); s = 0; while i <= Int8(11); s += i * x; i += Int8(3); end; s)
+    le3_wrap(x::Int8) = (i = Int8(1); while i <= Int8(127); visit!(i); i += Int8(3); end; i)
+    @test inclusive_flags(promoted(le3_aligned, Tuple{Int})) == [true]
+    @test promoted_matches(le3_aligned, [(2,)])
+    @test pr_count(promoted(le3_offgrid, Tuple{Int})).fors == 0
+    @test promoted_matches(le3_offgrid, [(2,)])
+    native = visits(le3_wrap, Int8(0))
+    ir = promoted(le3_wrap, Tuple{Int8})
+    @test pr_count(ir).fors == 0
+    expand_loops!(ir)
+    @test visits(rt_lower(CC.IRCode(ir)), Int8(0)) == native
+end
+
+@testset "a header-tested comparison of the wrong signedness" begin
+    # `while ult_int(i, n)` over Int: Julia never emits it, and the counted loop's signed
+    # comparison would reinterpret it
+    function lt_ir(cmp::Symbol)
+        current_worlds(entry_preds!(build_ir([
+            (stmts = [(GotoNode(2), Any)], succs = [2]),
+            (stmts = [(PhiNode(Int32[1, 3], Any[0, SSAValue(5)]), Int),
+                      (Expr(:call, GlobalRef(Base, cmp), SSAValue(2), Argument(2)), Bool),
+                      (GotoIfNot(SSAValue(3), 4), Any)], succs = [3, 4]),
+            (stmts = [(Expr(:call, GlobalRef(Base, :add_int), SSAValue(2), 1), Int),
+                      (GotoNode(2), Any)], succs = [2]),
+            (stmts = [(ReturnNode(SSAValue(2)), Any)], succs = Int[]),
+        ], Any[Tuple{}, Int])))
+    end
+    ir = structurize(lt_ir(:slt_int); profile = :single_exit)
+    @test pr_count(ir) == (fors = 1, whiles = 0, loops = 0)
+    @test run_promoted(ir, 5) == 5
+    ir = structurize(lt_ir(:ult_int); profile = :single_exit)
+    @test pr_count(ir) == (fors = 0, whiles = 1, loops = 0)
+    expand_loops!(ir)
+    oc = rt_lower(CC.IRCode(ir))
+    @test oc(0) == 0 && oc(5) == 5
+end
+
+@testset "an inferred constant bound" begin
+    # a `Core.Const` bound is a proof: `upper < typemax(Int32)` for the `<=` loop
+    function const_upper(n::Int32)
+        i = Int32(0)
+        acc = Int32(0)
+        upper = n + Int32(0)
+        while i <= upper
+            acc += i
+            i += Int32(1)
+        end
+        return acc
+    end
+    code, _ = only(Base.code_ircode(const_upper, (Int32,)))
+    @test pr_count(structurize(code; profile = :single_exit)).fors == 0
+    code.stmts.type[1] = Core.Const(Int32(10))
+    ir = structurize(code; profile = :single_exit)
+    @test inclusive_flags(ir) == [true]
+    @test run_promoted(ir, Int32(10)) == sum(Int32(0):Int32(10))
+end
+
+@testset "a while whose payload is not its arguments" begin
+    # the loop completes with a value its header computes: the condition forwards the
+    # arguments and that value, so the after region and the results have a signature of
+    # their own (the scf.while acceptance case of PLAN §3.5)
+    function header_value(n)
+        i = 0
+        while true
+            x = i * i
+            x < n || return x
+            i += 1
+        end
+    end
+    ir = promoted(header_value, Tuple{Int})
+    wh = only(pr_ops(ir, K_SCF_WHILE))
+    before, after = regions(ir, wh)
+    @test length(arguments(ir, after)) == length(arguments(ir, before)) + 1
+    @test length(results(ir, wh)) == length(arguments(ir, after))
+    @test promoted_matches(header_value, [(n,) for n in (0, 1, 10, 50)])
+end
+
+@testset "a nested continue" begin
+    # A counted loop with a `continue` nested in an `if` that skips an addition: the
+    # branch's fixture. `scf.for` bodies only yield, so its form here is one yield of
+    # what the `if` gives, executed through the expansion.
+    function canonical(inclusive)
+        ir = IR([Any, Int])
+        n = arguments(ir, ROOT)[2]
+        b = Builder(ir)
+        fo = add!(b, K_SCF_FOR, Literal(1), n, Literal(1), Literal(0); types = (Int,),
+                  regions = 1, region_args = ((Int, Int),), attributes = (; inclusive))
+        body = only(regions(ir, fo))
+        i, s = arguments(ir, body)
+        bb = Builder(ir, body)
+        c = value!(bb, K_JL_CALL, Literal(Core.Intrinsics.slt_int), i, Literal(3); type = Bool)
+        iff = add!(bb, K_IF, c; types = (Int,), regions = 2)
+        yield!(Builder(ir, regions(ir, iff)[1]), s)                 # skip the add
+        eb = Builder(ir, regions(ir, iff)[2])
+        yield!(eb, value!(eb, K_JL_CALL, Literal(Core.Intrinsics.add_int), s, i; type = Int))
+        yield!(bb, only(results(ir, iff)))
+        return!(b, only(results(ir, fo)))
+        ir.ext = fresh_info(Any[Tuple{}, Int])
+        return ir
+    end
+    ref(n, inclusive) = (s = 0; for i in (inclusive ? (1:n) : (1:n-1)); i < 3 || (s += i); end; s)
+    for inclusive in (true, false)
+        ir = canonical(inclusive)
+        @test isempty(verify(ir; throw = false))
+        expand_loops!(ir)
+        oc = rt_lower(CC.IRCode(ir))
+        for n in -1:6
+            @test oc(n) == ref(n, inclusive)
+        end
+    end
+    # a `continue` to a counted loop is no way to leave its body
+    ir = canonical(true)
+    fo = only(pr_ops(ir, K_SCF_FOR))
+    iff = only(pr_ops(ir, K_IF))
+    then_r = regions(ir, iff)[1]
+    y = terminator(ir, then_r)
+    RegionIR.unlink!(ir, y)
+    RegionIR.kill!(ir, y)
+    body = only(regions(ir, fo))
+    add!(Builder(ir, then_r), K_CONTINUE;
+         edges = ((entry(body), Any[arguments(ir, body)...]),))
+    @test !isempty(verify(ir; throw = false))
+
+    # the same loop as a `core.loop` with two continues stays one
+    ir = IR([Any, Int])
+    n = arguments(ir, ROOT)[2]
+    b = Builder(ir)
+    lp = add!(b, K_LOOP, Literal(1), Literal(0); types = (Int,), regions = 1,
+              region_args = ((Int, Int),))
+    body = only(regions(ir, lp))
+    i, s = arguments(ir, body)
+    bb = Builder(ir, body)
+    c = value!(bb, K_JL_CALL, Literal(Core.Intrinsics.slt_int), n, i; type = Bool)
+    test = add!(bb, K_IF, c; regions = 2)
+    add!(Builder(ir, regions(ir, test)[1]), K_BREAK; edges = ((completion(lp), Any[s]),))
+    yield!(Builder(ir, regions(ir, test)[2]))
+    i1 = value!(bb, K_JL_CALL, Literal(Core.Intrinsics.add_int), i, Literal(1); type = Int)
+    c3 = value!(bb, K_JL_CALL, Literal(Core.Intrinsics.slt_int), i, Literal(3); type = Bool)
+    skip = add!(bb, K_IF, c3; regions = 2)
+    add!(Builder(ir, regions(ir, skip)[1]), K_CONTINUE; edges = ((entry(body), Any[i1, s]),))
+    yield!(Builder(ir, regions(ir, skip)[2]))
+    s1 = value!(bb, K_JL_CALL, Literal(Core.Intrinsics.add_int), s, i; type = Int)
+    add!(bb, K_CONTINUE; edges = ((entry(body), Any[i1, s1]),))
+    return!(b, only(results(ir, lp)))
+    ir.ext = fresh_info(Any[Tuple{}, Int])
+    @test isempty(verify(ir; throw = false))
+    @test promote_loops!(ir) == (whiles = 0, fors = 0)
+    oc = rt_lower(CC.IRCode(ir))
+    for n in -1:6
+        @test oc(n) == ref(n, true)
+    end
+end
+
+@testset "options" begin
+    f(n) = (s = 0; for i in 1:n; s += i; end; s)
+    code, _ = only(Base.code_ircode(f, Tuple{Int}))
+    @test pr_count(structurize(code; profile = :single_exit, promote = false)) ==
+          (fors = 0, whiles = 0, loops = 1)
+    @test_throws ArgumentError structurize(code; promote = true)
+    @test_throws ArgumentError structurize(code; profile = :cfg, promote = true)
+    # promoted IR is single-exit and exits output too; export asks for expansion
+    ir = structurize(code; profile = :single_exit)
+    @test isempty(verify(ir; profile = :exits, throw = false))
+    @test_throws ArgumentError CC.IRCode(ir)
+    # promoting again finds nothing more
+    @test promote_loops!(ir) == (whiles = 0, fors = 0)
+end
+
+end

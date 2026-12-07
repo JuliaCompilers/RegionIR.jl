@@ -19,11 +19,13 @@
 
 const PROFILES = (:cfg, :exits, :single_exit)
 
-function check_profile_args(profile, islands)
+function check_profile_args(profile, islands, promote::Bool = false)
     profile === nothing || profile in PROFILES ||
         throw(ArgumentError("unknown profile :$profile; expected one of $(join(PROFILES, ", "))"))
     islands in (:forbid, :allow) ||
         throw(ArgumentError("`islands` must be :forbid or :allow, not :$islands"))
+    promote && profile !== :single_exit &&
+        throw(ArgumentError("loops are promoted in :single_exit output only, not :$profile"))
 end
 
 function verify_profile!(v::Verifier, profile::Symbol, islands::Symbol)

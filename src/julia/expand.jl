@@ -62,8 +62,12 @@ function jl_call!(b::Builder, @nospecialize(f), args...; type)
     return value!(b, K_JL_CALL, Literal(f), args...; type, flags = ARITH_FLAGS)
 end
 
-# Remove `op`, whose results and region arguments its expansion took over (or replaced).
+# Remove loop `op`, whose results and region arguments its replacement took over or that
+# were substituted; the rest of what it held goes with it.
 function retire!(ir::IR, op::Op)
+    for v in results(ir, op)
+        ir.val_def[v.id] == op.id && (ir.val_def[v.id] = 0)
+    end
     ir.op_nres[op.id] = 0
     for r in regions(ir, op)
         filter!(v -> ir.val_def[v.id] == -r.id, ir.reg_args[r.id])

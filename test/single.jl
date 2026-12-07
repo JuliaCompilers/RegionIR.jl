@@ -7,13 +7,15 @@ using RegionIR: IR, ROOT, Op, kind, ops, regions, operands, results, terminator,
 se_ops(ir) = (out = Op[]; walk(op -> push!(out, op), ir); out)
 se_ops(ir, k) = filter(op -> kind(ir, op) == k, se_ops(ir))
 
-# Lift `code` to `:single_exit`, verify it, export it, and compare with `f` (a function)
-# or with `code` itself run as is, on every input.
-function single_matches(f, code, inputs; muxes = nothing)
+# Lift `code` to `:single_exit` (with its loops promoted if `promote`), verify it,
+# export it, and compare with `f` (a function) or with `code` itself run as is, on every
+# input.
+function single_matches(f, code, inputs; muxes = nothing, promote = false)
     ir = IR(code)
-    st = RegionIR.lift!(ir; profile = :single_exit)
+    st = RegionIR.lift!(ir; profile = :single_exit, promote)
     verify(ir; profile = :single_exit)
     muxes === nothing || @test st.muxes == muxes
+    promote && RegionIR.expand_loops!(ir)
     back = CC.IRCode(ir)
     CC.verify_ir(back)
     oc = rt_lower(back)
@@ -82,8 +84,10 @@ end
             (f2, Tuple{Vector{Int}, Int}, [([3, 9, 4], t) for t in (9, 4, 100)]),
             (f3, Tuple{Int, Int}, [(1, 2), (-1, 2), (1, -2)]))
         code, _ = only(Base.code_ircode(f, tt))
-        ok, _ = single_matches(f, code, inputs)
-        @test ok
+        for promote in (false, true)
+            ok, _ = single_matches(f, code, inputs; promote)
+            @test ok
+        end
     end
 end
 
@@ -149,7 +153,7 @@ end
 
 @testset "profile" begin
     code, _ = only(Base.code_ircode(f2, Tuple{Vector{Int}, Int}))
-    single = structurize(code; profile = :single_exit)
+    single = structurize(code; profile = :single_exit, promote = false)
     @test isempty(verify(single; profile = :single_exit, throw = false))
     # the exits lift returns from inside the loop, which single exit does not allow
     exits = structurize(code)

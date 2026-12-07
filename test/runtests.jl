@@ -16,6 +16,7 @@ include("setup.jl")
     include("structurize.jl")
     include("scf.jl")
     include("single.jl")
+    include("promote.jl")
     include("profiles.jl")
 end
 

@@ -92,9 +92,10 @@ the lift does not structure yet, stays a `cfg` island (`:exceptions`).
 struct ExitsBackend <: Backend end
 
 """
-RegionIR: `IRCode` to an `IR` lifted to the `:single_exit` profile, verified, its loops
-expanded (`expand_loops!`), and back. Exception handling stays a `cfg` island.
-`SINGLE_OUTCOMES` counts how each input went.
+RegionIR: `IRCode` to an `IR` lifted to the `:single_exit` profile with its loops
+promoted, verified, its `scf` loops expanded (`expand_loops!`), and back. Exception
+handling stays a `cfg` island. `SINGLE_OUTCOMES` counts how each input went, and
+`SINGLE_PROMOTED` the loops promoted to `scf.for` (`:fors`) and `scf.while` (`:whiles`).
 """
 struct SingleBackend <: Backend end
 
@@ -111,6 +112,7 @@ Base.nameof(::SingleBackend) = :single
 
 const EXITS_OUTCOMES = Dict{Symbol, Int}()
 const SINGLE_OUTCOMES = Dict{Symbol, Int}()
+const SINGLE_PROMOTED = Dict(:fors => 0, :whiles => 0)
 const EXITS_LAST = Ref(:none)       # the outcome of the latest round trip (either lift)
 
 """
@@ -144,6 +146,8 @@ function roundtrip(::SingleBackend, ir::CC.IRCode; kwargs...)
     r = RegionIR.IR(ir)
     outcome = try
         st = RegionIR.lift!(r; profile = :single_exit)
+        SINGLE_PROMOTED[:fors] += st.fors
+        SINGLE_PROMOTED[:whiles] += st.whiles
         st.muxes == 0 ? :accepted : :muxed
     catch err
         err isa RegionIR.LiftError && err.reason === :exceptions || rethrow()
