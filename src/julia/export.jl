@@ -56,7 +56,7 @@ end
 
 # A transfer into a target, from output block `from` (0: the function's entry), with one
 # operand per phi.
-struct Transfer
+struct ExportTransfer
     from::Int
     target::Target
     args::Vector{Operand}
@@ -67,7 +67,7 @@ mutable struct Exporter
     info::JuliaInfo
     blocks::Vector{OutBlock}
     start::Dict{Target, Int}            # the block each target starts
-    transfers::Vector{Transfer}
+    transfers::Vector{ExportTransfer}
     reached::Set{Target}                # targets of the transfers laid out
     live::Set{Region}                   # the blocks of `cfg`s that are laid out
     # the statement stream
@@ -82,7 +82,7 @@ mutable struct Exporter
 end
 
 Exporter(ir::IR, info::JuliaInfo) =
-    Exporter(ir, info, OutBlock[], Dict{Target, Int}(), Transfer[], Set{Target}(),
+    Exporter(ir, info, OutBlock[], Dict{Target, Int}(), ExportTransfer[], Set{Target}(),
              Set{Region}(), Any[], Any[], UInt32[], Any[], Loc[], UnitRange{Int}[],
              Dict{Value, Int}(), used_values(ir))
 
@@ -108,7 +108,7 @@ function goto!(ex::Exporter, bi::Int, t::Target, op::Op; explicit::Bool = false)
 end
 
 function transfer!(ex::Exporter, from::Int, t::Target, args)
-    push!(ex.transfers, Transfer(from, t, collect(Operand, args)))
+    push!(ex.transfers, ExportTransfer(from, t, collect(Operand, args)))
     push!(ex.reached, t)
 end
 
@@ -445,9 +445,9 @@ end
 # which means the same as listing the edge with an unassigned value.
 function fill_phis!(ex::Exporter)
     ir = ex.ir
-    preds = Dict{Target, Vector{Transfer}}()
+    preds = Dict{Target, Vector{ExportTransfer}}()
     for tr in ex.transfers
-        push!(get!(Vector{Transfer}, preds, tr.target), tr)
+        push!(get!(Vector{ExportTransfer}, preds, tr.target), tr)
     end
     for (t, trs) in preds
         haskey(ex.start, t) || continue     # an exit

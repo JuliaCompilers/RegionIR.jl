@@ -560,4 +560,54 @@ end
     end
 end
 
+
+# `transfers` finds in one walk what `incoming` finds per target, in the same order, and
+# every transfer goes to a target of the IR.
+function transfers_match_incoming(ir)
+    trs = RegionIR.transfers(ir)
+    targets = RegionIR.Target[RegionIR.function_exit]
+    walk(ir) do op
+        RegionIR.ownsregions(kind(ir, op)) || return
+        push!(targets, completion(op))
+        foreach(r -> push!(targets, entry(r)), regions(ir, op))
+    end
+    all(tr -> tr.target in targets, trs) || return false
+    byt = Dict{RegionIR.Target, Vector{RegionIR.Transfer}}()
+    foreach(tr -> push!(get!(Vector{RegionIR.Transfer}, byt, tr.target), tr), trs)
+    return all(t -> get(byt, t, RegionIR.Transfer[]) == RegionIR.incoming(ir, t), targets)
+end
+
+@testset "transfers of lifted code" begin
+    checked = Dict(:exits => 0, :single_exit => 0)
+    kinds = Set{RegionIR.Kind}()
+    # loops that promotion turns into an `scf.while` whose after region takes a value of
+    # its own, and an `scf.for`
+    function header_value(n)
+        i = 0
+        while true
+            x = i * i
+            x < n || return x
+            i += 1
+        end
+    end
+    counted(n) = (s = 0; for i in 1:n; s += i; end; s)
+    cases = [corpus(); (header_value, Tuple{Int}); (counted, Tuple{Int})]
+    for (f, tt) in cases, profile in (:exits, :single_exit)
+        codes = try
+            Base.code_ircode(f, tt)
+        catch
+            continue
+        end
+        for (code, _) in codes
+            ir = structurize(code; profile, islands = :allow)
+            walk(op -> RegionIR.ownsregions(kind(ir, op)) && push!(kinds, kind(ir, op)), ir)
+            @test transfers_match_incoming(ir)
+            checked[profile] += 1
+        end
+    end
+    @test checked[:exits] > 100 && checked[:single_exit] > 100
+    # every kind of owner, the promoted loops and the islands of exception handling
+    @test issubset([K_CFG, K_IF, K_LOOP, K_BLOCK, RegionIR.K_SCF_FOR, RegionIR.K_SCF_WHILE], kinds)
+end
+
 end

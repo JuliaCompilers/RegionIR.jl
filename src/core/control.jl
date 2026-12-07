@@ -4,7 +4,7 @@
 # operands to its region's owner, and the owner's `RegionOwner` interface says where they
 # go: it has one edge per successor the interface names, all carrying the same operands.
 # Owners also make transfers no terminator shows: entering an operation's first region,
-# dispatching into the arms of an `if`. `incoming` reports both kinds.
+# dispatching into the arms of an `if`. `transfers` and `incoming` report both kinds.
 
 function owner_interface(ir::IR, op::Op)
     o = kindinfo(ir.op_kind[op.id]).owner
@@ -128,18 +128,29 @@ end
 type(ir::IR, s::Slot) = type(ir, binding(ir, s))
 
 """
-    Incoming
+    Transfer
 
-One transfer into a target. `source` is the terminator `Edge` or, for a transfer the
-owner makes itself, the owning `Op`. `inputs` has one entry per slot of the target: the
-`Use` whose operand is forwarded there, or `nothing` where the owner produces the value.
+One control transfer. `source` is the terminator `Edge` it leaves by or, for a transfer
+an operation that owns regions makes itself (entering a region, or completing without
+entering one), that `Op`. `target` is where it goes. `inputs` has one entry per slot of
+the target's [`signature`](@ref): the `Use` whose operand is passed to that slot (which
+may be `Absent`), or `nothing` where the owner produces the value itself (the induction
+variable of a counted loop). A transfer into a target without slots, such as a `return`
+to the function exit, has no inputs; what a `return` returns is an operand of its own.
+
+A `Transfer` describes the IR as it was when it was found: ask again after an edit.
+Operand edits ([`setoperand!`](@ref), [`replace_uses!`](@ref)) leave the positions its
+`Use`s name in place, but which of an owner's operands it forwards where may depend on
+them.
 """
-struct Incoming
+struct Transfer
     source::Union{Edge, Op}
+    target::Target
     inputs::Vector{Union{Use, Nothing}}
 end
-Base.:(==)(a::Incoming, b::Incoming) = a.source == b.source && a.inputs == b.inputs
-Base.hash(a::Incoming, h::UInt) = hash(a.inputs, hash(a.source, h))
+Base.:(==)(a::Transfer, b::Transfer) =
+    a.source == b.source && a.target == b.target && a.inputs == b.inputs
+Base.hash(a::Transfer, h::UInt) = hash(a.inputs, hash(a.target, hash(a.source, h)))
 
 # Map the forwarded uses onto `t`'s slots, skipping the ones `o` produces. Returns
 # `nothing` when the counts do not match, which the verifier reports.
@@ -164,7 +175,7 @@ end
 """
     transfer_inputs(ir, edge) -> Union{Vector{Union{Use,Nothing}}, Nothing}
 
-What `edge` binds to each slot of its target, as in [`Incoming`](@ref); `nothing` if the
+What `edge` binds to each slot of its target, as in [`Transfer`](@ref); `nothing` if the
 number of arguments does not fit the target.
 """
 function transfer_inputs(ir::IR, e::Edge)
@@ -179,13 +190,81 @@ function entry_inputs(ir::IR, op::Op, t::Target)
     return forward(ir, op, t, uses)
 end
 
-"""
-    incoming(ir, target) -> Vector{Incoming}
+# Push to `out` the transfers terminator `term` makes into targets `want` accepts. One per
+# edge: an owner-directed terminator forwards the same operands to each of its owner's
+# successors.
+function push_edge_transfers!(out::Vector{Transfer}, ir::IR, term::Op, want)
+    if isexplicit(ir, term)
+        for k in 1:ir.op_nedges[term.id]
+            e = Edge(term, k)
+            t = ir.edge_target[edge_row(ir, e)]
+            want(t) || continue
+            inputs = forward(ir, nothing, t, edge_uses(ir, e))
+            inputs === nothing || push!(out, Transfer(e, t, inputs))
+        end
+    else
+        r = ir.op_parent[term.id]
+        o = owner(ir, r)
+        o === nothing && return out
+        ownsregions(ir.op_kind[o.id]) || return out
+        for (k, t) in enumerate(region_successors(ir, o, r))
+            want(t) || continue
+            e = Edge(term, k)
+            inputs = forward(ir, o, t, edge_uses(ir, e))
+            inputs === nothing || push!(out, Transfer(e, t, inputs))
+        end
+    end
+    return out
+end
 
-Every transfer into `target`: the owner's own transfers and every terminator edge.
+# Push the transfers `op`, which owns regions, makes when it is reached: one per distinct
+# entry successor (`entry_operands` names one set of operands per target).
+function push_entry_transfers!(out::Vector{Transfer}, ir::IR, op::Op, want)
+    for t in unique!(entry_successors(ir, op))
+        want(t) || continue
+        inputs = entry_inputs(ir, op, t)
+        inputs === nothing || push!(out, Transfer(op, t, inputs))
+    end
+    return out
+end
+
+"""
+    transfers(ir) -> Vector{Transfer}
+
+Every control transfer in `ir`, in one walk: the transfers operations that own regions
+make when they are reached (entering a region, or completing directly), one per target
+however often the owner names it, and one per edge of every terminator, including those
+into targets without slots (a `yield` from an `if` without results, a `break` to a
+`block` without results, a `return`) and each of two edges to the same target. A
+transfer whose arguments do not fit its target, which the verifier reports, is left out.
+They come in the order of [`walk`](@ref): an owner's own transfers when it is reached,
+then those of the terminators inside it; a terminator's in the order of its edges. On
+verified IR,
+the transfers whose target is `t` are exactly [`incoming(ir, t)`](@ref incoming), in the
+same order. The function's root region is entered by its caller, which is not a
+transfer here.
+"""
+function transfers(ir::IR)
+    out = Transfer[]
+    any_target = Returns(true)
+    walk(ir) do op
+        # (a dialect's explicit terminator may own regions too)
+        k = ir.op_kind[op.id]
+        ownsregions(k) && push_entry_transfers!(out, ir, op, any_target)
+        isterminator(k) && push_edge_transfers!(out, ir, op, any_target)
+    end
+    return out
+end
+
+"""
+    incoming(ir, target) -> Vector{Transfer}
+
+Every transfer into `target`: those its owner makes itself and every terminator edge.
+Walks what the target's owner holds (all of `ir` for the function exit); to look at the
+transfers into many targets, [`transfers`](@ref) finds them all in one walk.
 """
 function incoming(ir::IR, t::Target)
-    result = Incoming[]
+    result = Transfer[]
     scope = if isentry(t)
         o = owner(ir, Region(t.id))
         o === nothing && return result      # the root is entered by the caller
@@ -195,17 +274,11 @@ function incoming(ir::IR, t::Target)
     else
         nothing
     end
-    if scope !== nothing && t in entry_successors(ir, scope)
-        inputs = entry_inputs(ir, scope, t)
-        inputs === nothing || push!(result, Incoming(scope, inputs))
-    end
+    is_t = ==(t)
+    scope === nothing || !ownsregions(ir.op_kind[scope.id]) ||
+        push_entry_transfers!(result, ir, scope, is_t)
     visit = function (op)
-        isterminator(ir.op_kind[op.id]) || return
-        for e in edges(ir, op)
-            target(ir, e) == t || continue
-            inputs = transfer_inputs(ir, e)
-            inputs === nothing || push!(result, Incoming(e, inputs))
-        end
+        isterminator(ir.op_kind[op.id]) && push_edge_transfers!(result, ir, op, is_t)
     end
     if scope === nothing
         walk(visit, ir)
