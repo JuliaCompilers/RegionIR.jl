@@ -6,5 +6,9 @@ authors = ["Tim Besard <tim.besard@gmail.com>"]
 [workspace]
 projects = ["test", "bench"]
 
+[deps]
+Compiler = "807dbc54-b67e-4c79-8afb-eafe4df6f2e1"
+
 [compat]
+Compiler = "0.1"
 julia = "1.11"

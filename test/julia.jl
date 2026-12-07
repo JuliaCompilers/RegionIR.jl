@@ -1,0 +1,597 @@
+# The Julia layer in `:cfg` form: import from `IRCode`, export back, and what survives.
+
+using RegionIR: IR, ROOT, Literal, Absent, kind, ops, regions, operands, arguments, results,
+                unpack, isvalue, isliteral, isbinding, istoken, literal, globalref, token,
+                attributes, terminator, edges, target, walk, verify, lattice,
+                known_constant, callee, source_location, julia_info, ImportError,
+                structurize, code_structured,
+                K_CFG, K_BR, K_CONDBR, K_RETURN, K_JL_CALL, K_JL_VALUE, K_JL_UPSILON,
+                K_JL_PHIC, K_JL_ENTER, K_JL_PI, K_JL_INVOKE
+using Core: SSAValue, GotoNode, GotoIfNot, ReturnNode, PhiNode, PiNode, Argument
+using Base.ScopedValues
+
+const JL = Base.JuliaSyntax
+
+all_ops(ir) = (out = RegionIR.Op[]; walk(op -> push!(out, op), ir); out)
+ops_of(ir, k) = filter(op -> kind(ir, op) == k, all_ops(ir))
+
+# A phi as the set of its assigned inputs: export lists the edges in block order and
+# leaves out unassigned ones.
+phi_inputs(p::PhiNode) = Set((p.edges[i], p.values[i]) for i in eachindex(p.edges)
+                             if isassigned(p.values, i))
+
+same_stmt(a, b) = a isa PhiNode && b isa PhiNode ? phi_inputs(a) == phi_inputs(b) :
+                  a isa Core.PhiCNode && b isa Core.PhiCNode ? a.values == b.values : a == b
+
+# `ir` with its valid worlds set to `w1:w2` (1.12 and later).
+with_worlds(ir, w1, w2) = CC.IRCode(ir.stmts, ir.cfg, ir.debuginfo, ir.argtypes, ir.meta,
+                                    ir.sptypes, CC.WorldRange(w1, w2))
+current_worlds(ir) = @static VERSION >= v"1.12-" ?
+    with_worlds(ir, Base.get_world_counter(), Base.get_world_counter()) : ir
+
+# The Julia layer's data for an IR built by hand with these argument types.
+function fresh_info(argtypes)
+    code = current_worlds(build_ir([(stmts = [(ReturnNode(nothing), Any)], succs = Int[])],
+                                   argtypes))
+    return julia_info(IR(code))
+end
+
+# `build_ir` leaves out the predecessor 0 that `compute_basic_blocks` gives the entry
+# block and every handler block.
+function entry_preds!(ir; handlers = Int[])
+    for b in [1; handlers]
+        0 in ir.cfg.blocks[b].preds || push!(ir.cfg.blocks[b].preds, 0)
+    end
+    return ir
+end
+
+@static if VERSION >= v"1.12-"
+    locs(code) = [CC.getdebugidx(code.debuginfo, i) for i in 1:length(code.stmts)]
+else
+    locs(code) = code.stmts.line
+end
+
+"""
+Whether exporting the import of `a` gives back `a`, statement by statement: statements,
+types, flags, call info, locations, the CFG, and the function's metadata. Returns the
+differences.
+"""
+function differences(a::CC.IRCode, b::CC.IRCode)
+    d = String[]
+    length(a.stmts) == length(b.stmts) ||
+        return ["$(length(a.stmts)) statements became $(length(b.stmts))"]
+    la, lb = locs(a), locs(b)
+    for i in 1:length(a.stmts)
+        same_stmt(a.stmts.stmt[i], b.stmts.stmt[i]) ||
+            push!(d, "%$i: $(a.stmts.stmt[i]) became $(b.stmts.stmt[i])")
+        a.stmts.type[i] == b.stmts.type[i] ||
+            push!(d, "%$i: type $(a.stmts.type[i]) became $(b.stmts.type[i])")
+        a.stmts.flag[i] == b.stmts.flag[i] ||
+            push!(d, "%$i: flags $(a.stmts.flag[i]) became $(b.stmts.flag[i])")
+        a.stmts.info[i] === b.stmts.info[i] ||
+            push!(d, "%$i: call info $(a.stmts.info[i]) became $(b.stmts.info[i])")
+        la[i] == lb[i] || push!(d, "%$i: location $(la[i]) became $(lb[i])")
+    end
+    length(a.cfg.blocks) == length(b.cfg.blocks) || push!(d, "block count")
+    for (x, y) in zip(a.cfg.blocks, b.cfg.blocks)
+        x.stmts == y.stmts && Set(x.preds) == Set(y.preds) && Set(x.succs) == Set(y.succs) ||
+            push!(d, "block $x became $y")
+    end
+    a.cfg.index == b.cfg.index || push!(d, "cfg index")
+    a.argtypes == b.argtypes || push!(d, "argtypes")
+    a.sptypes == b.sptypes || push!(d, "sptypes")
+    a.meta == b.meta || push!(d, "meta")
+    @static if VERSION >= v"1.12-"
+        a.valid_worlds == b.valid_worlds || push!(d, "valid_worlds")
+        for f in (:def, :linetable, :edges, :firstline)
+            getfield(a.debuginfo, f) == getfield(b.debuginfo, f) || push!(d, "debuginfo.$f")
+        end
+    else
+        a.linetable == b.linetable || push!(d, "linetable")
+    end
+    return d
+end
+
+# Whether import normalizes `code`: it drops unreachable blocks and places the statements
+# Julia allows among a block's phis after them. Such code is not reproduced statement by
+# statement.
+function normalized(code::CC.IRCode)
+    blocks = code.cfg.blocks
+    for b in blocks
+        seen_other = false
+        for i in b.stmts
+            x = code.stmts.stmt[i]
+            x isa PhiNode ? (seen_other && return true) :
+                RegionIR.phiblock_stmt(x) ? (seen_other = true) : break
+        end
+    end
+    seen = falses(length(blocks))
+    work = [1]
+    while !isempty(work)
+        b = pop!(work)
+        seen[b] && continue
+        seen[b] = true
+        append!(work, blocks[b].succs)
+    end
+    return !all(seen)
+end
+
+@noinline jl_mightthrow(x::Int) = x > 5 ? error("big") : x
+jl_first_callee(x) = x + 1
+jl_second_callee(x) = x + 2
+const JL_SV_TEST = ScopedValue(1)
+@noinline jl_readsv_test() = JL_SV_TEST[]
+
+# A value that is defined on only one path into a catch: the upsilon sits in one arm.
+function conditional_upsilon(x::Int)
+    y = 0
+    try
+        if x > 0
+            y = x
+        end
+        jl_mightthrow(x)
+    catch
+        return y
+    end
+    return -y
+end
+
+function corpus()
+    cases = Any[
+        (JL.parse_call_chain, Tuple{JL.ParseState, JL.ParseStreamPosition, Bool}),
+        (JL.parse_string, Tuple{JL.ParseState, Bool}),
+        (Base.tryparse_internal, Tuple{Type{Int}, String, Int, Int, Int, Bool}),
+        (sort!, Tuple{Vector{Int}}),
+        (Base.print_to_string, Tuple{Int, String, Float64}),
+        (Base.Ryu.writeshortest, Tuple{Vector{UInt8}, Int, Float64}),
+        (conditional_upsilon, Tuple{Int}),
+        (x -> @with(JL_SV_TEST => x, jl_readsv_test() + 1), Tuple{Int}),
+        (x -> try jl_mightthrow(x) finally jl_mightthrow(1) end, Tuple{Int}),
+    ]
+    for m in (Base.Math, Base.Unicode, Base.Ryu), name in names(m; all = true)
+        isdefined(m, name) || continue
+        f = getfield(m, name)
+        f isa Function || continue
+        for meth in methods(f)
+            sig = meth.sig
+            sig isa DataType && all(isconcretetype, sig.parameters[2:end]) || continue
+            push!(cases, (f, Tuple{sig.parameters[2:end]...}))
+        end
+    end
+    return cases
+end
+
+@testset "julia" begin
+
+@testset "import" begin
+    f(x) = x > 0 ? x + 1 : x - 1
+    ir = only(code_structured(f, Tuple{Int})).first
+    cfg = first(ops(ir, ROOT))
+    @test kind(ir, cfg) == K_CFG
+    @test length(regions(ir, cfg)) == 3
+    @test kind(ir, terminator(ir, regions(ir, cfg)[1])) == K_CONDBR
+    call = first(ops_of(ir, K_JL_CALL))
+    g, z, x = operands(ir, call)
+    # a binding reference, or the binding partition Julia 1.14 resolves it to
+    @test isbinding(g) ? globalref(ir, g) == GlobalRef(Base, :slt_int) : isliteral(g)
+    @test isliteral(z) && literal(ir, z) === 0
+    @test isvalue(x) && unpack(ir, x) == arguments(ir, ROOT)[2]
+    @test something(callee(ir, call)) === Base.slt_int
+    @test known_constant(ir, z) == Some(0)
+    @test known_constant(ir, x) === nothing
+    # the lattice element is kept beside the widened type
+    code = build_ir([
+        (stmts = [(Expr(:call, GlobalRef(Core, :tuple), 1, Argument(2)), Core.Const((1, 2))),
+                  (ReturnNode(SSAValue(1)), Any)], succs = Int[]),
+    ], Any[Tuple{}, Core.Const(2)])
+    entry_preds!(code)
+    ir = IR(code)
+    t = only(results(ir, only(ops_of(ir, K_JL_CALL))))
+    @test RegionIR.type(ir, t) === Tuple{Int, Int}
+    @test lattice(ir, t) === Core.Const((1, 2))
+    @test known_constant(ir, t) == Some((1, 2))
+    a = arguments(ir, ROOT)[2]
+    @test RegionIR.type(ir, a) === Int && lattice(ir, a) === Core.Const(2)
+    @test known_constant(ir, a) == Some(2)
+    back = CC.IRCode(ir)
+    @test back.stmts.type[1] === Core.Const((1, 2)) && back.argtypes[2] === Core.Const(2)
+end
+
+@testset "round trip reproduces untouched code" begin
+    compared = 0
+    for (f, tt) in corpus()
+        codes = try
+            Base.code_ircode(f, tt)
+        catch
+            continue
+        end
+        for (code, _) in codes
+            normalized(code) && continue
+            ir = IR(code)
+            @test isempty(verify(ir; throw = false))
+            back = CC.IRCode(ir)
+            CC.verify_ir(back)
+            d = differences(code, back)
+            isempty(d) || @error "round trip of $f$tt differs" d[1:min(end, 5)]
+            @test isempty(d)
+            compared += 1
+        end
+    end
+    @test compared > 100
+end
+
+@testset "normalization" begin
+    # an unreachable block is dropped, its phi input with it
+    ir = build_ir([
+        (stmts = [(GotoNode(3), Any)], succs = [3]),
+        (stmts = [(GotoNode(3), Any)], succs = [3]),
+        (stmts = [(PhiNode(Int32[1, 2], Any[1, 2]), Int), (ReturnNode(SSAValue(3)), Any)],
+         succs = Int[]),
+    ], Any[Tuple{}])
+    r = IR(ir)
+    @test length(regions(r, first(ops(r, ROOT)))) == 2
+    back = CC.IRCode(r)
+    CC.verify_ir(back)
+    @test length(back.cfg.blocks) == 2
+    @test execute(back) == 1
+
+    # the first block's phis take their entry inputs from the cfg's operands, with and
+    # without a loop back to it
+    ir = build_ir([
+        (stmts = [(PhiNode(Int32[0, 2], Any[0, SSAValue(2)]), Int),
+                  (Expr(:call, Base.add_int, SSAValue(1), 1), Int),
+                  (Expr(:call, Base.slt_int, SSAValue(2), Argument(2)), Bool),
+                  (GotoIfNot(SSAValue(3), 3), Any), ], succs = [2, 3]),
+        (stmts = [(GotoNode(1), Any)], succs = [1]),
+        (stmts = [(ReturnNode(SSAValue(2)), Any)], succs = Int[]),
+    ], Any[Tuple{}, Int])
+    entry_preds!(ir)
+    r = IR(ir)
+    cfg = first(ops(r, ROOT))
+    @test length(regions(r, cfg)) == 3
+    @test [unpack(r, o) for o in operands(r, cfg)] == [Literal(0)]
+    @test isempty(verify(r; throw = false))
+    back = CC.IRCode(r)
+    CC.verify_ir(back)
+    @test isempty(differences(ir, back))
+    @test execute(back, 5) == 5
+
+    ir = build_ir([
+        (stmts = [(PhiNode(Int32[0], Any[7]), Int), (ReturnNode(SSAValue(1)), Any)],
+         succs = Int[]),
+    ], Any[Tuple{}])
+    entry_preds!(ir)
+    CC.verify_ir(ir)
+    r = structurize(ir)
+    back = CC.IRCode(r)
+    @test isempty(differences(ir, back))
+    @test execute(back) == 7
+
+    # IR that was not compacted yet can have a deleted statement before a block's phis
+    ir = build_ir([
+        (stmts = [(GotoIfNot(Argument(2), 3), Any)], succs = [2, 3]),
+        (stmts = [(GotoNode(3), Any)], succs = [3]),
+        (stmts = [(nothing, Nothing), (PhiNode(Int32[1, 2], Any[1, 2]), Int),
+                  (ReturnNode(SSAValue(4)), Any)], succs = Int[]),
+    ], Any[Tuple{}, Bool])
+    entry_preds!(ir)
+    r = IR(ir)
+    @test length(arguments(r, regions(r, first(ops(r, ROOT)))[3])) == 1
+    back = CC.IRCode(r)
+    CC.verify_ir(back)
+    @test execute(back, true) == 2 && execute(back, false) == 1
+    # and so can a literal
+    ir = build_ir([
+        (stmts = [(GotoIfNot(Argument(2), 3), Any)], succs = [2, 3]),
+        (stmts = [(GotoNode(3), Any)], succs = [3]),
+        (stmts = [(42, Int), (PhiNode(Int32[1, 2], Any[1, 2]), Int),
+                  (Expr(:call, Base.add_int, SSAValue(3), SSAValue(4)), Int),
+                  (ReturnNode(SSAValue(5)), Any)], succs = Int[]),
+    ], Any[Tuple{}, Bool])
+    entry_preds!(ir)
+    r = IR(ir)
+    @test isempty(verify(r; throw = false))
+    back = CC.IRCode(r)
+    CC.verify_ir(back)
+    @test execute(back, true) == 44 && execute(back, false) == 43
+
+    # a block that ends in a call that does not return, followed by a dead block
+    ir = build_ir([
+        (stmts = [(GotoIfNot(Argument(2), 3), Any)], succs = [2, 4]),
+        (stmts = [(Expr(:call, GlobalRef(Core, :throw), ErrorException("no")), Union{})],
+         succs = Int[]),
+        (stmts = [(ReturnNode(1), Any)], succs = Int[]),
+        (stmts = [(ReturnNode(2), Any)], succs = Int[]),
+    ], Any[Tuple{}, Bool])
+    ir.stmts.stmt[1] = GotoIfNot(Argument(2), 4)
+    entry_preds!(ir)
+    CC.verify_ir(ir)
+    r = IR(ir)
+    @test isempty(verify(r; throw = false))
+    @test length(regions(r, first(ops(r, ROOT)))) == 3
+    back = CC.IRCode(r)
+    CC.verify_ir(back)
+    @test execute(back, false) == 2
+    @test_throws ErrorException execute(back, true)
+end
+
+@testset "conditional branches to one block" begin
+    # export cannot emit a `GotoIfNot` to the block it falls through to: one edge gets a
+    # block of its own, whether or not the arguments differ; the condition still runs
+    for args in (((), ()), ((Literal(1),), (Literal(1),)), ((Literal(1),), (Literal(2),)))
+        nargs = length(args[1])
+        ir = IR([Any, Bool])
+        _, c = arguments(ir, ROOT)
+        b = RegionIR.Builder(ir)
+        RegionIR.cfg!(b, [Type[], Type[Int for _ in 1:nargs]]) do (b1, b2), cfg
+            r2 = regions(ir, cfg)[2]
+            RegionIR.condbr!(b1, c, r2 => args[1], r2 => args[2])
+            RegionIR.return!(b2, nargs == 0 ? Literal(0) : only(arguments(ir, r2)))
+        end
+        RegionIR.unreachable!(b)
+        ir.ext = fresh_info(Any[Tuple{}, Bool])
+        verify(ir)
+        back = CC.IRCode(ir)
+        CC.verify_ir(back)
+        want = nargs == 0 ? 0 : args[1][1].value
+        @test execute(back, true) == want
+        @test execute(back, false) == (nargs == 0 ? 0 : args[2][1].value)
+        # a non-Bool condition still throws
+        back.argtypes[2] = Any
+        @test_throws TypeError rt_lower(back)(nothing)
+    end
+end
+
+@testset "undefined phi inputs" begin
+    # a phi with no input on one edge, and one with an unassigned input
+    vals = Vector{Any}(undef, 2)
+    vals[2] = 2
+    ir = build_ir([
+        (stmts = [(GotoIfNot(Argument(2), 3), Any)], succs = [2, 3]),
+        (stmts = [(GotoNode(3), Any)], succs = [3]),
+        (stmts = [(PhiNode(Int32[1], Any[1]), Int),
+                  (PhiNode(Int32[2, 1], vals), Int),
+                  (ReturnNode(Argument(2)), Any)], succs = Int[]),
+    ], Any[Tuple{}, Bool])
+    r = IR(ir)
+    verify(r)
+    b2 = regions(r, first(ops(r, ROOT)))[2]
+    @test all(o -> unpack(r, o) == Absent(), arguments(r, only(edges(r, terminator(r, b2)))))
+    back = CC.IRCode(r)
+    CC.verify_ir(back)
+    p1, p2 = back.stmts.stmt[3], back.stmts.stmt[4]
+    @test phi_inputs(p1) == Set([(Int32(1), 1)])
+    @test phi_inputs(p2) == Set([(Int32(1), 2)])
+    @test execute(back, true) == true
+end
+
+@testset "a phi input wider than the phi" begin
+    # the edge carries an `Any`, the phi is typed `Int`: kept as is, no `pi` added
+    ir = build_ir([
+        (stmts = [(Expr(:call, GlobalRef(Base, :inferencebarrier), Argument(2)), Any),
+                  (GotoIfNot(Argument(3), 3), Any)], succs = [2, 3]),
+        (stmts = [(GotoNode(3), Any)], succs = [3]),
+        (stmts = [(PhiNode(Int32[1, 2], Any[SSAValue(1), 0]), Int),
+                  (ReturnNode(SSAValue(4)), Any)], succs = Int[]),
+    ], Any[Tuple{}, Int, Bool])
+    entry_preds!(ir)
+    r = IR(ir)
+    @test isempty(verify(r; throw = false))
+    @test isempty(ops_of(r, K_JL_PI))
+    arg = only(arguments(r, regions(r, first(ops(r, ROOT)))[3]))
+    @test RegionIR.type(r, arg) === Int
+    back = CC.IRCode(r)
+    @test isempty(differences(ir, back))
+    @test execute(back, 3, false) == 3
+end
+
+@testset "quoting and bindings" begin
+    # a bare GlobalRef is a binding reference, a quoted one is data; so is an SSAValue
+    # inside quoted data
+    ir = build_ir([
+        (stmts = [(Expr(:call, GlobalRef(Core, :tuple), GlobalRef(Base, :pi),
+                        QuoteNode(GlobalRef(Base, :pi)), QuoteNode(SSAValue(1)),
+                        QuoteNode(Expr(:call, :f, SSAValue(1)))), Tuple),
+                  (ReturnNode(SSAValue(1)), Any)], succs = Int[]),
+    ], Any[Tuple{}])
+    ir = current_worlds(ir)
+    r = IR(ir)
+    call = only(ops_of(r, K_JL_CALL))
+    f, g, q, s, e = operands(r, call)
+    @test isbinding(f) && isbinding(g)
+    @test isliteral(q) && literal(r, q) == QuoteNode(GlobalRef(Base, :pi))
+    @test isliteral(s) && literal(r, s) == QuoteNode(SSAValue(1))
+    @test isliteral(e)
+    # none of them is a use
+    @test !any(isvalue, operands(r, call))
+    back = CC.IRCode(r)
+    @test back.stmts.stmt[1] == ir.stmts.stmt[1]
+    t = execute(back)
+    @test t[1] === Base.pi && t[2] == GlobalRef(Base, :pi) && t[3] == SSAValue(1)
+    @test t[4] == Expr(:call, :f, SSAValue(1))
+    @test known_constant(r, q) == Some(GlobalRef(Base, :pi))
+    @test something(known_constant(r, g)) === Base.pi
+
+    # a value hidden inside an unquoted expression has no codec
+    ir = build_ir([
+        (stmts = [(Expr(:call, GlobalRef(Core, :tuple), 1), Tuple),
+                  (Expr(:call, GlobalRef(Core, :tuple), Expr(:foo, SSAValue(1))), Tuple),
+                  (ReturnNode(SSAValue(2)), Any)], succs = Int[]),
+    ], Any[Tuple{}])
+    err = try IR(ir) catch e; e end
+    @test err isa ImportError && err.stmt == 2 && occursin("%1", err.message)
+    # an unknown head is an error, not a guess
+    ir = build_ir([
+        (stmts = [(Expr(:mystery, 1), Any), (ReturnNode(SSAValue(1)), Any)], succs = Int[]),
+    ], Any[Tuple{}])
+    err = try IR(ir) catch e; e end
+    @test err isa ImportError && occursin("mystery", err.message)
+end
+
+@testset "exception handling" begin
+    # an upsilon on one path only
+    code, _ = only(Base.code_ircode(conditional_upsilon, (Int,)))
+    r = IR(code)
+    verify(r)
+    phic = only(ops_of(r, K_JL_PHIC))
+    ups = [token(o) for o in operands(r, phic)]
+    @test all(u -> kind(r, u) == K_JL_UPSILON, ups)
+    @test length(ups) >= 2
+    back = CC.IRCode(r)
+    @test isempty(differences(code, back))
+    @test isempty(rt_compare(Any[], conditional_upsilon, rt_lower(back), [(-1,), (3,), (7,)]))
+
+    # a valueless upsilon (a variable undefined on that path), phics in two handlers,
+    # and an `enter` whose region is entered with block arguments
+    thr = (Expr(:call, Core.throw, ErrorException("a")), Union{})
+    ir = build_ir([
+        (stmts = [(Core.EnterNode(3), Any)], succs = [2, 3]),
+        (stmts = [(Core.UpsilonNode(), Union{}), thr, (ReturnNode(), Union{})], succs = Int[]),
+        (stmts = [(Core.PhiCNode(Any[SSAValue(2)]), Union{}), (Core.EnterNode(5), Any)],
+         succs = [4, 5]),
+        (stmts = [(PhiNode(Int32[3], Any[SSAValue(5)]), Union{}),
+                  (PhiNode(Int32[3], Any[SSAValue(5)]), Any),
+                  (Core.UpsilonNode(SSAValue(7)), Union{}), thr, (ReturnNode(), Union{})],
+         succs = Int[]),
+        (stmts = [(Core.PhiCNode(Any[SSAValue(9)]), Union{}),
+                  (Expr(:pop_exception, SSAValue(6)), Nothing), (GotoNode(6), Any)],
+         succs = [6]),
+        (stmts = [(Expr(:pop_exception, SSAValue(1)), Nothing),
+                  (ReturnNode(Argument(2)), Any)], succs = Int[]),
+    ], Any[Tuple{}, Int])
+    ir.stmts.flag .= UInt32(0)
+    entry_preds!(ir; handlers = [3, 5])
+    CC.verify_ir(ir)
+    r = IR(ir)
+    verify(r)
+    valueless = filter(u -> isempty(operands(r, u)), ops_of(r, K_JL_UPSILON))
+    @test length(valueless) == 1
+    @test length(ops_of(r, K_JL_PHIC)) == 2
+    back = CC.IRCode(r)
+    @test isempty(differences(ir, back))
+    @test execute(back, 5) == 5
+
+    # an `enter` that only sets a scope has no handler edge
+    scoped(x) = @with JL_SV_TEST => x begin; x + 1 end
+    code, _ = only(Base.code_ircode(scoped, (Int,)))
+    @test any(s -> s isa Core.EnterNode && s.catch_dest == 0, code.stmts.stmt)
+    r = IR(code)
+    enter = only(ops_of(r, K_JL_ENTER))
+    @test length(edges(r, enter)) == 1
+    @test length(operands(r, enter)) == 1          # the scope
+    back = CC.IRCode(r)
+    @test isempty(differences(code, back))
+    @test execute(back, 3) == 4
+end
+
+@testset "constant bindings over the IR's worlds" begin
+    @static if VERSION >= v"1.12-"
+        # a binding that changes within the IR's worlds is not a constant
+        @eval const jl_switching = jl_first_callee
+        w1 = Base.get_world_counter()
+        @eval const jl_switching = jl_second_callee
+        w2 = Base.get_world_counter()
+        ir = build_ir([
+            (stmts = [(Expr(:call, GlobalRef(@__MODULE__, :jl_switching), Argument(2)), Int),
+                      (ReturnNode(SSAValue(1)), Any)], succs = Int[]),
+        ], Any[Tuple{}, Int])
+        the_callee(code) = (r = IR(code); callee(r, only(ops_of(r, K_JL_CALL))))
+        @test the_callee(with_worlds(ir, w1, w2)) === nothing
+        @test something(the_callee(with_worlds(ir, w2, w2))) === jl_second_callee
+        @test something(the_callee(with_worlds(ir, w1, w1))) === jl_first_callee
+    end
+    # a binding only typed as a singleton may be unassigned: not a constant
+    @eval global jl_typed_global::typeof(jl_first_callee)
+    ir = build_ir([
+        (stmts = [(Expr(:call, GlobalRef(@__MODULE__, :jl_typed_global), Argument(2)), Int),
+                  (ReturnNode(SSAValue(1)), Any)], succs = Int[]),
+    ], Any[Tuple{}, Int])
+    r = IR(current_worlds(ir))
+    @test callee(r, only(ops_of(r, K_JL_CALL))) === nothing
+end
+
+@testset "a phi on an enter's edge takes its token" begin
+    # as the nested-handler fixture above, with the second phi taking the enter's token
+    thr = (Expr(:call, Core.throw, ErrorException("a")), Union{})
+    ir = build_ir([
+        (stmts = [(Core.EnterNode(3), Any)], succs = [2, 3]),
+        (stmts = [thr, (ReturnNode(), Union{})], succs = Int[]),
+        (stmts = [(Expr(:pop_exception, SSAValue(1)), Nothing), (Core.EnterNode(5), Any)],
+         succs = [4, 5]),
+        (stmts = [(PhiNode(Int32[3], Any[SSAValue(5)]), Any), thr,
+                  (ReturnNode(), Union{})], succs = Int[]),
+        (stmts = [(Expr(:pop_exception, SSAValue(5)), Nothing),
+                  (ReturnNode(Argument(2)), Any)], succs = Int[]),
+    ], Any[Tuple{}, Int])
+    ir.stmts.flag .= UInt32(0)
+    entry_preds!(ir; handlers = [3, 5])
+    CC.verify_ir(ir)
+    r = IR(ir)
+    @test isempty(verify(r; throw = false))
+    enter = ops_of(r, K_JL_ENTER)[2]
+    @test unpack(r, only(arguments(r, edges(r, enter)[1]))) == only(results(r, enter))
+    back = CC.IRCode(r)
+    @test isempty(differences(ir, back))
+    @test execute(back, 5) == 5
+
+    # both edges of an enter to one block: the phi still lists two distinct predecessors.
+    # The handler edge cannot carry a value to Julia IR, where a handler is reached
+    # through a block of its own.
+    function enter_to_one_block(handler_arg)
+        ir = IR([Any])
+        b = RegionIR.Builder(ir)
+        RegionIR.cfg!(b, [Type[], Type[Int]]) do (b1, b2), cfg
+            r2 = regions(ir, cfg)[2]
+            en = RegionIR.add!(b1, K_JL_ENTER; types = (Any,),
+                               edges = ((RegionIR.entry(r2), (Literal(1),)),
+                                        (RegionIR.entry(r2), (handler_arg,))))
+            RegionIR.add!(b2, RegionIR.K_JL_POP_EXCEPTION, only(results(ir, en));
+                          types = (Nothing,))
+            RegionIR.return!(b2, only(arguments(ir, r2)))
+        end
+        RegionIR.unreachable!(b)
+        ir.ext = fresh_info(Any[Tuple{}])
+        verify(ir)
+        return ir
+    end
+    # (not executed: the fixture returns with the handler still installed)
+    back = CC.IRCode(enter_to_one_block(Absent()))
+    CC.verify_ir(back)
+    # the enter's block (1) on the handler edge, its jump block (2) on the normal edge,
+    # and the virtual entry of a handler (0)
+    @test sort(back.cfg.blocks[3].preds) == [0, 1, 2]
+    @test only(filter(s -> s isa PhiNode, back.stmts.stmt)).edges == Int32[2]
+    @test_throws ArgumentError CC.IRCode(enter_to_one_block(Literal(2)))
+end
+
+@static if VERSION < v"1.12-"
+@testset "assigning an expression to a global" begin
+    global jl_assigned = 0
+    ir = build_ir([
+        (stmts = [(Expr(:(=), GlobalRef(@__MODULE__, :jl_assigned),
+                        Expr(:call, GlobalRef(Base, :add_int), Argument(2), 1)), Any),
+                  (ReturnNode(nothing), Any)], succs = Int[]),
+    ], Any[Tuple{}, Int])
+    entry_preds!(ir)
+    info = CC.MethodResultPure()
+    ir.stmts.info[1] = info
+    r = IR(ir)
+    @test isempty(verify(r; throw = false))
+    call = only(ops_of(r, K_JL_CALL))
+    @test julia_info(r).info[call] === info
+    @test julia_info(r).info[only(ops_of(r, RegionIR.codec_kind(:(=))))] === CC.NoCallInfo()
+    execute(CC.IRCode(r), 41)
+    @test jl_assigned == 42
+end
+end
+
+@testset "source locations" begin
+    code, _ = only(Base.code_ircode(conditional_upsilon, (Int,)))
+    r = IR(code)
+    op = first(ops_of(r, K_JL_UPSILON))
+    stack = source_location(r, op)
+    @test !isempty(stack)
+    @test any(n -> endswith(string(n.file), "julia.jl"), stack)
+end
+
+end

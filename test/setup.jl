@@ -1,5 +1,12 @@
+# The execution harness: build IR by hand, run a function and a lowered copy of it on the
+# same inputs, and compare what they do. A backend is a round trip from `IRCode` back to
+# `IRCode` through one package: `LEGACY` through IRStructurizer 0.8's structured IR, `CFG`
+# through RegionIR's import and export. The fuzzer's worker uses the same functions.
+
 const CC = Core.Compiler
 using Core: Argument
+import IRStructurizer
+import RegionIR
 
 # Build an IRCode from explicit blocks. Each block is `(stmts, succs)`:
 #   stmts :: Vector of (stmt, type)  — SSA indices are assigned in this order
@@ -42,49 +49,75 @@ function build_ir(blocks::Vector, argtypes::Vector)
     end
 end
 
-# Total emitted occurrences of each statement matching `pred`, recursively
-# across all nested control-flow blocks (invariant I2: no duplication).
-function count_stmts(blk::Block, pred)
-    n = 0
-    for (_, entry) in blk.body
-        pred(entry.stmt) && (n += 1)
-        if entry.stmt isa ControlFlowOp
-            for sub in IRStructurizer.blocks(entry.stmt)
-                n += count_stmts(sub, pred)
+#=============================================================================
+ Backends
+=============================================================================#
+
+abstract type Backend end
+
+"""IRStructurizer 0.8: `IRCode` to `StructuredIRCode` and back."""
+struct LegacyBackend <: Backend end
+
+"""RegionIR: `IRCode` to an `IR` in `:cfg` form, verified, and back."""
+struct CFGBackend <: Backend end
+
+const LEGACY = LegacyBackend()
+const CFG = CFGBackend()
+const BACKENDS = Backend[LEGACY, CFG]
+
+Base.nameof(::LegacyBackend) = :legacy
+Base.nameof(::CFGBackend) = :cfg
+
+"""
+    roundtrip(backend, ir::IRCode; kwargs...) -> IRCode
+
+Take `ir` through `backend` and back. `kwargs` are IRStructurizer's options
+(`exceptions`, `promote`, `validate`), which the CFG backend does not need.
+"""
+roundtrip(::LegacyBackend, ir::CC.IRCode; kwargs...) =
+    CC.IRCode(IRStructurizer.StructuredIRCode(CC.copy(ir); kwargs...))
+function roundtrip(::CFGBackend, ir::CC.IRCode; kwargs...)
+    r = RegionIR.IR(ir)
+    RegionIR.verify(r)
+    return CC.IRCode(r)
+end
+
+"""Execute `ir` (as produced by a round trip) on `args`."""
+function execute(ir::CC.IRCode, args...)
+    return rt_lower(ir)(args...)
+end
+
+"""
+    @roundtrip f(args...)
+    @roundtrip backends f(args...)
+
+Round-trip `f` at the types of `args` through each backend (all of `BACKENDS` by
+default), run the result, and compare it with `f(args...)`. True if every backend
+matches.
+"""
+macro roundtrip(args...)
+    call_expr = args[end]
+    backends = length(args) == 2 ? esc(args[1]) : :BACKENDS
+    Meta.isexpr(call_expr, :call) ||
+        error("@roundtrip expects a function call, got: $call_expr")
+    f = call_expr.args[1]
+    fargs = call_expr.args[2:end]
+    quote
+        let f = $(esc(f)), args = ($(map(esc, fargs)...),)
+            expected = f(args...)
+            argtypes = Tuple{map(typeof, args)...}
+            all($backends) do backend
+                ir, _ = only(Base.code_ircode(f, argtypes))
+                execute(roundtrip(backend, ir), args...) == expected
             end
         end
     end
-    return n
 end
 
-# The name of the global a call head reads: a `GlobalRef`, or the binding
-# partition Julia 1.14 resolves one to.
-callee_name(ref::GlobalRef) = ref.name
-callee_name(@nospecialize(ref)) = IRStructurizer.is_binding_partition(ref) ?
-    Base.partition_owner(ref).globalref.name : nothing
-
-iscall_to(stmt, fname::Symbol) =
-    stmt isa Expr && stmt.head === :call && !isempty(stmt.args) &&
-    callee_name(stmt.args[1]) === fname
-
-# A partition held as a constant: inference types `holds_partition`'s
-# statements `Const(COPY_PARTITION)`.
-const COPY_PARTITION = isdefined(Core, :getglobal_partition) ?
-    Base.lookup_binding_partition(Base.get_world_counter(), GlobalRef(Base, :Inf)) : nothing
-@noinline fetch_partition() = (print(devnull, ""); COPY_PARTITION)
-holds_partition(x) = (fetch_partition(), x)
-
-# Globals holding a function, for `resolve_callee` on binding partitions.
-partition_callee(x) = x + 1
-const partition_callee_const = partition_callee
-global partition_callee_typed::typeof(partition_callee) = partition_callee
-partition_callee_untyped = partition_callee
-
 #=============================================================================
- Round-trip harness: run a function and its structurized, lowered copy on the
- same inputs and compare what they do (julialowering_cases.jl, exceptions.jl,
- julialowering_exceptions.jl). `log` is the vector the test functions record
- their side effects in.
+ Comparing executions: run a function and its round-tripped, lowered copy on the
+ same inputs and compare what they do. `log` is the vector the test functions
+ record their side effects in.
 =============================================================================#
 
 """An exception, comparable across runs: its type and message."""
@@ -140,11 +173,9 @@ function rt_outcome_in_catch(log::Vector{Any}, f, args...)
     end
 end
 
-"""Lower `sci` back to `IRCode`, check it with `verify_ir`, and compile it. This
-runs outside `rt_outcome`, so a lowering failure is a test error, never an outcome
-to compare."""
-function rt_lower(sci::StructuredIRCode)
-    ir = CC.IRCode(sci)
+"""Check `ir` with `verify_ir` and compile it. This runs outside `rt_outcome`, so a
+lowering failure is a test error, never an outcome to compare."""
+function rt_lower(ir::CC.IRCode)
     CC.verify_ir(ir)
     ir = CC.copy(ir)
     ir.argtypes[1] = Tuple{}
@@ -164,6 +195,24 @@ function rt_compare(log::Vector{Any}, f, oc, inputs)
         isequal(expected, got) && continue
         where = run === rt_outcome ? "" : " (in a catch)"
         push!(problems, "$(nameof(f))$(args)$(where): expected $(expected), got $(got)")
+    end
+    return problems
+end
+
+"""
+    rt_check(log, f, ir, inputs; backends=BACKENDS, kwargs...) -> Vector{String}
+
+Round-trip `ir` (the code of `f`) through each backend and compare the result with `f`
+on every input (`rt_compare`). `kwargs` go to the backends. Returns the mismatches,
+each prefixed with its backend.
+"""
+function rt_check(log::Vector{Any}, f, ir::CC.IRCode, inputs; backends = BACKENDS, kwargs...)
+    problems = String[]
+    for backend in backends
+        oc = rt_lower(roundtrip(backend, ir; kwargs...))
+        for p in rt_compare(log, f, oc, inputs)
+            push!(problems, "$(nameof(backend)): $p")
+        end
     end
     return problems
 end
