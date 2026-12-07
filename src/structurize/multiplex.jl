@@ -190,22 +190,6 @@ end
 
 ## irreducible control flow
 
-# The blocks of a `cfg` as a graph: successors per block (one entry per edge).
-function block_graph(ir::IR, cfg::Op)
-    rs = collect(regions(ir, cfg))
-    index = Dict(r => i for (i, r) in enumerate(rs))
-    succs = [Int[] for _ in rs]
-    for (i, r) in enumerate(rs)
-        t = terminator(ir, r)
-        (t === nothing || !isexplicit(ir, t)) && continue
-        for e in edges(ir, t)
-            tg = target(ir, e)
-            isentry(tg) && haskey(index, Region(tg.id)) && push!(succs[i], index[Region(tg.id)])
-        end
-    end
-    return rs, succs
-end
-
 # Strongly connected components of the subgraph on `nodes`, without the edges into
 # `cut` (Tarjan, iterative). Each is a sorted vector; trivial ones (one node, no self
 # edge) are left out.
@@ -286,7 +270,7 @@ function make_reducible!(ir::IR, cfg::Op)
     n = 0
     budget = 4 * length(regions(ir, cfg)) + 16     # each multiplexer removes an entry
     while true
-        rs, succs = block_graph(ir, cfg)
+        rs, _, succs, _ = cfg_blocks(ir, cfg)
         found = irreducible_cycle(succs, Set(1:length(rs)), Set{Int}())
         found === nothing && return n
         comp, entries = found

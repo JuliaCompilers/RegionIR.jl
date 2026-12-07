@@ -1,114 +1,65 @@
-# What the lifts need to know about the blocks of a `cfg` operation: the reachable blocks
-# in reverse postorder, their edges, dominators and loop headers. Blocks are numbered by
-# their position in reverse postorder; the entry block is 1.
+# What the lifts know about the blocks of a `cfg` operation: the graph of `core/cfg.jl`
+# with the dominator tree, the natural loops and, with exception handling, the handlers
+# (`exceptions.jl`). Normalization takes a snapshot after every edit.
 
-struct CFGEdge
-    edge::Edge                  # the terminator edge
-    to::Int                     # the block it reaches
-end
-
-struct CFGAnalysis
+struct BlockGraph
     cfg::Op
-    blocks::Vector{Region}      # reachable blocks, in reverse postorder
-    succs::Vector{Vector{CFGEdge}}
-    idom::Vector{Int}           # the entry is its own
-    header::BitVector           # the target of a back edge
-    nforward::Vector{Int}       # forward edges in, the entry's from the `cfg` counted
-    reducible::Bool
+    blocks::Vector{Region}              # numbered by their position in the region list
+    index::BlockIndex
+    succs::Vector{Vector{Int}}          # one entry per edge
+    edges::Vector{Vector{Edge}}         # the edges, parallel to `succs`
+    preds::Vector{Vector{Int}}          # one entry per edge
+    order::Vector{Int}                  # the blocks the entry reaches, in reverse postorder
+    rank::Vector{Int}                   # position in `order`, 0 if unreachable
+    idom::Vector{Int}                   # the entry is its own; 0 if unreachable
+    children::Vector{Vector{Int}}       # in the dominator tree, by block number
+    loops::Dict{Int, Set{Int}}          # header => natural loop, grown by the trys in it
+    eh::Union{Nothing, EHGraph}         # the handlers, if `cfg` has any
 end
 
-# The edges of a block's terminator that branch to blocks of `cfg`.
-function block_edges(ir::IR, cfg::Op, r::Region)
-    t = terminator(ir, r)
-    out = Edge[]
-    (t === nothing || !isexplicit(ir, t)) && return out
-    for e in edges(ir, t)
-        tg = target(ir, e)
-        isentry(tg) && valid_region(ir, tg.id) && ir.reg_owner[tg.id] == cfg && push!(out, e)
+function BlockGraph(ir::IR, cfg::Op, H::Union{Nothing, Handlers} = nothing)
+    blocks, index, succs, edges_ = cfg_blocks(ir, cfg)
+    n = length(blocks)
+    preds = predecessors(succs)
+    order, rank = reverse_postorder(succs)
+    idom = immediate_dominators(preds, order, rank)
+    children = [Int[] for _ in 1:n]
+    for b in 1:n
+        b != 1 && idom[b] != 0 && push!(children[idom[b]], b)
     end
-    return out
+    loops = natural_loops(succs, preds, rank, idom)
+    eh = H === nothing ? nothing : eh_graph(ir, H, blocks, index, succs, preds, children, idom, loops)
+    return BlockGraph(cfg, blocks, index, succs, edges_, preds, order, rank, idom, children,
+                      loops, eh)
 end
 
-function CFGAnalysis(ir::IR, cfg::Op)
-    rs = regions(ir, cfg)
-    entry_block = first(rs)
-    # depth-first, for the postorder
-    order = Region[]
-    seen = Set{Region}([entry_block])
-    stack = [(entry_block, block_edges(ir, cfg, entry_block), 1)]
-    while !isempty(stack)
-        b, es, i = stack[end]
-        if i <= length(es)
-            stack[end] = (b, es, i + 1)
-            s = entry_region(target(ir, es[i]))
-            if !(s in seen)
-                push!(seen, s)
-                push!(stack, (s, block_edges(ir, cfg, s), 1))
-            end
-        else
-            push!(order, b)
-            pop!(stack)
+# The natural loop of each header: the blocks from which a back edge to it (from a block
+# it dominates) is reachable backwards without passing through it.
+function natural_loops(succs, preds, rank, idom)
+    loops = Dict{Int, Set{Int}}()
+    for src in eachindex(succs), h in succs[src]
+        # (a header that dominates `src` comes before it in reverse postorder)
+        rank[src] != 0 && rank[h] <= rank[src] && dominates(idom, h, src) || continue
+        body = get!(Set{Int}, loops, h)
+        push!(body, h)
+        work = [src]
+        while !isempty(work)
+            b = pop!(work)
+            b in body && continue
+            push!(body, b)
+            append!(work, preds[b])
         end
     end
-    reverse!(order)
-    n = length(order)
-    number = Dict(b => i for (i, b) in enumerate(order))
-    succs = [CFGEdge[CFGEdge(e, number[entry_region(target(ir, e))])
-                     for e in block_edges(ir, cfg, b)] for b in order]
-    preds = [Int[] for _ in 1:n]
-    for i in 1:n, e in succs[i]
-        push!(preds[e.to], i)
-    end
-    # immediate dominators (Cooper, Harvey and Kennedy); in reverse postorder a block's
-    # number is larger than its dominators'
-    idom = zeros(Int, n)
-    idom[1] = 1
-    changed = true
-    while changed
-        changed = false
-        for b in 2:n
-            new = 0
-            for p in preds[b]
-                idom[p] == 0 && continue
-                new = new == 0 ? p : common_dominator(idom, p, new)
-            end
-            if new != idom[b]
-                idom[b] = new
-                changed = true
-            end
-        end
-    end
-    header = falses(n)
-    nforward = zeros(Int, n)
-    nforward[1] = 1
-    reducible = true
-    for u in 1:n, e in succs[u]
-        v = e.to
-        if v <= u
-            header[v] = true
-            block_dominates(idom, v, u) || (reducible = false)
-        else
-            nforward[v] += 1
-        end
-    end
-    return CFGAnalysis(cfg, order, succs, idom, header, nforward, reducible)
+    return loops
 end
 
-function common_dominator(idom::Vector{Int}, a::Int, b::Int)
-    while a != b
-        while a > b; a = idom[a]; end
-        while b > a; b = idom[b]; end
-    end
-    return a
-end
+"""Whether block `a` dominates block `b`."""
+dominates(g::BlockGraph, a::Int, b::Int) = dominates(g.idom, a, b)
 
-"""Whether block `a` dominates block `b` (both numbered in reverse postorder)."""
-function block_dominates(idom::Vector{Int}, a::Int, b::Int)
-    while b > a
-        b = idom[b]
-    end
-    return a == b
-end
+# Whether the edge from block `u` to block `v` goes back in reverse postorder (both
+# reachable): to a loop header, if the graph is reducible.
+isretreating(g::BlockGraph, u::Int, v::Int) = g.rank[v] <= g.rank[u]
 
-isback(a::CFGAnalysis, from::Int, to::Int) = to <= from
-ismerge(a::CFGAnalysis, b::Int) = a.nforward[b] >= 2
+"""Whether every cycle of the reachable blocks is entered through one block, its header."""
+isreducible(g::BlockGraph) =
+    all(u -> all(v -> !isretreating(g, u, v) || dominates(g, v, u), g.succs[u]), g.order)

@@ -260,7 +260,7 @@ isprefix(a::Vector{Op}, b::Union{Nothing, Vector{Op}}) =
 
 # The handlers of the blocks of `g`, its trys, and its loops grown by each try they
 # contain (see the top of this file). `loops` are the natural loops, still plain.
-function eh_graph(ir::IR, H::Handlers, blocks::Vector{Region}, index::Dict{Region, Int},
+function eh_graph(ir::IR, H::Handlers, blocks::Vector{Region}, index::BlockIndex,
                   succs, preds, children, idom, loops::Dict{Int, Set{Int}})
     n = length(blocks)
     cfg = owner(ir, first(blocks))

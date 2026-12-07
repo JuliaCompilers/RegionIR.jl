@@ -33,9 +33,10 @@ function lift!(ir::IR; profile::Symbol = :exits, islands::Symbol = :forbid,
     walk(ir, ROOT) do op
         eh === nothing && ir.op_kind[op.id] in EH_KINDS && (eh = op)
     end
-    a = CFGAnalysis(ir, cfg)
+    a = BlockGraph(ir, cfg)
     check_terminators(ir, a; handlers = true)
-    !a.reducible && islands === :allow && return nothing
+    reducible = isreducible(a)
+    !reducible && islands === :allow && return nothing
     if eh !== nothing
         if profile === :exits
             islands === :allow && return nothing
@@ -64,7 +65,7 @@ function lift!(ir::IR; profile::Symbol = :exits, islands::Symbol = :forbid,
         return st
     end
     muxes = 0
-    if !a.reducible
+    if !reducible
         drop_useindex!(ir)
         ir.sealing += 1             # hold back the events of half-done edits
         try

@@ -71,7 +71,7 @@ function lift_single!(ir::IR, cfg::Op)
     checkop(ir, cfg)
     check_idle(ir)
     ir.op_kind[cfg.id] == K_CFG || throw(ArgumentError("$cfg is not a cfg operation"))
-    check_terminators(ir, CFGAnalysis(ir, cfg); handlers = true)
+    check_terminators(ir, BlockGraph(ir, cfg); handlers = true)
     for r in regions(ir, cfg), op in ops(ir, r)
         ownsregions(ir.op_kind[op.id]) &&
             throw(LiftError(ir, :unsupported, "the single-exit lift takes flat blocks only", op))
