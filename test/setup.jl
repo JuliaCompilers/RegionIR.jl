@@ -100,8 +100,9 @@ struct ExtractBackend <: Backend end
 """
 RegionIR: `IRCode` to an `IR` lifted to the `:single_exit` profile with its loops
 promoted, verified, its `scf` loops expanded (`expand_loops!`), and back. Exception
-handling stays a `cfg` island. `SINGLE_OUTCOMES` counts how each input went, and
-`SINGLE_PROMOTED` the loops promoted to `scf.for` (`:fors`) and `scf.while` (`:whiles`).
+handling becomes `try`s; what the lift cannot structure stays a `cfg` island
+(`:exceptions`). `SINGLE_OUTCOMES` counts how each input went, and `SINGLE_PROMOTED` the
+loops promoted to `scf.for` (`:fors`) and `scf.while` (`:whiles`).
 """
 struct SingleBackend <: Backend end
 

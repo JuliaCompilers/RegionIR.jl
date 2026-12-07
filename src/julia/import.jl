@@ -416,6 +416,14 @@ function import_expr!(st::Importer, b::Builder, e::Expr, @nospecialize(W), flags
         return emit!(b, codec_kind(:(=)), Any[import_operand(st, e.args[1]),
                      only(results(st.ir, rhs))], Any[W]; flags)
     end
+    if head === :pop_exception
+        # it names the `enter` that installed the handler, by token
+        length(e.args) == 1 || import_error(st, "`pop_exception` takes one enter")
+        v = import_operand(st, e.args[1])
+        (v isa Value && (d = st.ir.val_def[v.id]; d > 0 && st.ir.op_kind[d] == K_JL_ENTER)) ||
+            import_error(st, "`pop_exception` names $(e.args[1]), which is not an enter")
+        return add!(b, K_JL_POP_EXCEPTION, Token(Op(st.ir.val_def[v.id])); types = (W,), flags)
+    end
     codec = get(CODECS, head, nothing)
     codec === nothing && import_error(st, "no codec for `Expr` head `$head`")
     if codec.class == OPERANDS
@@ -425,3 +433,11 @@ function import_expr!(st::Importer, b::Builder, e::Expr, @nospecialize(W), flags
     end
     return emit!(b, codec.kind, ops, Any[W]; flags)
 end
+
+# A copy for `copy_ir`: the side tables are the copy's own (the import's statement map,
+# which nothing changes, is shared).
+copy_ext(info::JuliaInfo) =
+    JuliaInfo(copy(info.argtypes), copy(info.sptypes), copy(info.meta), info.debuginfo,
+              info.valid_worlds, copy(info.lattice), copy(info.info), copy(info.stmt_type),
+              copy(info.goto), copy(info.arg_flags), copy(info.arg_loc), copy(info.unused),
+              copy(info.arg_unused), info.forgotten, info.origins)

@@ -41,6 +41,9 @@ end
 const END_GOTO = 0x01       # jump to `dest`, falling through where it is the next block
 const END_COND = 0x02       # `GotoIfNot cond, dest`; falls through to the next block
 const END_STMT = 0x03       # the statement of terminator `op` (`return`, `unreachable`, `enter`)
+const END_ENTER = 0x04      # the `EnterNode` of `try` `op`; falls through to its body
+const END_LEAVE = 0x05      # `leave` of the trys `leave` (a transfer leaves their bodies);
+                            # falls through to the next block, which makes the transfer
 
 mutable struct OutBlock
     phis::Vector{Value}         # values defined at its start
@@ -52,6 +55,7 @@ mutable struct OutBlock
     cond::Operand               # END_COND
     trampoline::Bool            # only jumps for the block before it: `op`'s location,
                                 # no flags, type or call info
+    leave::Vector{Op}           # END_LEAVE
 end
 
 # A transfer into a target, from output block `from` (0: the function's entry), with one
@@ -78,13 +82,29 @@ mutable struct Exporter
     loc::Vector{Loc}
     ranges::Vector{UnitRange{Int}}
     ssa::Dict{Value, Int}
+    opssa::Dict{Op, Int}                # the statement of an operation without results
+                                        # (`cell_set`), or the `EnterNode` of a `try`
     used::BitVector                     # per value: whether anything uses it
+    sets::Dict{Value, Vector{Op}}       # the `cell_set`s of each cell
 end
 
-Exporter(ir::IR, info::JuliaInfo) =
-    Exporter(ir, info, OutBlock[], Dict{Target, Int}(), ExportTransfer[], Set{Target}(),
-             Set{Region}(), Any[], Any[], UInt32[], Any[], Loc[], UnitRange{Int}[],
-             Dict{Value, Int}(), used_values(ir))
+function Exporter(ir::IR, info::JuliaInfo)
+    sets = Dict{Value, Vector{Op}}()
+    gets = Dict{Value, Int}()
+    walk(ir) do op
+        k = ir.op_kind[op.id]
+        if k == K_CELL_SET
+            push!(get!(Vector{Op}, sets, value(operands(ir, op)[1])), op)
+        elseif k == K_CELL_GET
+            c = value(operands(ir, op)[1])
+            (gets[c] = get(gets, c, 0) + 1) > 1 &&
+                throw(ArgumentError("cell $c is read twice: Julia IR has one phic per cell"))
+        end
+    end
+    return Exporter(ir, info, OutBlock[], Dict{Target, Int}(), ExportTransfer[], Set{Target}(),
+                    Set{Region}(), Any[], Any[], UInt32[], Any[], Loc[], UnitRange{Int}[],
+                    Dict{Value, Int}(), Dict{Op, Int}(), used_values(ir), sets)
+end
 
 # `IR_FLAG_UNUSED` where import found it and the statement's values are still unused (a
 # terminator has none to use)
@@ -95,7 +115,7 @@ const NO_TARGET = Target(0x00, 0)
 
 function new_block!(ex::Exporter, phis)
     push!(ex.blocks, OutBlock(collect(Value, phis), Op[], 0x00, NO_TARGET, NO_OP, false,
-                              ABSENT_OPERAND, false))
+                              ABSENT_OPERAND, false, Op[]))
     return length(ex.blocks)
 end
 
@@ -161,7 +181,9 @@ function layout_region!(ex::Exporter, r::Region, cur::Int)
         elseif ownsregions(k)
             cur = layout_owner!(ex, op, cur)
             cur == 0 && return          # it never completes: the rest is dead
-        else
+        elseif k != K_CELL || r != ROOT
+            # a cell is storage, which Julia keeps for the whole call: one declared
+            # where it can run again is made unassigned there
             push!(ex.blocks[cur].ops, op)
         end
     end
@@ -209,6 +231,13 @@ function layout_owner!(ex::Exporter, op::Op, cur::Int)
         for i in 2:length(live)
             layout_cfg_block!(ex, live[i], next(i), new_block!(ex, arguments(ir, live[i])))
         end
+    elseif k == K_TRY
+        # Julia's normal edge of an `EnterNode` falls through: the body starts the next block
+        @assert cur == length(ex.blocks)
+        b = ex.blocks[cur]
+        b.ends = END_ENTER
+        b.op = op
+        foreach(r -> layout_entry!(ex, r), rs)
     elseif k == K_SCF_FOR || k == K_SCF_WHILE
         throw(ArgumentError("cannot export $k to Julia IR; expand it first with `expand_loops!`"))
     else
@@ -240,7 +269,7 @@ function layout_cfg_block!(ex::Exporter, r::Region, next::Region, bi::Int)
         elseif ownsregions(k)
             cur = layout_owner!(ex, op, cur)
             cur == 0 && return
-        else
+        elseif k != K_CELL || r != ROOT
             push!(ex.blocks[cur].ops, op)
         end
     end
@@ -250,6 +279,19 @@ end
 function layout_terminator!(ex::Exporter, t::Op, cur::Int, next::Region)
     ir = ex.ir
     k = ir.op_kind[t.id]
+    if k in (K_BR, K_CONTINUE, K_BREAK, K_YIELD, K_RETURN)
+        # a transfer out of try bodies leaves them first: `leave` ends a block in Julia
+        # IR, which falls through to the one making the transfer
+        es = edges(ir, t)
+        left = isempty(es) ? Op[] : left_trys(ir, first(es))
+        if !isempty(left)
+            @assert cur == length(ex.blocks)
+            ex.blocks[cur].ends = END_LEAVE
+            ex.blocks[cur].op = t
+            append!(ex.blocks[cur].leave, left)
+            cur = new_block!(ex, Value[])
+        end
+    end
     b = ex.blocks[cur]
     if k == K_BR || k == K_CONTINUE || k == K_BREAK
         e = only(edges(ir, t))
@@ -342,12 +384,15 @@ function emit!(ex::Exporter)
             ex.ssa[v] = (n += 1)
         end
         for op in b.ops
-            ex.ssa[only(results(ir, op))] = (n += 1)
+            n += 1
+            ir.op_nres[op.id] == 0 ? (ex.opssa[op] = n) : (ex.ssa[only(results(ir, op))] = n)
         end
         if b.ends == END_STMT
             n += 1
             ir.op_kind[b.op.id] == K_JL_ENTER && (ex.ssa[only(results(ir, b.op))] = n)
-        elseif b.ends == END_COND || emits_goto(ex, bi)
+        elseif b.ends == END_ENTER
+            ex.opssa[b.op] = (n += 1)
+        elseif b.ends == END_LEAVE || b.ends == END_COND || emits_goto(ex, bi)
             n += 1
         end
     end
@@ -368,14 +413,28 @@ function emit_block!(ex::Exporter, bi::Int, b::OutBlock)
         @assert i == ex.ssa[v]
     end
     for op in b.ops
-        v = only(results(ir, op))
-        flag = ir.op_flags[op.id] & ~UNUSED_FLAG | unused_flag(ex, info.unused[op], (v,))
-        i = push_stmt!(ex, export_stmt(ex, op, ir.op_kind[op.id]), value_type(ex, v), flag,
+        res = results(ir, op)
+        T = isempty(res) ? info.stmt_type[op] :
+            ir.op_kind[op.id] == K_CELL ? Union{} : value_type(ex, only(res))
+        flag = ir.op_flags[op.id] & ~UNUSED_FLAG | unused_flag(ex, info.unused[op], res)
+        i = push_stmt!(ex, export_stmt(ex, op, ir.op_kind[op.id]), T, flag,
                        info.info[op], ir.op_loc[op.id])
-        @assert i == ex.ssa[v]
+        @assert i == (isempty(res) ? ex.opssa[op] : ex.ssa[only(res)])
     end
     op = b.op
-    if b.trampoline
+    if b.ends == END_ENTER
+        sc = operands(ir, op)
+        rs = regions(ir, op)
+        handler = length(rs) == 2 ? ex.start[entry(rs[2])] : 0
+        stmt = isempty(sc) ? Core.EnterNode(handler) :
+                             Core.EnterNode(handler, export_operand(ex, sc[1]))
+        i = push_stmt!(ex, stmt, info.stmt_type[op], ir.op_flags[op.id] & ~UNUSED_FLAG,
+                       info.info[op], ir.op_loc[op.id])
+        @assert i == ex.opssa[op]
+    elseif b.ends == END_LEAVE
+        push_stmt!(ex, Expr(:leave, Any[Core.SSAValue(ex.opssa[t]) for t in b.leave]...),
+                   Any, UInt32(0), CC.NoCallInfo(), ir.op_loc[op.id])
+    elseif b.trampoline
         push_stmt!(ex, Core.GotoNode(ex.start[b.dest]), Any, UInt32(0), CC.NoCallInfo(),
                    ir.op_loc[op.id])
     elseif b.ends == END_GOTO
@@ -420,7 +479,23 @@ end
 
 function export_stmt(ex::Exporter, op::Op, k::Kind)
     ir = ex.ir
-    if k == K_JL_PHIC
+    if k == K_JL_POP_EXCEPTION
+        h = token(only(operands(ir, op)))
+        return Expr(:pop_exception, Core.SSAValue(ir.op_kind[h.id] == K_TRY ? ex.opssa[h] :
+                                                  ex.ssa[only(results(ir, h))]))
+    elseif k == K_CELL_SET
+        os = operands(ir, op)
+        return length(os) == 1 ? Core.UpsilonNode() : Core.UpsilonNode(export_operand(ex, os[2]))
+    elseif k == K_CELL
+        return Core.UpsilonNode()
+    elseif k == K_CELL_GET
+        # the sets in code that is not exported never run
+        c = value(only(operands(ir, op)))
+        ss = sort!([ex.opssa[s] for s in get(ex.sets, c, Op[]) if haskey(ex.opssa, s)])
+        haskey(ex.ssa, c) && push!(ss, ex.ssa[c])
+        sort!(ss)
+        return Core.PhiCNode(Any[Core.SSAValue(i) for i in ss])
+    elseif k == K_JL_PHIC
         # an upsilon in code that is not exported never runs
         vals = Any[Core.SSAValue(ex.ssa[v]) for o in operands(ir, op)
                    for v in (only(results(ir, token(o))),) if haskey(ex.ssa, v)]

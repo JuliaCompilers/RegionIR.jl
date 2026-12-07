@@ -12,11 +12,12 @@ public IR, Op, Value, Region, Use, Edge, Target, Slot, Kind, Operand,
        isabsent, istoken, value, encloses, walk, next_op, prev_op, first_op, last_op,
        edges, target, source, signature, binding, incoming, transfers, Transfer, entry_successors,
        region_successors, entry_operands, produced, reentry_regions, transfer_inputs,
+       left_trys,
        register_kind!, OperandRole, RegionOwner, KindInfo, kindinfo, dialect, kindname,
        EdgeClass, TerminatorClass, @k_str, isterminator, ownsregions,
        Position, before, after, at_start, at_end_of_body, at_end,
        Builder, add!, build!, value!, result, region_builders,
-       if!, loop!, block!, cfg!, yield!, br!, condbr!, continue!, break!, return!,
+       if!, loop!, block!, cfg!, try!, cell!, cell_set!, cell_get!, Cell, yield!, br!, condbr!, continue!, break!, return!,
        unreachable!,
        verify, VerifierError, VerifierIssue, ROOT,
        uses, users, nuses, has_useindex, drop_useindex!, token_uses,
@@ -52,6 +53,7 @@ include("dialects/scf.jl")
 include("structurize/cfg.jl")
 include("structurize/exits.jl")
 include("structurize/multiplex.jl")
+include("structurize/exceptions.jl")
 include("structurize/normalize.jl")
 include("structurize/single.jl")
 include("structurize/profiles.jl")
@@ -64,6 +66,7 @@ include("julia/dialect.jl")
 include("julia/import.jl")
 include("julia/facts.jl")
 include("julia/export.jl")
+include("julia/exceptions.jl")
 include("julia/expand.jl")
 include("julia/promote.jl")
 include("julia/queries.jl")

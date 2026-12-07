@@ -35,7 +35,7 @@ function register_head!(head::Symbol, class::CodecClass; name::Symbol = head)
 end
 
 for head in (:call, :new, :splatnew, :foreigncall, :isdefined, :copyast,
-             :throw_undef_if_not, :cfunction, :pop_exception, :leave,
+             :throw_undef_if_not, :cfunction, :leave,
              :gc_preserve_begin, :gc_preserve_end, :new_opaque_closure)
     register_head!(head, OPERANDS)
 end
@@ -50,7 +50,6 @@ end
 
 const K_JL_CALL = Kind(:julia, :call)
 const K_JL_LEAVE = Kind(:julia, :leave)
-const K_JL_POP_EXCEPTION = Kind(:julia, :pop_exception)
 const K_JL_THE_EXCEPTION = Kind(:julia, :the_exception)
 const K_JL_GC_PRESERVE_BEGIN = Kind(:julia, :gc_preserve_begin)
 
@@ -79,6 +78,135 @@ const K_JL_PHIC = register_kind!(:julia, :phic;
                                  operands = [OperandRole(:upsilons; variadic = true,
                                                          token = true)],
                                  results = 1)
+# `pop_exception`: restores the exception stack to its depth when a handler was
+# installed, naming by token the `enter` that installed it or, in structured form, the
+# `try`. Julia saves that depth only for a handler, and the saved depth must be
+# available where the pop runs: in `:cfg` form the enter's block dominates the pop's;
+# in structured form the pop is inside the try's handler or after the try. That depends
+# on where other operations are, so `verify` asks it of the layer (`layer_problems`),
+# not of the kind.
+function pop_problems(ir::IR, op::Op)
+    os = operands(ir, op)
+    length(os) == 1 && istoken(os[1]) || return ["it names no enter or try"]
+    t = token(os[1])
+    isalive(ir, t) || return String[]       # the structural verifier reports it
+    k = ir.op_kind[t.id]
+    if k == K_JL_ENTER
+        ir.op_nedges[t.id] == 2 || return ["it names an enter without a handler"]
+        E = ir.op_parent[t.id]
+        cfg = owner(ir, E)
+        P = block_of(ir, op, cfg)
+        P === nothing && return ["it is not in the cfg of the enter it names"]
+        P != E && block_dominates(ir, cfg, E, P) && return String[]
+        return ["the enter it names does not dominate it"]
+    elseif k == K_TRY
+        length(regions(ir, t)) == 2 || return ["it names a try without a handler"]
+        pops_after(ir, t, op) && return String[]
+        return ["it is neither in the handler of the try it names nor after it"]
+    end
+    return ["it names $k, not an enter or try"]
+end
+
+# The block of `cfg` that `op` is in, possibly nested; `nothing` if it is not in one.
+function block_of(ir::IR, op::Op, cfg::Union{Op, Nothing})
+    cfg === nothing && return nothing
+    r = ir.op_parent[op.id]
+    while true
+        o = owner(ir, r)
+        o === nothing && return nothing
+        o == cfg && return r
+        r = ir.op_parent[o.id]
+    end
+end
+
+function block_dominates(ir::IR, cfg::Op, a::Region, b::Region)
+    idom = get!(() -> cfg_dominators(ir, cfg), ir.domcache, cfg)
+    haskey(idom, b) || return true          # dead code
+    while true
+        a == b && return true
+        p = idom[b]
+        p == b && return false
+        b = p
+    end
+end
+
+# Whether `op` is inside the handler of `t`, or runs only after `t` ran: `t` comes
+# first in the innermost region that holds both, and from `t` out to there, each region
+# it is in is left only after `t` (nothing before it leaves the region, `continue` back
+# into it aside) and completes its owner only through that region (the owner does not
+# complete on entry, and its other regions do not complete it). That is dominance in
+# the exported code.
+function pops_after(ir::IR, t::Op, op::Op)
+    h = regions(ir, t)[2]
+    encloses(ir, h, ir.op_parent[op.id]) && return true
+    x = t
+    r = ir.op_parent[t.id]
+    while !encloses(ir, r, ir.op_parent[op.id])
+        before_leaves(ir, r, x) && return false
+        o = owner(ir, r)
+        o === nothing && return false
+        completes_only_through(ir, o, r) || return false
+        x = o
+        r = ir.op_parent[o.id]
+    end
+    a = op
+    while ir.op_parent[a.id] != r
+        a = owner(ir, ir.op_parent[a.id])
+    end
+    return a != x && order(ir, x) < order(ir, a)
+end
+
+# Whether `o` completes only after its region `r` ran.
+function completes_only_through(ir::IR, o::Op, r::Region)
+    ir.op_kind[o.id] == K_CFG && return false
+    completion(o) in entry_successors(ir, o) && return false
+    for r2 in regions(ir, o)
+        r2 == r && continue
+        completes = false
+        t2 = terminator(ir, r2)
+        t2 !== nothing && !isexplicit(ir, t2) && completion(o) in region_successors(ir, o, r2) &&
+            (completes = true)
+        walk(ir, r2) do z
+            isterminator(ir.op_kind[z.id]) && isexplicit(ir, z) &&
+                any(e -> target(ir, e) == completion(o), edges(ir, z)) && (completes = true)
+        end
+        completes && return false
+    end
+    return true
+end
+
+# Whether an operation before `x` in region `r` can leave `r`.
+function before_leaves(ir::IR, r::Region, x::Op)
+    for y in ops(ir, r)
+        y == x && return false
+        leaves_region(ir, r, y) && return true
+    end
+    return false
+end
+
+# Whether `y`, in region `r`, or a terminator inside it transfers out of `r`, other than
+# by a `continue` into `r`.
+function leaves_region(ir::IR, r::Region, y::Op)
+    out = false
+    function check(z)
+        isterminator(ir.op_kind[z.id]) && isexplicit(ir, z) || return
+        for e in edges(ir, z)
+            tg = target(ir, e)
+            inside = isentry(tg) ? encloses(ir, r, entry_region(tg)) :
+                     iscompletion(tg) ? encloses(ir, r, ir.op_parent[completed_op(tg).id]) :
+                     false
+            inside || (out = true)
+        end
+    end
+    check(y)
+    foreach(sub -> walk(check, ir, sub), regions(ir, y))
+    return out
+end
+
+const K_JL_POP_EXCEPTION = register_kind!(:julia, :pop_exception;
+    operands = [OperandRole(:handler; token = true)], results = 1)
+HEAD_OF[K_JL_POP_EXCEPTION] = :pop_exception
+
 # `enter`: installs a handler and continues to its normal successor; the optional second
 # edge is the handler, absent for an `enter` that only sets a scope. Its result is the
 # token `leave` and `pop_exception` name.

@@ -14,6 +14,9 @@
 #   shape): the edges into the continuation, through one multiplexer;
 # - a loop header with two or more entry edges: those, through a pre-header.
 #
+# With exception handling, every try first gets a continuation of its own
+# (`exceptions.jl`); the rounds then treat a loop around a try as holding all of it, and
+# an edge out of a protected body as a `break` to its try rather than a continuation.
 # Afterwards, block arguments that every incoming edge leaves absent and nothing uses
 # are dropped (a multiplexer leaves them).
 
@@ -29,10 +32,11 @@ struct BlockGraph
     rpo::Vector{Int}                    # position in reverse postorder, 0 if unreachable
     idom::Vector{Int}                   # the entry is its own; 0 if unreachable
     children::Vector{Vector{Int}}       # in the dominator tree, by block number
-    loops::Dict{Int, Set{Int}}          # header => natural loop
+    loops::Dict{Int, Set{Int}}          # header => natural loop, grown by the trys in it
+    eh::Union{Nothing, EHGraph}         # the handlers, if `cfg` has any
 end
 
-function BlockGraph(ir::IR, cfg::Op)
+function BlockGraph(ir::IR, cfg::Op, H::Union{Nothing, Handlers} = nothing)
     blocks = collect(regions(ir, cfg))
     n = length(blocks)
     index = Dict(r => i for (i, r) in enumerate(blocks))
@@ -86,11 +90,10 @@ function BlockGraph(ir::IR, cfg::Op)
     for b in 1:n
         b != 1 && idom[b] != 0 && push!(children[idom[b]], b)
     end
-    g = BlockGraph(cfg, blocks, index, succs, edges_, preds, rpo, idom, children,
-                   Dict{Int, Set{Int}}())
+    loops = Dict{Int, Set{Int}}()
     for src in 1:n, h in succs[src]
-        dominates(g, h, src) || continue
-        body = get!(Set{Int}, g.loops, h)
+        dominates(idom, h, src) || continue
+        body = get!(Set{Int}, loops, h)
         push!(body, h)
         work = [src]
         while !isempty(work)
@@ -100,7 +103,8 @@ function BlockGraph(ir::IR, cfg::Op)
             append!(work, preds[b])
         end
     end
-    return g
+    eh = H === nothing ? nothing : eh_graph(ir, H, blocks, index, succs, preds, children, idom, loops)
+    return BlockGraph(cfg, blocks, index, succs, edges_, preds, rpo, idom, children, loops, eh)
 end
 
 function intersect_rpo(idom, rpo, a, b)
@@ -112,12 +116,13 @@ function intersect_rpo(idom, rpo, a, b)
 end
 
 """Whether block `a` dominates block `b`."""
-function dominates(g::BlockGraph, a::Int, b::Int)
-    g.idom[b] == 0 && return false
+dominates(g::BlockGraph, a::Int, b::Int) = dominates(g.idom, a, b)
+function dominates(idom::Vector{Int}, a::Int, b::Int)
+    idom[b] == 0 && return false
     while true
         a == b && return true
         b == 1 && return false
-        b = g.idom[b]
+        b = idom[b]
     end
 end
 
@@ -155,8 +160,8 @@ end
 
 # The continuation of a conditional branch from `x`: the distinct targets, in order, of
 # the edges that leave `x` and its arms, other than loop boundaries (a back edge, an
-# edge to the header of `loop` or out of it), with the set of blocks left
-# (`x` and the arms).
+# edge to the header of `loop` or out of it) and exits of a protected body around `x`,
+# with the set of blocks left (`x` and the arms).
 function branch_continuation(g::BlockGraph, x::Int, then_b, else_b,
                              loop::Union{Nothing, Tuple{Int, Set{Int}}})
     notcont = Set{Int}((x,))
@@ -166,6 +171,7 @@ function branch_continuation(g::BlockGraph, x::Int, then_b, else_b,
         s in notcont && continue
         loop !== nothing && (s == loop[1] || !(s in loop[2])) && continue
         dominates(g, s, b) && continue
+        leaves_body(g, x, s) && continue
         s in entries || push!(entries, s)
     end
     return entries, notcont
@@ -396,7 +402,8 @@ function find_continuation(ir::IR, g::BlockGraph, start::Int)
     for x in @view order[k:end]
         t = terminator(ir, g.blocks[x])
         (t !== nothing && ir.op_kind[t.id] == K_CONDBR && length(g.succs[x]) == 2) || continue
-        then_b, else_b = branch_arms(g, g.succs[x][1], g.succs[x][2], all_blocks)
+        then_b, else_b = branch_arms(g, g.succs[x][1], g.succs[x][2],
+                                     g.eh === nothing ? all_blocks : arm_region(g, x))
         loop = innermost_loop(g, x)
         entries, notcont = branch_continuation(g, x, then_b, else_b, loop)
         length(entries) > 1 || continue
@@ -434,14 +441,18 @@ end
 Edit the blocks of `cfg` until the single-exit lift can structure them (see the top of
 `normalize.jl`). Returns the number of multiplexers made.
 """
-function normalize_single_exit!(ir::IR, cfg::Op)
+function normalize_single_exit!(ir::IR, cfg::Op, H::Union{Nothing, Handlers} = nothing)
     n = make_reducible!(ir, cfg)
     localize_uncarriable!(ir, cfg)
+    if H !== nothing
+        split_removals!(ir, cfg, H)
+        n += normalize_trys!(ir, cfg, H)
+    end
     cursor = first(regions(ir, cfg))
     rounds = 0
     budget = 8 * (length(regions(ir, cfg)) + 16)
     while true
-        g = BlockGraph(ir, cfg)
+        g = BlockGraph(ir, cfg, H)
         (rounds += 1) > budget && error("normalize_single_exit! does not converge")
         normalize_one_latch!(ir, g) && (n += 1; cursor = first(regions(ir, cfg)); continue)
         found = find_continuation(ir, g, get(g.index, cursor, 1))

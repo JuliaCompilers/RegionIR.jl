@@ -32,9 +32,11 @@
 #
 # The corpus is the three parser functions of PLAN.md section 1, the fixtures of
 # `shapes.jl`, and a sweep of every method in a few Base modules that infers with concrete
-# argument types (each signature once). Functions with exception handling are counted but
-# not lifted. Counts depend on the Julia version: PLAN.md section 1 was measured on 1.13.4
-# with IRStructurizer 0.8.1.
+# argument types (each signature once). The functions with exception handling are
+# reported in a table of their own (IRStructurizer with `exceptions=:structured`), so
+# that the main table stays comparable with the measurements before exception handling
+# was lifted. Counts depend on the Julia version: PLAN.md section 1 was measured on
+# 1.13.4 with IRStructurizer 0.8.1.
 
 using Core: PhiNode
 
@@ -64,8 +66,10 @@ const COLUMNS = (:ops, :extracts, :exit_values, :absent, :discrim, :loops, :whil
 
 import IRStructurizer as Old
 
-old_run(ir) = Old.StructuredIRCode(ir; validate=false, promote=false)
-old_promote_run(ir) = Old.StructuredIRCode(ir; validate=false, promote=true)
+old_run(ir) = Old.StructuredIRCode(ir; validate=false, promote=false,
+                                   exceptions = has_eh(ir) ? :structured : :error)
+old_promote_run(ir) = Old.StructuredIRCode(ir; validate=false, promote=true,
+                                           exceptions = has_eh(ir) ? :structured : :error)
 
 function old_count(sci)
     cf = Set{Int}()     # SSA ids of control-flow operations, whose results are tuples
@@ -253,11 +257,18 @@ end
 
 function report_sweep(lifts)
     cases = sweep_cases()
-    eh = count(c -> has_eh(c[2]), cases)
+    eh = filter(c -> has_eh(c[2]), cases)
     noneh = filter(c -> !has_eh(c[2]), cases)
     println("## Sweep of ", join(string.(SWEEP_MODULES), ", "), "\n")
-    println("$(length(cases)) distinct signatures; $eh with exception handling skipped. ",
+    println("$(length(cases)) distinct signatures, $(length(eh)) with exception handling. ",
             "Each row sums over the methods that lift succeeded on.\n")
+    println("### Without exception handling\n")
+    sweep_table(lifts, noneh)
+    println("### With exception handling\n")
+    sweep_table(lifts, eh)
+end
+
+function sweep_table(lifts, cases)
     hdr = ["lift", "lifted", "failed", "IRCode stmts", "phi edges", string.(COLUMNS)..., "s"]
     println("| ", join(hdr, " | "), " |")
     println("|", join(["---"; fill("---:", length(hdr) - 1)], "|"), "|")
@@ -269,7 +280,7 @@ function report_sweep(lifts)
         has_prov = false
         lifted = failed = stmts = edges = 0
         t = 0.0
-        for (_, ir) in noneh
+        for (_, ir) in cases
             local r, dt
             try
                 run(ir)                     # compile once, then time

@@ -255,7 +255,7 @@ end
                          se_ops(single, K_RETURN)))
 end
 
-@testset "exception handling stays an island" begin
+@testset "exception handling becomes a try" begin
     function h(x)
         try
             x > 0 && error("no")
@@ -265,10 +265,12 @@ end
         end
     end
     code, _ = only(Base.code_ircode(h, Tuple{Int}))
-    err = try structurize(code; profile = :single_exit); nothing catch e; e end
-    @test err isa LiftError && err.reason === :exceptions
-    ir = structurize(code; profile = :single_exit, islands = :allow)
-    @test kind(ir, first(ops(ir, ROOT))) == K_CFG
+    for islands in (:forbid, :allow)
+        ir = structurize(code; profile = :single_exit, islands)
+        @test count(op -> kind(ir, op) == RegionIR.K_TRY, all_ops(ir)) == 1
+        @test rt_lower(CC.IRCode(ir))(1) == 2
+        @test rt_lower(CC.IRCode(ir))(0) == 1
+    end
 end
 
 end

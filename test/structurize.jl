@@ -606,8 +606,10 @@ end
         end
     end
     @test checked[:exits] > 100 && checked[:single_exit] > 100
-    # every kind of owner, the promoted loops and the islands of exception handling
-    @test issubset([K_CFG, K_IF, K_LOOP, K_BLOCK, RegionIR.K_SCF_FOR, RegionIR.K_SCF_WHILE], kinds)
+    # every kind of owner: the promoted loops, the trys of exception handling (lifted
+    # under :single_exit) and its islands (under :exits)
+    @test issubset([K_CFG, K_IF, K_LOOP, K_BLOCK, RegionIR.K_TRY, RegionIR.K_SCF_FOR,
+                    RegionIR.K_SCF_WHILE], kinds)
 end
 
 end

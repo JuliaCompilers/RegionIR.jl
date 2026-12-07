@@ -59,6 +59,11 @@ function verify(ir::IR; profile::Union{Nothing, Symbol} = nothing, islands::Symb
     v = Verifier(ir, VerifierIssue[], Dict{Op, Dict{Region, Region}}())
     verify_region!(v, ROOT)
     verify_payloads!(v)
+    if isempty(v.issues)
+        for (op, msg) in layer_problems(ir.ext, ir)
+            issue!(v, op, msg)
+        end
+    end
     # (the profile's predicates assume well-formed IR)
     profile === nothing || !isempty(v.issues) || verify_profile!(v, profile, islands)
     throw && !isempty(v.issues) && Base.throw(VerifierError(v.issues, ir))
@@ -66,6 +71,16 @@ function verify(ir::IR; profile::Union{Nothing, Symbol} = nothing, islands::Symb
 end
 
 issue!(v::Verifier, op::Op, msg) = (push!(v.issues, VerifierIssue(op, msg)); nothing)
+
+"""
+    layer_problems(ext, ir) -> Vector{Pair{Op, String}}
+
+Asked by [`verify`](@ref), of the layer whose data `ir.ext` is, once the IR is well formed:
+what is wrong with it by the layer's own rules that a kind check cannot see, because it
+depends on other operations than the one checked (see [`register_kind!`](@ref)). Edits do
+not ask; `verify` does. The core has no rules of its own here.
+"""
+layer_problems(@nospecialize(ext), ir::IR) = Pair{Op, String}[]
 
 # A literal is checked for handles when it is first used; only one that reaches a
 # mutable object can have come to hold one since.
@@ -237,6 +252,15 @@ function verify_use!(v::Verifier, user::Op, i::Integer, val::Value)
         # an edge argument carrying the terminator's own result
     elseif !visible(v, val, user)
         issue!(v, user, "operand $i uses $val, which is not visible here")
+    else
+        # a cell's handle stands for storage, not for a value: it is the cell of a
+        # cell_set or cell_get, which take nothing else there
+        cell = (d = ir.val_def[val.id]; d > 0 && ir.op_kind[d] == K_CELL)
+        access = i == 1 && ir.op_kind[user.id] in (K_CELL_SET, K_CELL_GET)
+        cell && !access &&
+            issue!(v, user, "operand $i uses the handle $val of a cell other than as the " *
+                            "cell of a cell_set or cell_get")
+        !cell && access && issue!(v, user, "its cell $val is not a cell's handle")
     end
 end
 

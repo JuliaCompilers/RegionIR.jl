@@ -19,6 +19,12 @@
 #   exit edge becomes a `break`. The loop's results are the values defined in it that
 #   are used after it, which every exit dominates (the latch made them its arguments if
 #   the loop had several exits), and the uses after the loop read the results.
+# - a block whose terminator installs a handler becomes a `try` (see `exceptions.jl`):
+#   its body is the walk of the protected body's blocks, its handler that of the
+#   handler region's, and its results the arguments of its continuation, where the walk
+#   goes on. An edge into the continuation from the protected body is a `yield` to the
+#   try, or a `break` to it from an `if` arm or an inner try's handler; the handler
+#   region ends where it reaches the continuation, as an `if` arm does.
 #
 # A block with one predecessor edge has its arguments replaced by that edge's values
 # where the layer allows it (`aliasable`), else defined by a `block` that yields them,
@@ -37,12 +43,20 @@ struct LoopFrame
     escapes::Vector{Value}
 end
 
+# A try being built: its op, its continuation K (0 if none) and protected body R.
+struct TryFrame
+    op::Op
+    cont::Int
+    body::Set{Int}
+end
+
 mutable struct SingleLift
     ir::IR
     g::BlockGraph
     subst::Dict{Value, Operand}
     wrap::Op
     frames::Vector{LoopFrame}       # the loops being built, outermost first
+    trys::Vector{TryFrame}          # the trys being built, outermost first
     stats::LiftStats
 end
 
@@ -57,7 +71,7 @@ function lift_single!(ir::IR, cfg::Op)
     checkop(ir, cfg)
     check_idle(ir)
     ir.op_kind[cfg.id] == K_CFG || throw(ArgumentError("$cfg is not a cfg operation"))
-    check_terminators(ir, CFGAnalysis(ir, cfg))
+    check_terminators(ir, CFGAnalysis(ir, cfg); handlers = true)
     for r in regions(ir, cfg), op in ops(ir, r)
         ownsregions(ir.op_kind[op.id]) &&
             throw(LiftError(ir, :unsupported, "the single-exit lift takes flat blocks only", op))
@@ -78,9 +92,10 @@ function lift_single!(ir::IR, cfg::Op)
     stats = LiftStats()
     ir.sealing += 1
     try
-        stats.muxes = normalize_single_exit!(ir, cfg)
-        g = BlockGraph(ir, cfg)
-        S = SingleLift(ir, g, Dict{Value, Operand}(), NO_OP, LoopFrame[], stats)
+        H = take_handlers!(ir, cfg)
+        stats.muxes = normalize_single_exit!(ir, cfg, H)
+        g = BlockGraph(ir, cfg, H)
+        S = SingleLift(ir, g, Dict{Value, Operand}(), NO_OP, LoopFrame[], TryFrame[], stats)
         completes = !isempty(results(ir, cfg)) ||
                     any(r -> ir.op_kind[terminator(ir, r).id] == K_YIELD, g.blocks)
         b = Builder(ir, before(cfg); loc = ir.op_loc[cfg.id])
@@ -150,7 +165,11 @@ function region!(S::SingleLift, entry::Int, blocks::Set{Int}, b::Builder,
         move_body!(ir, r, b)
         t = terminator(ir, r)
         k = ir.op_kind[t.id]
-        if k == K_BR
+        if g.eh !== nothing && haskey(g.eh.tries, current)
+            next = emit_try!(S, current, b)
+            (next === nothing || !(next in blocks)) && return last
+            current = next
+        elseif k == K_BR
             current = advance!(S, current, only(g.succs[current]), blocks, b, loop)
         elseif k == K_CONDBR
             next = emit_branch!(S, current, blocks, merge, loop, b)
@@ -177,6 +196,13 @@ end
 function advance!(S::SingleLift, src::Int, dst::Int, blocks::Set{Int}, b::Builder,
                   loop::Union{Nothing, LoopFrame})
     ir, g = S.ir, S.g
+    # an exit of a protected body completes its try
+    if !isempty(S.trys) && (f = S.trys[end]; dst == f.cont && src in f.body)
+        e = first(edges_between(g, src, dst))
+        args = collect(arguments(ir, e))
+        transfer_to!(S, b, f.op, args, ir.op_loc[e.op.id], ir.op_flags[e.op.id])
+        return nothing
+    end
     if loop !== nothing
         if dst == loop.header
             e = only(edges_between(g, src, dst))
@@ -420,3 +446,57 @@ end
 # `if` whose arms both leave, a loop without an exit), with `unreachable`.
 end_region!(ir::IR, r::Region, b::Builder) =
     terminator(ir, r) === nothing && unreachable!(b)
+
+## trys
+
+# `yield` to `op` where `b` is in one of its regions, otherwise `break`.
+function transfer_to!(S::SingleLift, b::Builder, op::Op, args, loc, flags)
+    ir = S.ir
+    r, _, _ = resolve(ir, b.pos)
+    if ir.reg_owner[r.id] == op
+        add!(b, K_YIELD, args...; loc, flags)
+    else
+        add!(b, K_BREAK; edges = ((completion(op), args),), loc, flags)
+    end
+    count_args!(S, args)
+end
+
+# Lift the try whose handler block `x`'s terminator installs, at `b`: its body is the
+# blocks of its protected body, its handler those of its handler region, its results
+# the arguments of its continuation, which the walk goes on with (returned; `nothing`
+# if it has none).
+function emit_try!(S::SingleLift, x::Int, b::Builder)
+    ir, g = S.ir, S.g
+    ti = g.eh.tries[x]
+    E = ti.enter
+    K = ti.cont
+    kargs = K == 0 ? Value[] : collect(arguments(ir, g.blocks[K]))
+    loc, flags = ir.op_loc[E.id], ir.op_flags[E.id]
+    op = add!(b, K_TRY, operands(ir, E)...; types = Any[type(ir, v) for v in kargs],
+              regions = ti.handler == 0 ? 1 : 2, loc, flags)
+    S.stats.trys += 1
+    adopt_handler!(ir.ext, ir, E, op)
+    retoken!(ir, g.eh.handlers, E, op)
+    rs = regions(ir, op)
+    push!(S.trys, TryFrame(op, K, ti.R))
+    bb = Builder(ir, at_end(rs[1]); loc)
+    region!(S, ti.body, ti.R, bb, nothing, nothing)
+    end_region!(ir, rs[1], bb)
+    pop!(S.trys)
+    if ti.handler != 0
+        hb = Builder(ir, at_end(rs[2]); loc)
+        merge = K == 0 ? nothing : MergeInfo(K, kargs)
+        last = region!(S, ti.handler, ti.H, hb, merge, nothing)
+        if terminator(ir, rs[2]) === nothing && K != 0 && K in g.succs[last]
+            args = collect(arguments(ir, first(edges_between(g, last, K))))
+            add!(hb, K_YIELD, args...)
+            count_args!(S, args)
+        end
+        end_region!(ir, rs[2], hb)
+    end
+    K == 0 && return nothing
+    # the try's results stand for K's arguments, which every edge into K bound
+    adopt_results!(ir, op, kargs)
+    ir.reg_args[g.blocks[K].id] = Value[]
+    return K
+end

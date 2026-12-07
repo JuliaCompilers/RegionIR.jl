@@ -2,11 +2,11 @@
 # each boundary with a fixture that passes and one that does not, checked against
 # IRStructurizer 0.8's `validate_terminators` where its IR can express the shape. That
 # validator does not check every rule; where it accepts what the profile refuses, the
-# row records the gap. The rows for `try` come with structured exceptions (task 6).
+# row records the gap.
 
 using RegionIR: IR, ROOT, Builder, Literal, arguments, regions, results, verify, add!,
-                if!, loop!, block!, cfg!, yield!, break!, continue!, return!, unreachable!,
-                K_IF, K_LOOP
+                if!, loop!, block!, cfg!, try!, yield!, break!, continue!, return!,
+                unreachable!, K_IF, K_LOOP
 import IRStructurizer as Old
 
 # Build `ir` through `f(b, c)` (the root's builder and its `Bool` argument), unchecked:
@@ -40,6 +40,10 @@ lblock(term, stmts...) = (b = Old.Block(); for (i, s) in enumerate(stmts); push!
                           b.terminator = term; b)
 lif(t, e) = Old.IfOp(Core.Argument(2), t, e)
 lloop(body) = Old.LoopOp(body, Old.IRValue[])
+ltry(body, handler) = Old.TryOp(body, handler)
+lyield() = lblock(Old.YieldOp())
+# a try with an empty handler around `f(body, t)`, which fills the body
+tried(f, b) = try!(b) do body, h, t; f(body, t); yield!(h); end
 
 # (description, the fixture, whether the profile accepts it, the legacy shape or
 # `nothing` if 0.8 cannot express it, 0.8's verdict)
@@ -108,6 +112,90 @@ const PROFILE_TABLE = Any[
                         unreachable!(ob)
                     end; unreachable!(b)),
      true, lblock(nothing, lloop(lblock(nothing, lloop(lblock(Old.ContinueOp()))))), true),
+    # trys
+    ("yield from a try's body and handler",
+     (b, c, ir) -> (tried((body, t) -> yield!(body), b); return!(b, Literal(0))),
+     true, lblock(Core.ReturnNode(0), ltry(lyield(), lyield())), true),
+    ("break to a try from its body, through an if arm",
+     (b, c, ir) -> (tried(b) do body, t
+                        if!(body, c) do th, el, _; break!(th, t); yield!(el); end
+                        yield!(body)
+                    end; return!(b, Literal(0))),
+     true, lblock(Core.ReturnNode(0), ltry(lblock(Old.YieldOp(), lif(lblock(Old.LeaveOp()), lyield())),
+                                           lyield())), true),
+    ("break to a try from the handler of a try inside it",
+     (b, c, ir) -> (tried(b) do body, outer
+                        try!(body) do ib, ih, _; yield!(ib); break!(ih, outer); end
+                        yield!(body)
+                    end; return!(b, Literal(0))),
+     true, lblock(Core.ReturnNode(0), ltry(lblock(Old.YieldOp(), ltry(lyield(), lblock(Old.LeaveOp()))),
+                                           lyield())), true),
+    ("break to a try from the body of a try inside it",
+     (b, c, ir) -> (tried(b) do body, outer
+                        try!(body) do ib, ih, _; break!(ib, outer); yield!(ih); end
+                        yield!(body)
+                    end; return!(b, Literal(0))),
+     false, nothing, nothing),
+    ("break to a try from its own handler",
+     (b, c, ir) -> (try!(b) do body, h, t; yield!(body); break!(h, t); end; return!(b, Literal(0))),
+     false, lblock(Core.ReturnNode(0), ltry(lyield(), lblock(Old.LeaveOp()))), false),
+    ("break to a try across a loop",
+     (b, c, ir) -> (tried(b) do body, t
+                        loop!(body) do lb, _, _; break!(lb, t); end
+                        unreachable!(body)
+                    end; return!(b, Literal(0))),
+     false, lblock(Core.ReturnNode(0), ltry(lblock(nothing, lloop(lblock(Old.LeaveOp()))), lyield())),
+     false),
+    ("break to a loop out of a try's body",
+     (b, c, ir) -> (loop!(b) do lb, _, lp
+                        tried((body, t) -> break!(body, lp), lb)
+                        continue!(lb, lp)
+                    end; return!(b, Literal(0))),
+     false, lblock(Core.ReturnNode(0), lloop(lblock(Old.ContinueOp(), ltry(lblock(Old.BreakOp()), lyield())))),
+     false),
+    ("continue a loop out of a try's handler",
+     (b, c, ir) -> (loop!(b) do lb, _, lp
+                        try!(lb) do body, h, _; yield!(body); continue!(h, lp); end
+                        break!(lb, lp)
+                    end; return!(b, Literal(0))),
+     false, lblock(Core.ReturnNode(0), lloop(lblock(Old.BreakOp(), ltry(lyield(), lblock(Old.ContinueOp()))))),
+     false),
+    ("a loop inside a try's body, broken out of",
+     (b, c, ir) -> (tried(b) do body, t
+                        loop!(body) do lb, _, lp; break!(lb, lp); end
+                        yield!(body)
+                    end; return!(b, Literal(0))),
+     true, lblock(Core.ReturnNode(0), ltry(lblock(Old.YieldOp(), lloop(lblock(Old.BreakOp()))), lyield())),
+     true),
+    ("return in a try's body",
+     (b, c, ir) -> (tried((body, t) -> return!(body, Literal(1)), b); return!(b, Literal(0))),
+     false, lblock(Core.ReturnNode(0), ltry(lblock(Core.ReturnNode(1)), lyield())), false),
+    ("return in a try's handler outside any loop",
+     (b, c, ir) -> (try!(b) do body, h, _; yield!(body); return!(h, Literal(1)); end;
+                    return!(b, Literal(0))),
+     true, lblock(Core.ReturnNode(0), ltry(lyield(), lblock(Core.ReturnNode(1)))), true),
+    ("return in a try's handler inside a loop",
+     (b, c, ir) -> (loop!(b) do lb, _, lp
+                        try!(lb) do body, h, _; yield!(body); return!(h, Literal(1)); end
+                        continue!(lb, lp)
+                    end; unreachable!(b)),
+     false, lblock(nothing, lloop(lblock(Old.ContinueOp(), ltry(lyield(), lblock(Core.ReturnNode(1)))))),
+     true),
+    ("unreachable in a try's body inside a loop",
+     (b, c, ir) -> (loop!(b) do lb, _, lp
+                        try!(lb) do body, h, _; unreachable!(body); yield!(h); end
+                        continue!(lb, lp)
+                    end; unreachable!(b)),
+     true, lblock(nothing, lloop(lblock(Old.ContinueOp(), ltry(lblock(Core.ReturnNode()), lyield())))),
+     true),
+    ("unreachable after a try that never completes, in a loop",
+     (b, c, ir) -> (loop!(b) do lb, _, lp
+                        try!(lb) do body, h, _; unreachable!(body); unreachable!(h); end
+                        unreachable!(lb)
+                    end; unreachable!(b)),
+     true, lblock(nothing, lloop(lblock(Core.ReturnNode(), ltry(lblock(Core.ReturnNode()),
+                                                                  lblock(Core.ReturnNode()))))),
+     true),
 ]
 
 @testset "single-exit profile" begin
@@ -122,7 +210,8 @@ const PROFILE_TABLE = Any[
     # IRStructurizer 0.8's validator does not check where a return goes, nor where a
     # break out of an if leads
     @test sort(gaps) == sort(["break out of an if outside any loop", "return in a loop's body",
-                              "return in an if arm inside a loop", "unreachable in a loop's body"])
+                              "return in an if arm inside a loop", "unreachable in a loop's body",
+                              "return in a try's handler inside a loop"])
 
     # an unstructured island only where islands are allowed
     ir = profile_fixture() do b, c, ir

@@ -1,44 +1,71 @@
 #=============================================================================
- JuliaLowering.jl's try/catch shapes as round-trip tests, lifted with
- `exceptions=:structured`.
+ JuliaLowering.jl's try/catch shapes as round-trip tests (ported from IRStructurizer's
+ test/julialowering_exceptions.jl, whose shapes come from JuliaLowering.jl's tests).
 
- Like test/julialowering_cases.jl, whose helpers (`jl_f`, `jl_log`, ...) these
- cases use, with the round-trip harness of test/setup.jl. They cover every
- try/catch/else/finally combination in tail, value and statement position, returns
- out of nested trys and catches, `@goto` out of trys and catches, and trys in loops,
- comprehensions and closures. Cases marked `(added)`: irreducible loops built from
- `@goto` with trys inside, around and entering them, returns from catches two and
- three deep, finally with every exit kind, ScopedValues, and bodies that never
+ They cover every try/catch/else/finally combination in tail, value and statement
+ position, returns out of nested trys and catches, `@goto` out of trys and catches, and
+ trys in loops, comprehensions and closures. Cases marked `(added)`: irreducible loops
+ built from `@goto` with trys inside, around and entering them, returns from catches
+ two and three deep, finally with every exit kind, ScopedValues, and bodies that never
  complete.
 
- `jl_eh_check` checks the structured IR (at least one `EnterNode` in the input, one
- `TryOp` per `EnterNode`, and no `EnterNode`, `:leave` or `PhiCNode` left), then
- round-trips it as `jl_check` does, including the exception-stack depth after each
- call. Every case runs with and without loop promotion, with `Any` arguments, and
- with the optimizer stopped after its first and second compaction.
+ `jl_eh_check` lifts each case to `:single_exit` and checks it (at least one handler in
+ the input, one `try` per handler, nothing of Julia's form left), then takes it through
+ every backend of test/setup.jl and runs it on every input, directly and from inside a
+ catch: the result, the exceptions a throw leaves on the stack, the `jl_log` side
+ effects and the exception-stack depth must match the direct call. Every case also runs
+ with `Any` arguments, and with the optimizer stopped after its first and second
+ compaction.
 =============================================================================#
 
-"""Lift `f` with `exceptions=:structured`, check the structured IR, and round-trip it
-(`rt_compare`). The input IR must hold at least `min_enters` `EnterNode`s. Returns the
-problems found."""
-function jl_eh_check(f, inputs; promote=true, argtypes=Tuple{map(typeof, first(inputs))...},
-                     optimize_until=nothing, min_enters=1)
+using Base.ScopedValues
+using Base: code_ircode
+
+const JL_LOG = Any[]
+@noinline jl_log(@nospecialize(x)) = (push!(JL_LOG, x); nothing)
+"""Throw `e`, logging it first, so a log also records the throws that are caught."""
+@noinline jl_throw(@nospecialize(e)) = (push!(JL_LOG, (:throw, rt_payload(e))); throw(e))
+@noinline jl_f(x::Int) = x > 10 ? jl_throw(ErrorException("f: $x")) : x + 1
+@noinline jl_g(x::Int) = x < 0 ? jl_throw(DomainError(x)) : 2x
+jl_error(msg) = jl_throw(ErrorException(msg))
+const JL_SV = ScopedValue(1)
+const JL_SV2 = ScopedValue(10)
+@noinline jl_readsv() = JL_SV[]
+@noinline jl_readsv2() = JL_SV2[]
+jl_untyped = 0
+# arguments that take every path: below, at and above the thresholds of `jl_f`/`jl_g`
+const JL_INTS = [(0,), (1,), (3,), (7,), (12,), (20,), (30,), (-3,)]
+const JL_SMALL = [(0,), (1,), (3,), (6,), (12,)]
+
+"""Check `f`'s single-exit lift and take it through every backend (see the top of this
+file). The input IR must hold at least `min_enters` handlers. Returns the problems
+found."""
+function jl_eh_check(f, inputs; argtypes = Tuple{map(typeof, first(inputs))...},
+                     optimize_until = nothing, min_enters = 1)
     ir, _ = only(code_ircode(f, argtypes; optimize_until))
     nenter = count(s -> s isa Core.EnterNode, ir.stmts.stmt)
-    sci = StructuredIRCode(ir; exceptions=:structured, promote)
     problems = String[]
-    ntry = 0
-    for b in IRStructurizer.eachblock(sci), (_, e) in b.body
-        s = e.stmt
-        s isa IRStructurizer.TryOp && (ntry += 1)
-        if s isa Core.EnterNode || s isa Core.PhiCNode || (s isa Expr && s.head === :leave)
-            push!(problems, "leftover $(typeof(s)) in the structured IR")
-        end
-    end
     nenter >= min_enters ||
         push!(problems, "$nenter EnterNodes, expected at least $min_enters: the try/catch is gone")
-    ntry == nenter || push!(problems, "$ntry TryOps for $nenter EnterNodes")
-    append!(problems, rt_compare(JL_LOG, f, rt_lower(sci), inputs))
+    r = RegionIR.IR(ir)
+    try
+        RegionIR.lift!(r; profile = :single_exit)
+    catch err
+        err isa RegionIR.LiftError || rethrow()
+        push!(problems, sprint(showerror, err))
+    end
+    if isempty(problems)
+        RegionIR.verify(r; profile = :single_exit)
+        ntry = 0
+        RegionIR.walk(r) do op
+            k = RegionIR.kind(r, op)
+            k == RegionIR.K_TRY && (ntry += 1)
+            k in (RegionIR.K_JL_ENTER, RegionIR.K_JL_LEAVE, RegionIR.K_JL_UPSILON,
+                  RegionIR.K_JL_PHIC) && push!(problems, "leftover $k in the lifted IR")
+        end
+        ntry == nenter || push!(problems, "$ntry trys for $nenter EnterNodes")
+    end
+    append!(problems, rt_check(JL_LOG, f, ir, inputs; exceptions = :structured))
     return problems
 end
 
@@ -1073,9 +1100,7 @@ let n = length(current_exceptions())
 end
 
 @testset "$(nameof(f))" for (f, inputs) in JL_EH_CASES
-    for promote in (true, false)
-        @test isempty(jl_eh_check(f, inputs; promote))
-    end
+    @test isempty(jl_eh_check(f, inputs))
 end
 
 # Less tidy IR, as in test/julialowering_cases.jl. The trys of the closures in
