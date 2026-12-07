@@ -30,12 +30,16 @@ mutable struct JuliaInfo
     goto::OpMap{Bool}               # a `br` that was an explicit `GotoNode`
     arg_flags::ValueMap{UInt32}     # flags of the phi a block argument stands for
     arg_loc::ValueMap{Loc}          # location of that phi
+    unused::OpMap{Bool}             # imported with `IR_FLAG_UNUSED` (see facts.jl)
+    arg_unused::ValueMap{Bool}      # the same for a phi
+    forgotten::Bool                 # after `forget_facts!`: only types are claimed
 end
 
 JuliaInfo(argtypes, sptypes, meta, debuginfo, valid_worlds) =
     JuliaInfo(argtypes, sptypes, meta, debuginfo, valid_worlds,
               ValueMap{Any}(nothing), OpMap{Any}(CC.NoCallInfo()), OpMap{Any}(Any),
-              OpMap{Bool}(false), ValueMap{UInt32}(UInt32(0)), ValueMap{Loc}(NO_LOC))
+              OpMap{Bool}(false), ValueMap{UInt32}(UInt32(0)), ValueMap{Loc}(NO_LOC),
+              OpMap{Bool}(false), ValueMap{Bool}(false), false)
 
 """The Julia layer's data of `ir`."""
 function julia_info(ir::IR)
@@ -203,6 +207,16 @@ function IR(code::CC.IRCode)
         for (k, id) in enumerate(ids)
             ups = st.ssa[id]
             ir.operands[base + k] = Operand(TAG_TOKEN, def(ir, ups).op.id)
+        end
+    end
+    # `IR_FLAG_UNUSED` is recorded apart from the flags (see facts.jl)
+    walk(ir) do op
+        take_unused!(info, ir, op)
+        for r in regions(ir, op), a in arguments(ir, r)
+            if info.arg_flags[a] & UNUSED_FLAG != 0
+                info.arg_unused[a] = true
+                info.arg_flags[a] &= ~UNUSED_FLAG
+            end
         end
     end
     return ir

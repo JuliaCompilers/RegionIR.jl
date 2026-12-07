@@ -57,11 +57,18 @@ mutable struct Exporter
     ranges::Vector{UnitRange{Int}}
     ssa::Dict{Value, Int}
     phis::Vector{Tuple{Int, Region}}    # (statement, block) of each phi to fill in
+    used::BitVector                     # per value: whether anything uses it
 end
 
 Exporter(ir, info, cfg) = Exporter(ir, info, cfg, OutBlock[], Dict{Region, Int}(),
                                    Dict{Edge, Int}(), Any[], Any[], UInt32[], Any[], Loc[],
-                                   UnitRange{Int}[], Dict{Value, Int}(), Tuple{Int, Region}[])
+                                   UnitRange{Int}[], Dict{Value, Int}(), Tuple{Int, Region}[],
+                                   used_values(ir))
+
+# `IR_FLAG_UNUSED` where import found it and the statement's values are still unused (a
+# terminator has none to use)
+unused_flag(ex::Exporter, was::Bool, vs) =
+    was && !any(v -> ex.used[v.id], vs) ? UNUSED_FLAG : UInt32(0)
 
 const NO_EDGE = Edge(NO_OP, 0)
 
@@ -173,15 +180,15 @@ end
 function emit_block!(ex::Exporter, bi::Int, r::Region)
     ir, info = ex.ir, ex.info
     for a in arguments(ir, r)
-        i = push_stmt!(ex, nothing, value_type(ex, a), info.arg_flags[a], CC.NoCallInfo(),
-                       info.arg_loc[a])
+        flag = info.arg_flags[a] & ~UNUSED_FLAG | unused_flag(ex, info.arg_unused[a], (a,))
+        i = push_stmt!(ex, nothing, value_type(ex, a), flag, CC.NoCallInfo(), info.arg_loc[a])
         @assert i == ex.ssa[a]
         push!(ex.phis, (i, r))
     end
     for op in ops(ir, r)
         k = ir.op_kind[op.id]
         loc = ir.op_loc[op.id]
-        flag = ir.op_flags[op.id]
+        flag = ir.op_flags[op.id] & ~UNUSED_FLAG | unused_flag(ex, info.unused[op], results(ir, op))
         inf = info.info[op]
         if !isterminator(k)
             v = only(results(ir, op))
@@ -278,6 +285,9 @@ function fill_phis!(ex::Exporter)
     end
 end
 
+# The function's argument types: the root region's, with their lattice elements.
+export_argtypes(ex::Exporter) = Any[value_type(ex, a) for a in arguments(ex.ir, ROOT)]
+
 function assemble(ex::Exporter)
     ir, info = ex.ir, ex.info
     n = length(ex.stmt)
@@ -321,12 +331,12 @@ function assemble(ex::Exporter)
         di.linetable = old.linetable
         di.edges = copy(old.edges)
         di.firstline = old.firstline
-        return CC.IRCode(stmts, cfg, di, copy(info.argtypes), copy(info.meta), sptypes,
+        return CC.IRCode(stmts, cfg, di, export_argtypes(ex), copy(info.meta), sptypes,
                          info.valid_worlds)
     else
         line = Int32[l[1] for l in ex.loc]
         stmts = CC.InstructionStream(ex.stmt, ex.type, info_, line, ex.flag)
-        return CC.IRCode(stmts, cfg, copy(info.debuginfo), copy(info.argtypes),
+        return CC.IRCode(stmts, cfg, copy(info.debuginfo), export_argtypes(ex),
                          copy(info.meta), sptypes)
     end
 end

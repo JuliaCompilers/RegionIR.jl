@@ -12,6 +12,7 @@ include("setup.jl")
     end
     include("core.jl")
     include("julia.jl")
+    include("edit.jl")
 end
 
 # a module of its own: the legacy files define globals and redefine names

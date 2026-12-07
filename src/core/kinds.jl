@@ -53,6 +53,12 @@ terminator shows. Generic passes and the verifier use only this.
 - `produced(ir, op, target) -> Vector{Int}`: the slots of `target` that `op` produces
   itself rather than receiving them by forwarding (a counted loop's induction variable).
 - `reentry(ir, op) -> Vector{Region}`: the regions a `continue` may re-enter.
+- `grow_entry(ir, op, target, operand)`, `shrink_entry(ir, op, target, k)`: `op`'s own
+  operands after adding one forwarded to `target` (after the others), or removing the
+  one forwarded to its `k`-th forwarded slot, for [`add_input!`](@ref) and
+  [`remove_input!`](@ref), which check and apply them. An owner without them cannot have
+  the signatures of its entry successors changed generically; its dialect supplies the
+  edit instead.
 """
 struct RegionOwner
     entry_successors::Any
@@ -60,13 +66,17 @@ struct RegionOwner
     region_successors::Any
     produced::Any
     reentry::Any
+    grow_entry::Any
+    shrink_entry::Any
 end
 RegionOwner(; entry_successors,
             entry_operands = (ir, op, t) -> Int[],
             region_successors = (ir, op, r) -> Target[],
             produced = (ir, op, t) -> Int[],
-            reentry = (ir, op) -> Region[]) =
-    RegionOwner(entry_successors, entry_operands, region_successors, produced, reentry)
+            reentry = (ir, op) -> Region[],
+            grow_entry = nothing, shrink_entry = nothing) =
+    RegionOwner(entry_successors, entry_operands, region_successors, produced, reentry,
+                grow_entry, shrink_entry)
 
 @enum TerminatorClass::UInt8 begin
     NOT_TERMINATOR

@@ -15,7 +15,9 @@ const IF_OWNER = RegionOwner(
 const LOOP_OWNER = RegionOwner(
     entry_successors = (ir, op) -> [entry(only(regions(ir, op)))],
     entry_operands = (ir, op, t) -> 1:length(operands(ir, op)),
-    reentry = (ir, op) -> [only(regions(ir, op))])
+    reentry = (ir, op) -> [only(regions(ir, op))],
+    grow_entry = (ir, op, t, o) -> push!(collect(operands(ir, op)), o),
+    shrink_entry = (ir, op, t, k) -> deleteat!(collect(operands(ir, op)), k))
 
 # `block`: a label. Entering runs its body once; a `yield` from the body or a `break`
 # from anywhere inside completes it.
@@ -29,7 +31,9 @@ const BLOCK_OWNER = RegionOwner(
 const CFG_OWNER = RegionOwner(
     entry_successors = (ir, op) -> [entry(first(regions(ir, op)))],
     entry_operands = (ir, op, t) -> 1:length(operands(ir, op)),
-    region_successors = (ir, op, r) -> [completion(op)])
+    region_successors = (ir, op, r) -> [completion(op)],
+    grow_entry = (ir, op, t, o) -> push!(collect(operands(ir, op)), o),
+    shrink_entry = (ir, op, t, k) -> deleteat!(collect(operands(ir, op)), k))
 
 const K_IF = register_kind!(:core, :if; operands = [:cond], results = -1, regions = 2,
                             owner = IF_OWNER)
@@ -62,11 +66,8 @@ const K_UNREACHABLE = register_kind!(:core, :unreachable; terminator = EXPLICIT)
 Insert `if cond` with result types `types`; `f(then, else, op)` fills the arms through
 the two builders it is given (`op` is the `if`, for a `break` to it).
 """
-function if!(f, b::Builder, cond; types = ())
-    op = add!(b, K_IF, cond; types, regions = 2)
-    f(region_builders(b, op)..., op)
-    return check_sealed(b.ir, op)
-end
+if!(f, b::Builder, cond; types = ()) =
+    build!(op -> f(region_builders(b, op)..., op), b, K_IF, cond; types, regions = 2)
 
 """
     loop!(f, b, init...; types=(), carry_types=types of init) -> Op
@@ -77,10 +78,10 @@ fills the body (`op` is the loop, for `continue` and `break`). `types` are the r
 function loop!(f, b::Builder, init...; types = (), carry_types = nothing)
     carry_types = carry_types === nothing ? [operand_type(b.ir, x) for x in init] :
                                             collect(Any, carry_types)
-    op = add!(b, K_LOOP, init...; types, regions = 1, region_args = (carry_types,))
-    body = only(regions(b.ir, op))
-    f(only(region_builders(b, op)), collect(arguments(b.ir, body)), op)
-    return check_sealed(b.ir, op)
+    return build!(b, K_LOOP, init...; types, regions = 1, region_args = (carry_types,)) do op
+        body = only(regions(b.ir, op))
+        f(only(region_builders(b, op)), collect(arguments(b.ir, body)), op)
+    end
 end
 
 """
@@ -89,11 +90,8 @@ end
 Insert a labelled block; `f(body, op)` fills it. A `yield` from the body or a `break` to the
 block from anywhere inside completes it with `types`.
 """
-function block!(f, b::Builder; types = ())
-    op = add!(b, K_BLOCK; types, regions = 1)
-    f(only(region_builders(b, op)), op)
-    return check_sealed(b.ir, op)
-end
+block!(f, b::Builder; types = ()) =
+    build!(op -> f(only(region_builders(b, op)), op), b, K_BLOCK; types, regions = 1)
 
 """
     cfg!(f, b, block_args, init...; types=()) -> Op
@@ -104,9 +102,8 @@ blocks, given a vector with one builder per block.
 """
 function cfg!(f, b::Builder, block_args, init...; types = ())
     isempty(block_args) && throw(ArgumentError("a cfg needs at least one block"))
-    op = add!(b, K_CFG, init...; types, regions = length(block_args), region_args = block_args)
-    f(region_builders(b, op), op)
-    return check_sealed(b.ir, op)
+    return build!(op -> f(region_builders(b, op), op), b, K_CFG, init...; types,
+                  regions = length(block_args), region_args = block_args)
 end
 
 operand_type(ir::IR, v::Value) = type(ir, v)

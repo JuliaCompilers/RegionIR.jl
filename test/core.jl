@@ -75,6 +75,17 @@ const EXT_WHILE = register_kind!(:ext, :while; operands = [Symbol("init...")], r
 const EXT_CONDITION = register_kind!(:ext, :condition;
     operands = [:cond, Symbol("payload...")], terminator = OWNER_DIRECTED, forwarded = 2)
 
+# Fixtures that are malformed on purpose, or patched as an importer would, are built
+# without the checks the builder makes when it seals an operation.
+function unchecked(f)
+    RegionIR.CHECK_EDITS[] = false
+    try
+        f()
+    finally
+        RegionIR.CHECK_EDITS[] = true
+    end
+end
+
 struct HoldsValue; v::Any; end
 struct HoldsBits; v::Value; end
 
@@ -277,7 +288,7 @@ end
     @test length(incoming(ir, completion(blk))) == 1
 end
 
-@testset "cfg islands" begin
+@testset "cfg islands" begin unchecked() do
     # a diamond whose join block takes an argument, and a loop back to block 2
     ir = IR([Bool, Int])
     c, x = arguments(ir, ROOT)
@@ -339,7 +350,7 @@ end
     end
     unreachable!(b)
     @test has_problem(ir, "not visible")
-end
+end end
 
 @testset "printer" begin
     ir, lp = sum_loop()
@@ -405,7 +416,7 @@ end
     @test has_problem(ir, "terminator in the middle")
 end
 
-@testset "verifier: wrong arity" begin
+@testset "verifier: wrong arity" begin unchecked() do
     # break with too few values
     ir = IR([Int])
     x, = arguments(ir, ROOT)
@@ -456,9 +467,9 @@ end
     end
     unreachable!(b)
     @test has_problem(ir, "carries 1 values to entry")
-end
+end end
 
-@testset "verifier: wrong target" begin
+@testset "verifier: wrong target" begin unchecked() do
     # a branch out of a cfg island to a block of another island
     ir = IR([Int])
     x, = arguments(ir, ROOT)
@@ -519,9 +530,9 @@ end
     ir = IR([Int])
     yield!(Builder(ir))
     @test has_problem(ir, "outside an operation that owns regions")
-end
+end end
 
-@testset "verifier: visibility" begin
+@testset "verifier: visibility" begin unchecked() do
     # an operation's own result inside its region
     ir = IR([Bool, Int])
     c, x = arguments(ir, ROOT)
@@ -582,7 +593,7 @@ end
     end
     unreachable!(b)
     @test isempty(problems(ir))
-end
+end end
 
 @testset "hidden handles in payloads" begin
     ir = IR([Int])
@@ -642,7 +653,7 @@ end
     @test RegionIR.nops(ir) == n + 2
 end
 
-@testset "malformed control does not crash the verifier" begin
+@testset "malformed control does not crash the verifier" begin unchecked() do
     ir = IR([Int])
     b = Builder(ir)
     add!(b, K_CFG; regions = 0)
@@ -665,7 +676,7 @@ end
     end
     unreachable!(b)
     @test has_problem(ir, "must re-enter an enclosing loop")
-end
+end end
 
 @testset "foreign region owners" begin
     # an owner-directed terminator cannot forward past its operands
@@ -782,7 +793,7 @@ end
     @test m[Op(5)] == -1 && length(m) == 1
 end
 
-@testset "a terminator's edges may carry its own results" begin
+@testset "a terminator's edges may carry its own results" begin unchecked() do
     # `ext.fork %x -> ^a, ^b`: a terminator with a result that both successors receive
     k = register_kind!(:ext, :fork; operands = [:x], results = 1, terminator = EXPLICIT,
                        edges = [EDGE_BLOCK, EDGE_BLOCK])
@@ -812,7 +823,7 @@ end
     end
     unreachable!(b)
     @test has_problem(ir, "not visible")
-end
+end end
 
 @testset "the core does not depend on the compiler" begin
     for (root, _, files) in walkdir(joinpath(pkgdir(RegionIR), "src", "core")), f in files
