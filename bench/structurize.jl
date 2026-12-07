@@ -150,9 +150,40 @@ function new_count((ir, st, slots, args))
             retained = st.retained, repair)
 end
 
+single_run(ir) = (r = New.IR(ir); New.lift!(r; profile = :single_exit); r)
+
+# The columns for single-exit output: multiplexers add values of their own, so the
+# provenance table does not apply.
+function single_count(ir)
+    ops = extracts = exit_values = absent = discrim = 0
+    New.walk(ir) do op
+        k = New.kind(ir, op)
+        if k == New.K_YIELD || k == New.K_BREAK || k == New.K_CONTINUE
+            vals = k == New.K_YIELD ? New.operands(ir, op) :
+                   New.arguments(ir, only(New.edges(ir, op)))
+            for o in vals
+                exit_values += 1
+                New.isabsent(o) && (absent += 1)
+                New.isliteral(o) && New.literal(ir, o) isa Integer && (discrim += 1)
+            end
+        end
+        New.isterminator(k) && return
+        ops += 1
+        if k == New.K_JL_CALL && New.callee(ir, op) == Some(getfield)
+            x = New.operands(ir, op)[2]
+            if New.isvalue(x)
+                d = New.def(ir, New.value(x))
+                d isa New.ResultOf && New.ownsregions(New.kind(ir, d.op)) && (extracts += 1)
+            end
+        end
+    end
+    return (; ops, extracts, exit_values, absent, discrim)
+end
+
 const LIFTS = Dict{String, Tuple{Function, Function}}(
     "IRStructurizer-0.8" => (old_run, old_count),
     "RegionIR-exits" => (new_run, new_count),
+    "RegionIR-single" => (single_run, single_count),
 )
 
 # the provenance columns, for lifts that report them
