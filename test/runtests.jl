@@ -4,9 +4,15 @@ using RegionIR
 # IRStructurizer 0.8 is the oracle the ported lifts are compared against.
 import IRStructurizer
 
+include("setup.jl")
+
 @testset "RegionIR" verbose=true begin
     @testset "oracle loads" begin
         @test pkgversion(IRStructurizer) >= v"0.8"
     end
     include("core.jl")
+    include("julia.jl")
 end
+
+# a module of its own: the legacy files define globals and redefine names
+include("legacy.jl")

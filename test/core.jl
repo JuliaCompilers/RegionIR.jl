@@ -298,6 +298,32 @@ end
     @test length(incoming(ir, entry(r4))) == 2
     @test incoming(ir, entry(r1)) == [Incoming(cfg, Union{Use, Nothing}[])]
 
+    # the entry block takes the island's operands, and may be branched back to
+    ir = IR([Int])
+    x, = arguments(ir, ROOT)
+    b = Builder(ir)
+    cfg = cfg!(b, [Type[Int], Type[]], x) do (b1, b2), cfg
+        r1, r2 = regions(ir, cfg)
+        i = only(arguments(ir, r1))
+        c = value!(b1, K_TEST_LT, i, Literal(10); type = Bool)
+        condbr!(b1, c, r1 => (value!(b1, K_TEST_ADD, i, Literal(1); type = Int),), r2 => ())
+        yield!(b2)
+    end
+    unreachable!(b)
+    @test isempty(problems(ir))
+    r1 = first(regions(ir, cfg))
+    inc = incoming(ir, entry(r1))
+    @test inc[1] == Incoming(cfg, Union{Use, Nothing}[Use(cfg, 1)])
+    @test length(inc) == 2
+    # and the arity is checked
+    ir = IR([Int])
+    b = Builder(ir)
+    cfg!(b, [Type[Int]]) do (b1,), _
+        yield!(b1)
+    end
+    unreachable!(b)
+    @test has_problem(ir, "forwards 0 values on entry")
+
     # a value from a sibling block that does not dominate the use
     ir = IR([Bool, Int])
     c, x = arguments(ir, ROOT)
@@ -754,6 +780,38 @@ end
     @test sort!(collect(m); by = first) == [Op(5) => 3, Op(200) => 4]
     delete!(m, Op(5))
     @test m[Op(5)] == -1 && length(m) == 1
+end
+
+@testset "a terminator's edges may carry its own results" begin
+    # `ext.fork %x -> ^a, ^b`: a terminator with a result that both successors receive
+    k = register_kind!(:ext, :fork; operands = [:x], results = 1, terminator = EXPLICIT,
+                       edges = [EDGE_BLOCK, EDGE_BLOCK])
+    ir = IR([Int])
+    x, = arguments(ir, ROOT)
+    b = Builder(ir)
+    cfg!(b, [Type[], Type[Int], Type[]]) do (b1, b2, b3), cfg
+        r1, r2, r3 = regions(ir, cfg)
+        inv = add!(b1, k, x; types = (Int,), edges = ((entry(r2), (Absent(),)), (entry(r3), ())))
+        res = only(results(ir, inv))
+        # patch the argument in, as an importer would
+        ir.operands[ir.op_opnd[inv.id] + 2] = RegionIR.Operand(res)
+        yield!(b2)
+        add!(b3, K_TEST_EFFECT, res)
+        yield!(b3)
+    end
+    unreachable!(b)
+    @test isempty(problems(ir))
+    # but not as its own operand
+    ir = IR([Int])
+    b = Builder(ir)
+    cfg!(b, [Type[], Type[]]) do (b1, b2), cfg
+        r2 = regions(ir, cfg)[2]
+        inv = add!(b1, k, Absent(); types = (Int,), edges = ((entry(r2), ()), (entry(r2), ())))
+        ir.operands[ir.op_opnd[inv.id] + 1] = RegionIR.Operand(only(results(ir, inv)))
+        yield!(b2)
+    end
+    unreachable!(b)
+    @test has_problem(ir, "not visible")
 end
 
 @testset "the core does not depend on the compiler" begin

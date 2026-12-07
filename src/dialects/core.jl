@@ -23,11 +23,12 @@ const BLOCK_OWNER = RegionOwner(
     entry_successors = (ir, op) -> [entry(only(regions(ir, op)))],
     region_successors = (ir, op, r) -> [completion(op)])
 
-# `cfg`: an unstructured island. Its regions are basic blocks; the first is entered with
-# no arguments, the others are reached by branches between them. A block that yields
-# completes the island.
+# `cfg %init...`: an unstructured island. Its regions are basic blocks; the first is
+# entered with the island's operands as its arguments, the others are reached by
+# branches between them. A block that yields completes the island.
 const CFG_OWNER = RegionOwner(
     entry_successors = (ir, op) -> [entry(first(regions(ir, op)))],
+    entry_operands = (ir, op, t) -> 1:length(operands(ir, op)),
     region_successors = (ir, op, r) -> [completion(op)])
 
 const K_IF = register_kind!(:core, :if; operands = [:cond], results = -1, regions = 2,
@@ -36,7 +37,8 @@ const K_LOOP = register_kind!(:core, :loop; operands = [Symbol("init...")], resu
                               regions = 1, owner = LOOP_OWNER)
 const K_BLOCK = register_kind!(:core, :block; results = -1, regions = 1,
                                owner = BLOCK_OWNER)
-const K_CFG = register_kind!(:core, :cfg; results = -1, regions = -1, owner = CFG_OWNER)
+const K_CFG = register_kind!(:core, :cfg; operands = [Symbol("init...")], results = -1,
+                             regions = -1, owner = CFG_OWNER)
 
 const K_YIELD = register_kind!(:core, :yield; operands = [Symbol("values...")],
                                terminator = OWNER_DIRECTED, forwarded = 1)
@@ -94,15 +96,15 @@ function block!(f, b::Builder; types = ())
 end
 
 """
-    cfg!(f, b, block_args; types=()) -> Op
+    cfg!(f, b, block_args, init...; types=()) -> Op
 
 Insert a `cfg` island with one block per entry of `block_args`, which lists each block's
-argument types (the first must be empty); `f(builders, op)` fills the blocks, given a
-vector with one builder per block.
+argument types; the first block is entered with `init`. `f(builders, op)` fills the
+blocks, given a vector with one builder per block.
 """
-function cfg!(f, b::Builder, block_args; types = ())
+function cfg!(f, b::Builder, block_args, init...; types = ())
     isempty(block_args) && throw(ArgumentError("a cfg needs at least one block"))
-    op = add!(b, K_CFG; types, regions = length(block_args), region_args = block_args)
+    op = add!(b, K_CFG, init...; types, regions = length(block_args), region_args = block_args)
     f(region_builders(b, op), op)
     return check_sealed(b.ir, op)
 end

@@ -18,7 +18,9 @@ public IR, Op, Value, Region, Use, Edge, Target, Slot, Kind, Operand,
        Builder, add!, value!, result, region_builders,
        if!, loop!, block!, cfg!, yield!, br!, condbr!, continue!, break!, return!,
        unreachable!,
-       verify, VerifierError, VerifierIssue, ROOT
+       verify, VerifierError, VerifierIssue, ROOT,
+       JuliaInfo, julia_info, ImportError, structurize, code_structured, lattice,
+       known_constant, callee, source_location
 
 # the core: no dependency on the Julia compiler
 include("core/ids.jl")
@@ -34,5 +36,13 @@ include("core/print.jl")
 # dialects
 include("dialects/core.jl")
 include("dialects/test.jl")
+
+# the Julia layer: the `julia` dialect, import from and export to `IRCode`
+using Compiler: Compiler as CC
+include("julia/dialect.jl")
+include("julia/import.jl")
+include("julia/export.jl")
+include("julia/queries.jl")
+include("julia/interface.jl")
 
 end
