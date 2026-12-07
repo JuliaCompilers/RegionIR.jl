@@ -210,4 +210,87 @@ end
     @test rt_lower(back)(1) == 1 + 3 + 6
 end
 
+@testset "editing carries" begin
+    using RegionIR: add_carry!, remove_carry!, add_payload!, remove_payload!, add_input!,
+                    remove_input!, Slot, Use, uses, nuses, setoperand!, check_useindex
+    # a counted loop: add a carry that counts the iterations from 7, read it after the
+    # loop, then remove the carry that kept the last induction variable
+    ir = counted_ir(1, 5, 1; inclusive = true)
+    fo = first(ops(ir, ROOT))
+    body = only(regions(ir, fo))
+    @test nuses(ir, first(results(ir, fo))) == 1        # builds the use index
+    arg, res = add_carry!(ir, fo, Int; init = Literal(7))
+    @test length(results(ir, fo)) == 3 && length(arguments(ir, body)) == 4
+    @test only(uses(ir, arg)) == Use(terminator(ir, body), 3)
+    y = terminator(ir, body)
+    inc = RegionIR.insert!(ir, RegionIR.before(y), K_JL_CALL, Literal(Core.Intrinsics.add_int),
+                           arg, Literal(1); types = (Int,))
+    # (new values: the editor's claims, not refinements)
+    unchecked(() -> setoperand!(ir, Use(y, 3), only(results(ir, inc))))
+    tup = RegionIR.prev_op(ir, terminator(ir, ROOT))
+    RegionIR.replace!(ir, tup, K_JL_CALL, Literal(tuple), results(ir, fo)[1], res;
+                      types = (Tuple{Int, Int},))
+    @test isempty(check_useindex(ir))
+    @test isempty(scf_problems(ir))
+    # the second carry (the last induction variable) is passed on and not read
+    @test_throws ArgumentError remove_carry!(ir, fo, 1)     # its result is read
+    remove_carry!(ir, fo, 2)
+    @test length(results(ir, fo)) == 2 && length(arguments(ir, body)) == 3
+    @test isempty(check_useindex(ir))
+    @test isempty(scf_problems(ir))
+    # a carry whose initial value is not visible at the loop: nothing changes
+    inner = first(results(ir, inc))
+    @test_throws ArgumentError add_carry!(ir, fo, Int; init = inner)
+    @test length(results(ir, fo)) == 2 && isempty(check_useindex(ir))
+    # one continued with a value the body cannot see (the loop's own result): nothing
+    # changes
+    @test_throws ArgumentError add_carry!(ir, fo, Int; init = Literal(0), next = res)
+    @test length(results(ir, fo)) == 2 && length(arguments(ir, body)) == 3
+    @test isempty(check_useindex(ir))
+    # a carry continued with a given value, announced to listeners once per signature,
+    # removed again by an index of another integer type
+    seen = Any[]
+    RegionIR.listen!((ir, ev) -> push!(seen, ev.aux), ir)
+    a2, r2 = add_carry!(ir, fo, Int; init = Literal(1), next = first(arguments(ir, body)))
+    @test seen == [entry(body), completion(fo)]
+    @test operands(ir, terminator(ir, body))[3] == RegionIR.Operand(first(arguments(ir, body)))
+    remove_carry!(ir, fo, Int32(3))
+    @test length(results(ir, fo)) == 2 && isempty(check_useindex(ir))
+    @test run_expanded(ir) == (5, 12)
+
+    # a while: a new argument of the before region, passed on as payload, read after it
+    ir, wh = while_ir()
+    before, after = regions(ir, wh)
+    @test nuses(ir, first(results(ir, wh))) == 1
+    a = add_input!(ir, entry(before), Int; value = src -> src == wh ? Literal(100) : RegionIR.Absent())
+    p, r = add_payload!(ir, wh, Int; value = a)
+    @test length(arguments(ir, after)) == 3 && length(results(ir, wh)) == 3
+    # the after region passes it on, plus one
+    y = terminator(ir, after)
+    inc = RegionIR.insert!(ir, RegionIR.before(y), K_JL_CALL, Literal(Core.Intrinsics.add_int),
+                           p, Literal(1); types = (Int,))
+    setoperand!(ir, Use(y, 2), only(results(ir, inc)))
+    ret = terminator(ir, ROOT)
+    tup = RegionIR.insert!(ir, RegionIR.before(ret), K_JL_CALL, Literal(tuple),
+                           first(results(ir, wh)), r; types = (Tuple{Int, Int},))
+    unchecked(() -> setoperand!(ir, Use(ret, 1), only(results(ir, tup))))
+    @test isempty(check_useindex(ir))
+    @test isempty(scf_problems(ir))
+    # the second payload slot (the condition) is not read: remove it
+    @test_throws ArgumentError remove_payload!(ir, wh, 3)    # its result is read
+    remove_payload!(ir, wh, Int32(2))
+    @test length(arguments(ir, after)) == 2 && length(results(ir, wh)) == 2
+    @test isempty(check_useindex(ir))
+    @test isempty(scf_problems(ir))
+    # a before argument goes with the operand and the yield operand that feed it, once
+    # nothing reads it
+    @test_throws ArgumentError remove_input!(ir, Slot(entry(before), 2))   # passed on
+    b = add_input!(ir, entry(before), Int; value = src -> src == wh ? Literal(0) : RegionIR.Absent())
+    @test length(operands(ir, wh)) == 3 && length(operands(ir, terminator(ir, after))) == 3
+    remove_input!(ir, Slot(entry(before), 3))
+    @test length(operands(ir, wh)) == 2 && length(operands(ir, terminator(ir, after))) == 2
+    @test isempty(check_useindex(ir))
+    @test run_expanded(ir, 3) == (10, 107)       # 7 runs of the after region
+end
+
 end

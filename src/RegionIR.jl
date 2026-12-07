@@ -26,7 +26,8 @@ public IR, Op, Value, Region, Use, Edge, Target, Slot, Kind, Operand,
        invalidate_facts!, refines, CHECK_EDITS, forget_facts!,
        JuliaInfo, julia_info, ImportError, structurize, code_structured, lattice,
        known_constant, callee, source_location,
-       LiftError, natural_loop, expand_loops!, expand_loop!, promote_loops!
+       LiftError, natural_loop, expand_loops!, expand_loop!, promote_loops!,
+       add_carry!, remove_carry!, add_payload!, remove_payload!
 
 # the core: no dependency on the Julia compiler
 include("core/ids.jl")
