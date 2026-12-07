@@ -825,6 +825,60 @@ function eh_goto_from_catch_past_try(x)
     return 0
 end
 
+# A store in a loop's condition, read by the catch after the loop ends: promotion must
+# keep the cell's sets.
+function eh_store_in_while(x)
+    z = 99
+    try
+        i = 0
+        while (z = i; i < 3)
+            i += 1
+        end
+        eh_h(x)
+    catch
+        return z
+    end
+    return -1
+end
+# A GC preservation region begun in a try's body and ended after it: its token cannot
+# reach the end through the try's result, so it is begun again there.
+function eh_preserve_across(v::Vector{Int}, n::Int)
+    local token
+    try
+        token = Base.@_gc_preserve_begin v
+        eh_g(n)
+    catch
+        return -1
+    end
+    Base.@_gc_preserve_end token
+    return n
+end
+@noinline eh_make_root(v) = copy(v)
+eh_root_var = [1, 2]
+function eh_preserve_global(n::Int)
+    local token
+    try
+        token = Base.@_gc_preserve_begin eh_root_var
+        eh_g(n)
+    catch
+        return -1
+    end
+    Base.@_gc_preserve_end token
+    return n
+end
+# the same, preserving an object made inside the try, which the token begun again reads
+function eh_preserve_made(v::Vector{Int}, n::Int)
+    local token
+    try
+        x = eh_make_root(v)
+        token = Base.@_gc_preserve_begin x
+        eh_g(n)
+    catch
+        return -1
+    end
+    Base.@_gc_preserve_end token
+    return n
+end
 const EH_CASES = [
     (eh_basic, (1, 20)), (eh_exc, (1, 20)), (eh_finally, (1, 20)), (eh_nested, (1, 5, 20)),
     (eh_upsilon, (1, 15, 20)), (eh_rethrow, (1, 12, 20)), (eh_return_in_try, (1, 7, 20)),
@@ -864,6 +918,28 @@ const EH_CASES = [
 @testset "round trip: $(nameof(f))" for (f, inputs) in EH_CASES
     @test any(s -> s isa Core.EnterNode, first(only(code_ircode(f, (Int,)))).stmts.stmt)
     @test isempty(eh_roundtrip(f, inputs))
+end
+
+@testset "round trip: a GC preservation token across a try" begin
+    @test isempty(eh_check(eh_preserve_across, [([1, 2], 3), ([1, 2], 20)]))
+    @test isempty(eh_check(eh_preserve_made, [([1, 2], 3), ([1, 2], 20)]))
+    # a global that is not constant (a typed one), preserved directly: read into a value
+    # inside the try first (which only the lift does: not every Julia version takes
+    # such a global in that position)
+    code = first(only(code_ircode(eh_preserve_global, (Int,))))
+    k = findfirst(st -> Meta.isexpr(st, :gc_preserve_begin), code.stmts.stmt)
+    code.stmts.stmt[k] = Expr(:gc_preserve_begin, GlobalRef(Base, :stdout))
+    @test isempty(rt_check(EH_LOG, eh_preserve_global, code, [(3,), (20,)]; backends = [SINGLE]))
+end
+
+@testset "round trip: a store in a loop's condition, read by the catch" begin
+    # (IRStructurizer 0.8 rejects its own lift of it: not the oracle here)
+    @test isempty(eh_roundtrip(eh_store_in_while, (-1, 1);
+                               backends = filter(!=(LEGACY), BACKENDS)))
+    r = IR(first(only(code_ircode(eh_store_in_while, (Int,)))))
+    lift!(r; profile = :single_exit, promote = true)
+    RegionIR.expand_loops!(r)
+    @test rt_lower(CC.IRCode(r))(-1) == 3 == eh_store_in_while(-1)
 end
 
 @testset "round trip: hand-built IR" begin

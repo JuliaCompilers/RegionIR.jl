@@ -81,11 +81,27 @@ cell_content(@nospecialize(C)) = C isa DataType && C <: Cell && !isempty(C.param
 is_cell(ir::IR, o::Operand) =
     isvalue(o) && (d = ir.val_def[value(o).id]; d > 0 && ir.op_kind[d] == K_CELL)
 
+function check_cell(ir::IR, op::Op)
+    C = type(ir, only(results(ir, op)))
+    C isa DataType && C <: Cell && !isempty(C.parameters) && C.parameters[1] isa Type ||
+        return ["the handle's type $C is not a `Cell{T}`"]
+    return String[]
+end
+
+# A read gives a value of the cell's content type (or narrower); what a write stores is
+# not checked against it (Julia stores values in a phic's storage that it never reads,
+# of types the phic's does not admit).
 function check_cell_access(ir::IR, op::Op)
     os = operands(ir, op)
     isempty(os) && return ["no cell operand"]
     problems = String[]
-    is_cell(ir, os[1]) || push!(problems, "the first operand is not a cell's handle")
+    is_cell(ir, os[1]) || return ["the first operand is not a cell's handle"]
+    if ir.op_kind[op.id] == K_CELL_GET
+        T = cell_content(type(ir, value(os[1])))
+        R = type(ir, only(results(ir, op)))
+        R isa Type && T isa Type && R <: T ||
+            push!(problems, "a cell_get of a `Cell{$T}` gives a `$R`")
+    end
     if ir.op_kind[op.id] == K_CELL_SET
         length(os) <= 2 || push!(problems, "a cell_set stores at most one value")
         length(os) == 2 && isabsent(os[2]) &&
@@ -96,7 +112,7 @@ end
 
 const K_TRY = register_kind!(:core, :try; operands = [Symbol("scope...")], results = -1,
                              regions = -1, owner = TRY_OWNER, check = check_try)
-const K_CELL = register_kind!(:core, :cell; results = 1)
+const K_CELL = register_kind!(:core, :cell; results = 1, check = check_cell)
 const K_CELL_SET = register_kind!(:core, :cell_set; operands = [:cell, Symbol("value...")],
                                   check = check_cell_access)
 const K_CELL_GET = register_kind!(:core, :cell_get; operands = [:cell], results = 1,

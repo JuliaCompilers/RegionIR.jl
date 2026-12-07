@@ -92,8 +92,10 @@ function phics_to_cells!(ir::IR, cfg::Op, phics, upsilons, named)
         cells[p] = value!(Builder(ir, before(cfg); loc = ir.op_loc[p.id]), K_CELL;
                           type = Cell{T})
         # the phic's value is read from the cell, keeping its id
+        # (a cell's accesses claim nothing: the phic's and upsilons' flags say what
+        # Julia's optimizer may do with them, which is not what holds for a cell)
         g = new_op!(ir, K_CELL_GET, Any[cells[p]], NO_EDGES, Any[T], (;), 0,
-                    ir.op_loc[p.id], ir.op_flags[p.id])
+                    ir.op_loc[p.id], nothing)
         link!(ir, g, before(p))
         adopt_results!(ir, g, [v])
         info.unused[g] = info.unused[p]
@@ -106,7 +108,7 @@ function phics_to_cells!(ir::IR, cfg::Op, phics, upsilons, named)
         p = get(named, u, nothing)
         if p !== nothing
             s = new_op!(ir, K_CELL_SET, Any[cells[p], operands(ir, u)...], NO_EDGES,
-                        NO_ANYS, (;), 0, ir.op_loc[u.id], ir.op_flags[u.id])
+                        NO_ANYS, (;), 0, ir.op_loc[u.id], nothing)
             link!(ir, s, before(u))
             info.stmt_type[s] = value_type_of(info, ir, v)
         end

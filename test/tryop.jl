@@ -315,6 +315,25 @@ end
         return!(b, Literal(0))
     end)
     @test occursin("names a try without a handler", problems(ir))
+    # a pop after an `if` whose arm holds the try, and whose other arm returns, runs
+    # only after the try
+    ir = tryop_ir(Any[Any, Bool]) do b, c, ir
+        local t
+        if!(b, c) do th, el, _
+            t = try!(th) do body, h, t
+                yield!(body)
+                pop!_(h, t)
+                yield!(h)
+            end
+            yield!(th)
+            return!(el, Literal(1))
+        end
+        pop!_(b, t)
+        return!(b, Literal(0))
+    end
+    @test isempty(verify(ir; throw = false))
+    oc = rt_lower(CC.IRCode(ir))
+    @test oc(true) == 0 && oc(false) == 1
     # a pop after the `if` whose arm holds the try is not after the try
     ir = unchecked(() -> tryop_ir(Any[Any, Bool]; check = false) do b, c, ir
         local t
@@ -384,6 +403,50 @@ end
         oc = rt_lower(code)
         @test Base.ScopedValues.with(() -> oc(), TRYOP_SV => 5) == expected
     end
+    # a cell declared in a loop is unassigned again at each declaration: Julia keeps
+    # one storage for the call
+    ir = tryop_ir(Any[Any, Int]) do b, n, ir
+        lp = loop!(b, Literal(0); types = (Int,)) do lb, (i,), lp
+            c = cell!(lb, Int)
+            first_ = jcall(lb, Core.Intrinsics.slt_int, i, Literal(1); type = Bool)
+            if!(lb, first_) do th, el, _
+                cell_set!(th, c, Literal(42))
+                yield!(th)
+                yield!(el)
+            end
+            try!(lb) do body, h, t
+                yield!(body)
+                cell_get!(h, c)
+                pop!_(h, t)
+                yield!(h)
+            end
+            i2 = jcall(lb, Core.Intrinsics.add_int, i, Literal(1); type = Int)
+            done = jcall(lb, Core.Intrinsics.slt_int, n, i2; type = Bool)
+            if!(lb, done) do th, el, _
+                break!(th, lp, i2)
+                yield!(el)
+            end
+            continue!(lb, lp, i2)
+        end
+        return!(b, result(ir, lp))
+    end
+    code = CC.IRCode(ir)
+    @test (CC.verify_ir(code); true)
+    phic = only(s for s in code.stmts.stmt if s isa Core.PhiCNode)
+    @test length(phic.values) == 2
+    @test any(v -> code.stmts.stmt[v.id] == Core.UpsilonNode(), phic.values)
+    @test rt_lower(code)(3) == 4
+    # a read gives the cell's content type
+    ir = tryop_basic()
+    g = only(op for op in all_ops(ir) if kind(ir, op) == K_CELL_GET)
+    RegionIR.CHECK_EDITS[] = false
+    try
+        r = only(results(ir, g))
+        ir.val_type[r.id] = Float64
+    finally
+        RegionIR.CHECK_EDITS[] = true
+    end
+    @test any(i -> occursin("gives a `Float64`", i.message), verify(ir; throw = false))
     # forgetting the facts forgets what a cell holds, not that it is one
     ir = tryop_basic()
     RegionIR.forget_facts!(ir)

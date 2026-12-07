@@ -181,7 +181,9 @@ function layout_region!(ex::Exporter, r::Region, cur::Int)
         elseif ownsregions(k)
             cur = layout_owner!(ex, op, cur)
             cur == 0 && return          # it never completes: the rest is dead
-        elseif k != K_CELL              # a cell is storage, not a statement
+        elseif k != K_CELL || r != ROOT
+            # a cell is storage, which Julia keeps for the whole call: one declared
+            # where it can run again is made unassigned there
             push!(ex.blocks[cur].ops, op)
         end
     end
@@ -267,7 +269,7 @@ function layout_cfg_block!(ex::Exporter, r::Region, next::Region, bi::Int)
         elseif ownsregions(k)
             cur = layout_owner!(ex, op, cur)
             cur == 0 && return
-        elseif k != K_CELL
+        elseif k != K_CELL || r != ROOT
             push!(ex.blocks[cur].ops, op)
         end
     end
@@ -412,7 +414,8 @@ function emit_block!(ex::Exporter, bi::Int, b::OutBlock)
     end
     for op in b.ops
         res = results(ir, op)
-        T = isempty(res) ? info.stmt_type[op] : value_type(ex, only(res))
+        T = isempty(res) ? info.stmt_type[op] :
+            ir.op_kind[op.id] == K_CELL ? Union{} : value_type(ex, only(res))
         flag = ir.op_flags[op.id] & ~UNUSED_FLAG | unused_flag(ex, info.unused[op], res)
         i = push_stmt!(ex, export_stmt(ex, op, ir.op_kind[op.id]), T, flag,
                        info.info[op], ir.op_loc[op.id])
@@ -483,10 +486,14 @@ function export_stmt(ex::Exporter, op::Op, k::Kind)
     elseif k == K_CELL_SET
         os = operands(ir, op)
         return length(os) == 1 ? Core.UpsilonNode() : Core.UpsilonNode(export_operand(ex, os[2]))
+    elseif k == K_CELL
+        return Core.UpsilonNode()
     elseif k == K_CELL_GET
         # the sets in code that is not exported never run
-        ss = sort!([ex.opssa[s] for s in get(ex.sets, value(only(operands(ir, op))), Op[])
-                    if haskey(ex.opssa, s)])
+        c = value(only(operands(ir, op)))
+        ss = sort!([ex.opssa[s] for s in get(ex.sets, c, Op[]) if haskey(ex.opssa, s)])
+        haskey(ex.ssa, c) && push!(ss, ex.ssa[c])
+        sort!(ss)
         return Core.PhiCNode(Any[Core.SSAValue(i) for i in ss])
     elseif k == K_JL_PHIC
         # an upsilon in code that is not exported never runs

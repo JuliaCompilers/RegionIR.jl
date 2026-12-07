@@ -15,9 +15,10 @@
 #            through `if` arms and the handlers of trys inside it (never across a loop,
 #            nor from its own handler); `return` in the function body, an `if` arm or
 #            a try's handler outside any loop, never in a protected body; `unreachable`
-#            there, anywhere in a try (code that throws stays protected, also in a
-#            loop), and right after an operation that never completes (a loop or try
-#            without an exit, an `if` whose arms both leave). The operations that own
+#            there, in a try's body or handler through `if` arms (code that throws stays
+#            protected, also in a loop around the try), and right after an operation
+#            that never completes (a loop or try without an exit, an `if` whose arms
+#            both leave). The operations that own
 #            regions are `if`, `loop`, `block` (left by its `yield` only), `try`,
 #            `scf.for` and `scf.while`, and a `cfg` island with `islands = :allow`,
 #            inside which nothing is checked.

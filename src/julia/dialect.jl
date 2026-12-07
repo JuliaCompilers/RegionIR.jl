@@ -129,9 +129,11 @@ function block_dominates(ir::IR, cfg::Op, a::Region, b::Region)
 end
 
 # Whether `op` is inside the handler of `t`, or runs only after `t` ran: `t` comes
-# first in the innermost region that holds both, and from `t` out to there it is
-# nested only in loops and blocks, each region of which nothing before it leaves (a
-# `continue` back into it aside). That is dominance in the exported code.
+# first in the innermost region that holds both, and from `t` out to there, each region
+# it is in is left only after `t` (nothing before it leaves the region, `continue` back
+# into it aside) and completes its owner only through that region (the owner does not
+# complete on entry, and its other regions do not complete it). That is dominance in
+# the exported code.
 function pops_after(ir::IR, t::Op, op::Op)
     h = regions(ir, t)[2]
     encloses(ir, h, ir.op_parent[op.id]) && return true
@@ -141,7 +143,7 @@ function pops_after(ir::IR, t::Op, op::Op)
         before_leaves(ir, r, x) && return false
         o = owner(ir, r)
         o === nothing && return false
-        ir.op_kind[o.id] in (K_LOOP, K_BLOCK) || return false
+        completes_only_through(ir, o, r) || return false
         x = o
         r = ir.op_parent[o.id]
     end
@@ -150,6 +152,25 @@ function pops_after(ir::IR, t::Op, op::Op)
         a = owner(ir, ir.op_parent[a.id])
     end
     return a != x && order(ir, x) < order(ir, a)
+end
+
+# Whether `o` completes only after its region `r` ran.
+function completes_only_through(ir::IR, o::Op, r::Region)
+    ir.op_kind[o.id] == K_CFG && return false
+    completion(o) in entry_successors(ir, o) && return false
+    for r2 in regions(ir, o)
+        r2 == r && continue
+        completes = false
+        t2 = terminator(ir, r2)
+        t2 !== nothing && !isexplicit(ir, t2) && completion(o) in region_successors(ir, o, r2) &&
+            (completes = true)
+        walk(ir, r2) do z
+            isterminator(ir.op_kind[z.id]) && isexplicit(ir, z) &&
+                any(e -> target(ir, e) == completion(o), edges(ir, z)) && (completes = true)
+        end
+        completes && return false
+    end
+    return true
 end
 
 # Whether an operation before `x` in region `r` can leave `r`.
