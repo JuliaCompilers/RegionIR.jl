@@ -75,6 +75,43 @@ end
     end
 end
 
+@testset "an unsigned counted loop after forget_facts!" begin
+    # the induction variable's type orders the range, so it stays
+    ir = counted_ir(0x7f, 0x80, 0x01; inclusive = true)
+    RegionIR.forget_facts!(ir)
+    @test RegionIR.type(ir, first(arguments(ir, only(regions(ir, first(ops(ir, ROOT))))))) == UInt8
+    @test isempty(scf_problems(ir))
+    @test run_expanded(ir) == (2, 0x80)
+end
+
+@testset "a counted loop of unknown type is not expanded" begin
+    # nothing changes, not even the while inside it, which would be expanded first
+    ir = IR([Any])
+    b = Builder(ir)
+    fo = add!(b, K_SCF_FOR, Literal(1), Literal(3), Literal(1), Literal(0); types = (Int,),
+              regions = 1, region_args = ((Any, Int),), attributes = (; inclusive = true))
+    body = only(regions(ir, fo))
+    _, s = arguments(ir, body)
+    fb = Builder(ir, body)
+    wh = add!(fb, K_SCF_WHILE, s; types = (Int,), regions = 2, region_args = ((Int,), (Int,)))
+    before, after = regions(ir, wh)
+    i, = arguments(ir, before)
+    bb = Builder(ir, before)
+    add!(bb, K_SCF_CONDITION,
+         value!(bb, K_JL_CALL, Literal(Core.Intrinsics.slt_int), i, Literal(10); type = Bool), i)
+    ab = Builder(ir, after)
+    yield!(ab, value!(ab, K_JL_CALL, Literal(Core.Intrinsics.add_int),
+                      only(arguments(ir, after)), Literal(1); type = Int))
+    yield!(fb, only(results(ir, wh)))
+    return!(b, only(results(ir, fo)))
+    ir.ext = fresh_info(Any[Tuple{}])
+    @test isempty(scf_problems(ir))
+    printed = sprint(show, MIME"text/plain"(), ir)
+    @test_throws ArgumentError expand_loops!(ir)
+    @test sprint(show, MIME"text/plain"(), ir) == printed
+    @test isempty(scf_problems(ir))
+end
+
 @testset "while with differing signatures" begin
     ir, wh = while_ir()
     @test isempty(scf_problems(ir))

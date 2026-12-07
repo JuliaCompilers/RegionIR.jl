@@ -52,7 +52,7 @@ function check_scf_for(ir::IR, op::Op)
     for (name, o) in zip((:lower, :upper, :step), operands(ir, op))
         isabsent(o) && (push!(problems, "`$name` is absent"); continue)
         S = operand_type(ir, unpack(ir, o))
-        S isa Type && T isa Type && S !== Any && S != T &&
+        S isa Type && T isa Type && S !== Any && T !== Any && S != T &&
             push!(problems, "`$name` has type $S, the induction variable $T")
     end
     st = operands(ir, op)[3]

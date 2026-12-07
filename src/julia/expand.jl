@@ -61,6 +61,13 @@ end
 # `loops` in preorder
 function expand!(ir::IR, loops::Vector{Op})
     isempty(loops) && return ir
+    # (refused before anything changes)
+    for op in loops
+        ir.op_kind[op.id] == K_SCF_FOR || continue
+        T = type(ir, first(arguments(ir, only(regions(ir, op)))))
+        T isa DataType && T <: Base.BitInteger ||
+            throw(ArgumentError("cannot expand $op: its induction variable's type $T is not a fixed-width integer"))
+    end
     drop_useindex!(ir)
     empty!(ir.domcache)
     subst = Dict{Value, Operand}()
@@ -142,7 +149,7 @@ function expand_for!(ir::IR, fo::Op)
     args = collect(arguments(ir, body))
     iv = first(args)
     T = type(ir, iv)
-    less = T isa Type && T <: Unsigned ? Core.Intrinsics.ult_int : Core.Intrinsics.slt_int
+    less = T <: Unsigned ? Core.Intrinsics.ult_int : Core.Intrinsics.slt_int
     restypes = Any[type(ir, v) for v in results(ir, fo)]
     loc = ir.op_loc[fo.id]
     b = Builder(ir, before(fo); loc)

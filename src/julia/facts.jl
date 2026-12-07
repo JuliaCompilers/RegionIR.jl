@@ -83,7 +83,8 @@ end
     forget_facts!(ir)
 
 Drop what inference derived for `ir`, before edits that change what it computes: every
-result and block argument (not the function's arguments) gets type `Any`, and lattice
+result and block argument (not the function's arguments, nor the induction variable of
+an `scf.for`, whose type orders its range) gets type `Any`, and lattice
 elements, call info and the flags the compiler derived go; the flags from the source
 (`inbounds`, inlining hints) and the function's argument types, lattice elements
 included, stay. Queries and export then answer from what is left; listeners hear
@@ -109,7 +110,12 @@ function forget_facts!(ir::IR)
             info.arg_flags[v] &= SOURCE_FLAGS       # a phi that became a `block`'s result
         end
         for r in regions(ir, op), a in arguments(ir, r)
-            forget(a)
+            # a counted loop's type orders its range: part of the operation, not a fact
+            if ir.op_kind[op.id] == K_SCF_FOR && a == first(arguments(ir, r))
+                info.lattice[a] = nothing
+            else
+                forget(a)
+            end
             info.arg_flags[a] &= SOURCE_FLAGS
         end
         ir.op_flags[op.id] &= SOURCE_FLAGS
