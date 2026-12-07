@@ -38,16 +38,12 @@ function loop_reach(ir::IR, loop::Op)
     # for re-entry, or a terminator that hands control back to its owner (`yield`), which
     # sends it to the entry of one of its regions
     preds = Dict{Op, Vector{Op}}()
-    succs = Dict{Op, Vector{Op}}()
     seen = Set{Op}()
     work = Op[]
     entries = Tuple{Op, Region}[]
     function reach(from::Union{Op, Nothing}, to::Union{Op, Nothing})
         (to === nothing || !inside(to)) && return
-        if from !== nothing
-            push!(get!(Vector{Op}, preds, to), from)
-            push!(get!(Vector{Op}, succs, from), to)
-        end
+        from === nothing || push!(get!(Vector{Op}, preds, to), from)
         to in seen || (push!(seen, to); push!(work, to))
     end
     starts = Op[]
@@ -79,24 +75,28 @@ function loop_reach(ir::IR, loop::Op)
     end
 
     # the latches: those transfers into the entry of a region whose first operation, the
-    # latch's header, dominates them (from the loop's entry): they close a cycle
-    # (the loop's only start dominates whatever is reached, as for a `loop`'s body or an
-    # `scf.for`'s; otherwise the dominators are computed)
-    idom = nothing
-    function dominates(h::Op, x::Op)
-        starts == [h] && return true
-        idom === nothing && (idom = op_dominators(starts, succs, preds))
-        haskey(idom, h) || return false
-        while true
-            x == h && return true
-            x == NO_OP && return false
-            x = idom[x]
+    # latch's header, dominates them (from the loop's entry): they close a cycle. Control
+    # enters the loop's regions only at their entries, so that is dominance in the graph
+    # of the regions, with the transfers found as its edges and node `m + 1` the entry.
+    m = length(own)
+    number = Dict(r => k for (k, r) in enumerate(own))
+    function region_of(op::Op)
+        r = ir.op_parent[op.id]
+        while !haskey(number, r)
+            r = ir.op_parent[ir.reg_owner[r.id].id]
         end
+        return number[r]
     end
+    rsuccs = [Int[] for _ in 1:m+1]
+    foreach(o -> push!(rsuccs[m+1], region_of(o)), starts)
+    foreach(((op, r),) -> push!(rsuccs[region_of(op)], number[r]), entries)
+    order, rank = reverse_postorder(rsuccs, m + 1)
+    idom = immediate_dominators(predecessors(rsuccs), order, rank)
     latches = Dict{Op, Vector{Op}}()       # per header
     for (op, r) in entries
         h = first_op(ir, r)
-        h !== nothing && dominates(h, op) && push!(get!(Vector{Op}, latches, h), op)
+        h !== nothing && dominates(idom, number[r], region_of(op)) &&
+            push!(get!(Vector{Op}, latches, h), op)
     end
 
     # for each header, backward from its latches to it, along those edges
@@ -122,77 +122,5 @@ function isloop(ir::IR, loop::Op)
     own = collect(regions(ir, loop))
     next = [Int[k for t in region_successors(ir, loop, r) if isentry(t)
                 for k in findall(==(entry_region(t)), own)] for r in own]
-    # a cycle among them: depth first, 1 on the path, 2 done
-    state = zeros(Int, length(own))
-    for s in eachindex(own)
-        state[s] == 0 || continue
-        stack = [(s, 1)]
-        state[s] = 1
-        while !isempty(stack)
-            i, k = stack[end]
-            if k > length(next[i])
-                state[i] = 2
-                pop!(stack)
-                continue
-            end
-            stack[end] = (i, k + 1)
-            j = next[i][k]
-            state[j] == 1 && return true
-            state[j] == 0 && (state[j] = 1; push!(stack, (j, 1)))
-        end
-    end
-    return false
-end
-
-# The immediate dominator of each operation reached from `starts` along `succs` (Cooper,
-# Harvey and Kennedy): `NO_OP` stands for the entry that leads to every start.
-function op_dominators(starts::Vector{Op}, succs::Dict{Op, Vector{Op}},
-                       preds::Dict{Op, Vector{Op}})
-    order = Op[]
-    visited = Set{Op}()
-    for r in starts
-        r in visited && continue
-        push!(visited, r)
-        stack = [(r, 1)]
-        while !isempty(stack)
-            x, i = stack[end]
-            ss = get(succs, x, Op[])
-            if i <= length(ss)
-                stack[end] = (x, i + 1)
-                y = ss[i]
-                y in visited || (push!(visited, y); push!(stack, (y, 1)))
-            else
-                push!(order, x)
-                pop!(stack)
-            end
-        end
-    end
-    reverse!(order)
-    rpo = Dict{Op, Int}(x => i for (i, x) in enumerate(order))
-    rpo[NO_OP] = 0
-    idom = Dict{Op, Op}(NO_OP => NO_OP)
-    isstart = Set(starts)
-    function intersect(a, b)
-        while a != b
-            while rpo[a] > rpo[b]; a = idom[a]; end
-            while rpo[b] > rpo[a]; b = idom[b]; end
-        end
-        return a
-    end
-    changed = true
-    while changed
-        changed = false
-        for x in order
-            new = x in isstart ? NO_OP : nothing
-            for p in get(preds, x, Op[])
-                haskey(idom, p) || continue
-                new = new === nothing ? p : intersect(p, new)
-            end
-            if new !== nothing && get(idom, x, nothing) != new
-                idom[x] = new
-                changed = true
-            end
-        end
-    end
-    return idom
+    return !isempty(cycles(next, Set(eachindex(own)), Set{Int}()))
 end
