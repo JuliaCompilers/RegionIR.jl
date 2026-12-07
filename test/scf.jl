@@ -173,4 +173,41 @@ end
     @test err isa ArgumentError && occursin("expand_loops!", err.msg)
 end
 
+
+@testset "expanding one loop" begin
+    # the counted loop inside a while stays a counted loop until it is expanded itself
+    ir = IR([Any, Int])
+    x = arguments(ir, ROOT)[2]
+    b = Builder(ir)
+    wh = add!(b, K_SCF_WHILE, x, Literal(0); types = (Int, Int), regions = 2,
+              region_args = ((Int, Int), (Int, Int)))
+    before, after = regions(ir, wh)
+    i, acc = arguments(ir, before)
+    bb = Builder(ir, before)
+    c = value!(bb, K_JL_CALL, Literal(Core.Intrinsics.slt_int), i, Literal(4); type = Bool)
+    add!(bb, K_SCF_CONDITION, c, i, acc)
+    ab = Builder(ir, after)
+    j, a = arguments(ir, after)
+    fo = add!(ab, K_SCF_FOR, Literal(1), j, Literal(1), a; types = (Int,), regions = 1,
+              region_args = ((Int, Int),), attributes = (; inclusive = true))
+    fb = Builder(ir, only(regions(ir, fo)))
+    k, s = arguments(ir, only(regions(ir, fo)))
+    yield!(fb, value!(fb, K_JL_CALL, Literal(Core.Intrinsics.add_int), s, k; type = Int))
+    j1 = value!(ab, K_JL_CALL, Literal(Core.Intrinsics.add_int), j, Literal(1); type = Int)
+    yield!(ab, j1, only(results(ir, fo)))
+    return!(b, last(results(ir, wh)))
+    ir.ext = fresh_info(Any[Tuple{}, Int])
+    RegionIR.expand_loop!(ir, wh)
+    @test isempty(scf_problems(ir))
+    found = RegionIR.Op[]
+    RegionIR.walk(op -> kind(ir, op) in (K_SCF_FOR, K_SCF_WHILE) && push!(found, op), ir)
+    @test found == [fo]
+    @test_throws ArgumentError CC.IRCode(ir)
+    @test_throws ArgumentError RegionIR.expand_loop!(ir, first(ops(ir, ROOT)))
+    RegionIR.expand_loop!(ir, fo)
+    back = CC.IRCode(ir)
+    CC.verify_ir(back)
+    @test rt_lower(back)(1) == 1 + 3 + 6
+end
+
 end

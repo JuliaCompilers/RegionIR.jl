@@ -39,6 +39,27 @@ function expand_loops!(ir::IR)
         k = ir.op_kind[op.id]
         (k == K_SCF_FOR || k == K_SCF_WHILE) && push!(loops, op)
     end
+    return expand!(ir, loops)
+end
+
+"""
+    expand_loop!(ir, op) -> ir
+
+Replace `scf.for` or `scf.while` `op` alone by the `core` control flow that does exactly
+the same, as [`expand_loops!`](@ref) does for all of them; the loops inside it stay. A
+consumer that can express some counted loops natively expands the others.
+"""
+function expand_loop!(ir::IR, op::Op)
+    checkop(ir, op)
+    check_idle(ir)
+    k = ir.op_kind[op.id]
+    k == K_SCF_FOR || k == K_SCF_WHILE ||
+        throw(ArgumentError("$op is a $k, not an scf.for or scf.while"))
+    return expand!(ir, [op])
+end
+
+# `loops` in preorder
+function expand!(ir::IR, loops::Vector{Op})
     isempty(loops) && return ir
     drop_useindex!(ir)
     empty!(ir.domcache)
