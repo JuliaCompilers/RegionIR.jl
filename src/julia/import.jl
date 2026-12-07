@@ -28,7 +28,8 @@ mutable struct JuliaInfo
     info::OpMap{Any}                # `CallInfo` of each statement
     stmt_type::OpMap{Any}           # statement type of a terminator, if not `Any`
     goto::OpMap{Bool}               # a `br` that was an explicit `GotoNode`
-    arg_flags::ValueMap{UInt32}     # flags of the phi a block argument stands for
+    arg_flags::ValueMap{UInt32}     # flags of the phi a value stands for (a block
+                                    # argument, or a result of a `block` or `if`)
     arg_loc::ValueMap{Loc}          # location of that phi
     unused::OpMap{Bool}             # imported with `IR_FLAG_UNUSED` (see facts.jl)
     arg_unused::ValueMap{Bool}      # the same for a phi

@@ -25,7 +25,8 @@ public IR, Op, Value, Region, Use, Edge, Target, Slot, Kind, Operand,
        listen!, unlisten!, EditEvent,
        invalidate_facts!, refines, CHECK_EDITS, forget_facts!,
        JuliaInfo, julia_info, ImportError, structurize, code_structured, lattice,
-       known_constant, callee, source_location
+       known_constant, callee, source_location,
+       LiftError, natural_loop
 
 # the core: no dependency on the Julia compiler
 include("core/ids.jl")
@@ -43,6 +44,12 @@ include("core/print.jl")
 # dialects
 include("dialects/core.jl")
 include("dialects/test.jl")
+
+# structurization: lifts from the `cfg` form, profiles, loop analysis
+include("structurize/cfg.jl")
+include("structurize/exits.jl")
+include("structurize/profiles.jl")
+include("structurize/loops.jl")
 
 # the Julia layer: the `julia` dialect, import from and export to `IRCode`
 using Compiler: Compiler as CC

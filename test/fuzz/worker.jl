@@ -4,11 +4,13 @@
 #
 # Generates the programs `fz_START` ... with the generator of the try/catch fuzzer
 # (`gen.jl` in `ENV["FUZZDIR"]`, by default ~/Julia/tmp/irstructurizer-fuzz), takes each
-# through BACKEND (`legacy` or `cfg`, see test/setup.jl) at a few argument types and
-# optimization stops, runs it, and appends one line per configuration to OUT:
-# seed, argument type, `optimize_until`, `promote`, class, message. The class is `pass`,
-# `mismatch`, `reject` (the backend refused the input), `internal_*` (it failed), or
-# `invalid` (the generated program does not compile).
+# through BACKEND (`legacy`, `cfg` or `exits`, see test/setup.jl) at a few argument types
+# and optimization stops, runs it, and appends one line per configuration to OUT:
+# seed, argument type, `optimize_until`, `promote`, class, message. For `exits` the
+# `promote` column holds how the lift went instead: `accepted`, or why the function
+# stayed a `cfg` island (`exceptions`, `irreducible`). The class is `pass`, `mismatch`,
+# `reject` (the backend refused the input), `internal_*` (it failed), or `invalid` (the
+# generated program does not compile).
 
 using Test, Random
 import IRStructurizer, RegionIR
@@ -23,9 +25,11 @@ const EXTRA = [(Int, 3), (Int, 5), (Any, nothing), (Any, 3), (Any, 5)]
 
 oneline(s) = replace(first(split(s, "\n")), '\t' => ' ')[1:min(end, 400)]
 
-isreject(e) = e isa IRStructurizer.UnstructuredControlFlowError || e isa RegionIR.ImportError
+isreject(e) = e isa IRStructurizer.UnstructuredControlFlowError || e isa RegionIR.ImportError ||
+              e isa RegionIR.LiftError
 
 function run_config(backend, f, T, ou, promote)
+    EXITS_LAST[] = :none
     ir = try
         ir, _ = only(code_ircode(f, Tuple{T}; optimize_until = ou))
         roundtrip(backend, ir; exceptions = :structured, promote)
@@ -67,12 +71,13 @@ function main(start, count, outfile, backend)
                 catch e
                     (:harness, oneline(sprint(showerror, e)))
                 end
-                println(io, "$seed\t$T\t$ou\t$promote\t$cls\t$msg")
+                col = backend isa ExitsBackend ? EXITS_LAST[] : promote
+                println(io, "$seed\t$T\t$ou\t$col\t$cls\t$msg")
                 flush(io)
             end
         end
     end
 end
 
-const BACKEND = Dict("legacy" => LEGACY, "cfg" => CFG)[get(ARGS, 4, "cfg")]
+const BACKEND = Dict("legacy" => LEGACY, "cfg" => CFG, "exits" => EXITS)[get(ARGS, 4, "cfg")]
 main(parse(Int, ARGS[1]), parse(Int, ARGS[2]), ARGS[3], BACKEND)

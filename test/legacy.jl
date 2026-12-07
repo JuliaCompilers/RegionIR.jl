@@ -22,21 +22,23 @@ using IRStructurizer: Block, ControlFlowOp, IfOp, ForOp, WhileOp, LoopOp,
                       validate_scf, validate_terminators, validate_ssa_defs,
                       statements, BlockArgument, SourceLocation
 
-"""IRStructurizer's lowering of a function, and RegionIR's round trip of that."""
+"""IRStructurizer's lowering of a function, and RegionIR's round trips of that."""
 struct BothLowered
     legacy::Core.OpaqueClosure
     cfg::Core.OpaqueClosure
+    exits::Core.OpaqueClosure
 end
 (l::BothLowered)(args...) = l.legacy(args...)
 
 function rt_lower(sci::IRStructurizer.StructuredIRCode)
     ir = CC.IRCode(sci)
-    return BothLowered(rt_lower(ir), rt_lower(roundtrip(CFG, ir)))
+    return BothLowered(rt_lower(ir), rt_lower(roundtrip(CFG, ir)), rt_lower(roundtrip(EXITS, ir)))
 end
 
 function rt_compare(log::Vector{Any}, f, oc::BothLowered, inputs)
     problems = rt_compare(log, f, oc.legacy, inputs)
     append!(problems, ["cfg: " * p for p in rt_compare(log, f, oc.cfg, inputs)])
+    append!(problems, ["exits: " * p for p in rt_compare(log, f, oc.exits, inputs)])
     return problems
 end
 

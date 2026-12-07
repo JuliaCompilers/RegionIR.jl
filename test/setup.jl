@@ -49,6 +49,28 @@ function build_ir(blocks::Vector, argtypes::Vector)
     end
 end
 
+# `build_ir` leaves out the predecessor 0 that `compute_basic_blocks` gives the entry
+# block and every handler block.
+function entry_preds!(ir; handlers = Int[])
+    for b in [1; handlers]
+        0 in ir.cfg.blocks[b].preds || push!(ir.cfg.blocks[b].preds, 0)
+    end
+    return ir
+end
+
+# `ir` with its valid worlds set to `w1:w2` (1.12 and later).
+with_worlds(ir, w1, w2) = CC.IRCode(ir.stmts, ir.cfg, ir.debuginfo, ir.argtypes, ir.meta,
+                                    ir.sptypes, CC.WorldRange(w1, w2))
+current_worlds(ir) = @static VERSION >= v"1.12-" ?
+    with_worlds(ir, Base.get_world_counter(), Base.get_world_counter()) : ir
+
+# The Julia layer's data for an `IR` built by hand with these argument types.
+function fresh_info(argtypes)
+    code = current_worlds(build_ir([(stmts = [(Core.ReturnNode(nothing), Any)], succs = Int[])],
+                                   argtypes))
+    return RegionIR.julia_info(RegionIR.IR(code))
+end
+
 #=============================================================================
  Backends
 =============================================================================#
@@ -61,12 +83,24 @@ struct LegacyBackend <: Backend end
 """RegionIR: `IRCode` to an `IR` in `:cfg` form, verified, and back."""
 struct CFGBackend <: Backend end
 
+"""
+RegionIR: `IRCode` to an `IR` lifted to the `:exits` profile, verified, and back. Input
+the lift does not structure yet (exception handling, irreducible control flow) stays a
+`cfg` island; `EXITS_OUTCOMES` counts how each input went.
+"""
+struct ExitsBackend <: Backend end
+
 const LEGACY = LegacyBackend()
 const CFG = CFGBackend()
-const BACKENDS = Backend[LEGACY, CFG]
+const EXITS = ExitsBackend()
+const BACKENDS = Backend[LEGACY, CFG, EXITS]
 
 Base.nameof(::LegacyBackend) = :legacy
 Base.nameof(::CFGBackend) = :cfg
+Base.nameof(::ExitsBackend) = :exits
+
+const EXITS_OUTCOMES = Dict{Symbol, Int}()
+const EXITS_LAST = Ref(:none)       # the outcome of the latest round trip
 
 """
     roundtrip(backend, ir::IRCode; kwargs...) -> IRCode
@@ -79,6 +113,20 @@ roundtrip(::LegacyBackend, ir::CC.IRCode; kwargs...) =
 function roundtrip(::CFGBackend, ir::CC.IRCode; kwargs...)
     r = RegionIR.IR(ir)
     RegionIR.verify(r)
+    return CC.IRCode(r)
+end
+function roundtrip(::ExitsBackend, ir::CC.IRCode; kwargs...)
+    r = RegionIR.IR(ir)
+    outcome = try
+        RegionIR.lift!(r)
+        :accepted
+    catch err
+        err isa RegionIR.LiftError && err.reason in (:exceptions, :irreducible) || rethrow()
+        err.reason
+    end
+    EXITS_OUTCOMES[outcome] = get(EXITS_OUTCOMES, outcome, 0) + 1
+    EXITS_LAST[] = outcome
+    RegionIR.verify(r; profile = :exits, islands = outcome === :accepted ? :forbid : :allow)
     return CC.IRCode(r)
 end
 

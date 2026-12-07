@@ -104,7 +104,10 @@ function forget_facts!(ir::IR)
         push!(changed, v)
     end
     walk(ir) do op
-        foreach(forget, results(ir, op))
+        for v in results(ir, op)
+            forget(v)
+            info.arg_flags[v] &= SOURCE_FLAGS       # a phi that became a `block`'s result
+        end
         for r in regions(ir, op), a in arguments(ir, r)
             forget(a)
             info.arg_flags[a] &= SOURCE_FLAGS
@@ -132,3 +135,11 @@ function used_values(ir::IR)
     end
     return used
 end
+
+# A block argument with one input is replaced by it (by a lift) only where the input is a
+# value or plain data that claims no less than the argument: a binding is read where it
+# is used, and an expression Julia evaluates in place of an argument (`boundscheck`,
+# `static_parameter`) is evaluated there too.
+aliasable(info::JuliaInfo, ir::IR, arg::Value, input::Operand) =
+    (isvalue(input) || isliteral(input) && !(literal(ir, input) isa Expr)) &&
+    refines(info, ir, input, Operand(arg))
