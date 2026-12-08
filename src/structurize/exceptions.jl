@@ -430,18 +430,23 @@ depth_out(e::EHGraph, b::Int) = length(something(e.out[b], Op[]))
 # The trys whose body or handler holds block `x`.
 holding_trys(e::EHGraph, x::Int) = (ti for ti in values(e.tries) if x in ti.R || x in ti.H)
 
-# The blocks a conditional branch in block `x` may have in its arms: those inside the
-# same protected bodies as `x`, and not past the continuation of a try that holds it.
-function arm_region(g, x::Int)
-    e = g.eh
-    e === nothing && return Set(1:length(g.blocks))
-    s = e.stack[x]
-    out = Set{Int}(y for y in 1:length(g.blocks) if s !== nothing && isprefix(s, e.stack[y]))
-    for ti in holding_trys(e, x)
-        ti.cont == 0 || setdiff!(out, dominated(g, ti.cont, 1:length(g.blocks)))
-    end
-    return out
+# The blocks a conditional branch in block `x` may have in its arms: those inside every
+# protected body `x` is in (and perhaps in more), and not past the continuation of a try
+# that holds `x`.
+struct ArmRegion
+    stacks::Vector{Union{Nothing, Vector{Op}}}  # the handlers active at each block
+    stack::Vector{Op}                           # and at `x`
+    idom::Vector{Int}
+    conts::Vector{Int}                          # the continuations of the trys holding `x`
 end
+
+# (`x` is reached)
+arm_region(g, x::Int) =
+    ArmRegion(g.eh.stack, g.eh.stack[x], g.idom,
+              [ti.cont for ti in holding_trys(g.eh, x) if ti.cont != 0])
+
+Base.in(y::Int, a::ArmRegion) =
+    isprefix(a.stack, a.stacks[y]) && !any(k -> dominates(a.idom, k, y), a.conts)
 
 # Whether the edge from a branch in block `x` (or its arms) into `s` leaves a protected
 # body around `x`: a `break` to that try in the lift, not a continuation.
