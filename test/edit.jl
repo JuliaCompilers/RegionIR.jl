@@ -974,6 +974,50 @@ end
     @test all(k -> get(outcomes, k => :applied, 0) > 0, 1:10)
 end
 
+# The end of a lift rewrites the operand and result pools to hold only what live
+# operations use (`compact!`): handles, operands and results are as before, and a use
+# index, if there was one, still matches a scan (tokens included) and keeps up with later
+# edits; an IR without one stays without.
+@testset "compacting the pools" begin
+    snapshot(ir) = [(op, kind(ir, op), collect(all_operands(ir, op)), collect(results(ir, op)))
+                    for op in all_ops(ir)]
+    nlive(f, ir) = sum(id -> isalive(ir, Op(Int32(id))) ? length(f(ir, Op(Int32(id)))) : 0,
+                       1:RegionIR.nops(ir))
+    for seed in 1:12, warm in (false, true)
+        rng = Xoshiro(seed)
+        ir, s = isodd(seed) ? sample() : sample_cfg()
+        root = first(arguments(ir, ROOT))
+        uses(ir, root)
+        eff = RegionIR.insert!(ir, before(terminator(ir, ROOT)), K_TEST_EFFECT, root)
+        ref = RegionIR.insert!(ir, after(eff), K_TEST_REF, Token(eff))
+        foreach(_ -> random_edit!(rng, ir, root), 1:40)
+        # a live operation outside any region keeps its words and results
+        loose = RegionIR.insert!(ir, before(terminator(ir, ROOT)), K_TEST_ADD, root, root;
+                                 types = (Int,))
+        RegionIR.unlink!(ir, loose)
+        warm || drop_useindex!(ir)
+        text, snap = printed(ir), [snapshot(ir); (loose, K_TEST_ADD, collect(all_operands(ir, loose)), collect(results(ir, loose)))]
+        vals = Value[v for (_, _, _, res) in snap for v in res]
+        before_uses = warm ? [Set(uses(ir, v)) for v in vals] : nothing
+        RegionIR.compact!(ir)
+        @test printed(ir) == text &&
+              [snapshot(ir); (loose, K_TEST_ADD, collect(all_operands(ir, loose)), collect(results(ir, loose)))] == snap
+        @test length(ir.operands) == nlive(all_operands, ir)
+        @test length(ir.results) == nlive(results, ir)
+        @test has_useindex(ir) == warm
+        if warm
+            @test index_ok(ir) && [Set(uses(ir, v)) for v in vals] == before_uses
+            @test RegionIR.token_uses(ir, eff) == (isalive(ir, ref) ? [Use(ref, 1)] : Use[])
+            @test count(u -> u.op == loose, uses(ir, root)) == 2
+        end
+        for _ in 1:20
+            random_edit!(rng, ir, root)
+            @test well_formed(ir)
+        end
+        @test !warm || has_useindex(ir)
+    end
+end
+
 @testset "facts are the editor's" begin
     # a constant reaches a call through a block argument; inference typed both
     code = build_ir([

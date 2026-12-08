@@ -160,6 +160,14 @@ function check_kept_index(r)
     RegionIR.has_useindex(r) || error("the use index was dropped")
     isempty(RegionIR.check_useindex(r)) || error("the use index differs from a scan")
 end
+# Whether the operand and result pools of `ir` hold only what its live operations use,
+# as a lift leaves them.
+function packed(ir)
+    live = [RegionIR.Op(Int32(id)) for id in 1:RegionIR.nops(ir) if RegionIR.isalive(ir, RegionIR.Op(Int32(id)))]
+    return length(ir.operands) == sum(op -> length(RegionIR.all_operands(ir, op)), live) &&
+           length(ir.results) == sum(op -> length(RegionIR.results(ir, op)), live)
+end
+
 # `ir` imported and lifted to `:exits`, and how the lift went; with `warm`, the use index
 # is built before the lift.
 function lift_exits(ir::CC.IRCode; warm::Bool = false)

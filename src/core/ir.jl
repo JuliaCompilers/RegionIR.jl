@@ -506,6 +506,40 @@ function order(ir::IR, op::Op)
     return ir.op_order[op.id]
 end
 
+# Rewrite the operand and result pools to hold only the ranges of live operations (linked
+# or not), in id order, in vectors of their size; for the end of a lift, which leaves most
+# of them unused. Ids, and everything keyed by them, stay. The use index links operand
+# words by position: if there is one it is built again, and an IR without one stays
+# without. Views of operands and results taken before expire.
+function compact!(ir::IR)
+    nw = nr = 0
+    for id in 1:nops(ir)
+        ir.op_kind[id] == NO_KIND && continue
+        nw += ir.op_nopnd[id]
+        nr += ir.op_nres[id]
+    end
+    words = Vector{Operand}(undef, nw)
+    res = Vector{Value}(undef, nr)
+    pw = pr = Int32(0)
+    for id in 1:nops(ir)
+        if ir.op_kind[id] == NO_KIND
+            ir.op_nopnd[id] = ir.op_nown[id] = ir.op_nres[id] = 0
+        else
+            copyto!(words, pw + 1, ir.operands, ir.op_opnd[id] + 1, ir.op_nopnd[id])
+            copyto!(res, pr + 1, ir.results, ir.op_res[id] + 1, ir.op_nres[id])
+        end
+        ir.op_opnd[id], ir.op_res[id] = pw, pr
+        pw += ir.op_nopnd[id]
+        pr += ir.op_nres[id]
+    end
+    ir.operands, ir.results = words, res
+    if ir.useindex !== nothing
+        ir.useindex = nothing
+        useindex!(ir)
+    end
+    return ir
+end
+
 """
     copy_ext(ext) -> ext
 

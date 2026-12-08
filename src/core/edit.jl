@@ -130,23 +130,29 @@ end
 
 ## operand words
 
+# Room for `m` entries in place of the range of `n` entries after index `base` of
+# `pool`: the range itself if it is long enough or last in the pool (which then grows),
+# otherwise a fresh range at the end, leaving the old one unused. Returns the base of
+# the range.
+function reserve!(pool::Vector, base::Int32, n::Int32, m::Integer)
+    m <= n && return base
+    if base + n == length(pool)
+        resize!(pool, base + m)
+        return base
+    end
+    new = Int32(length(pool))
+    resize!(pool, new + m)
+    return new
+end
+
 # Replace `op`'s operand words: `words` holds its own operands followed by each edge's
-# arguments, `lens` the number of arguments of each explicit edge. The words are written
-# in place when they fit, and otherwise to a fresh range at the end of the pool; the old
-# range is left unused.
+# arguments, `lens` the number of arguments of each explicit edge.
 function set_words!(ir::IR, op::Op, words::Vector{Operand}, lens::Vector{Int})
     length(lens) == ir.op_nedges[op.id] || error("edge count cannot change")
     unindex_op!(ir, op)
     n = length(words)
-    if n > ir.op_nopnd[op.id]
-        ir.op_opnd[op.id] = Int32(length(ir.operands))
-        append!(ir.operands, words)
-    else
-        base = ir.op_opnd[op.id]
-        for (k, w) in enumerate(words)
-            ir.operands[base + k] = w
-        end
-    end
+    base = ir.op_opnd[op.id] = reserve!(ir.operands, ir.op_opnd[op.id], ir.op_nopnd[op.id], n)
+    copyto!(ir.operands, base + 1, words, 1, n)
     ir.op_nopnd[op.id] = Int32(n)
     off = n - sum(lens; init = 0)
     ir.op_nown[op.id] = Int32(off)
@@ -925,12 +931,10 @@ function add_slot!(ir::IR, t::Target, @nospecialize(T))
     isentry(t) && return add_region_arg!(ir, Region(t.id), T)
     op = Op(t.id)
     base, n = ir.op_res[op.id], ir.op_nres[op.id]
-    if base + n != length(ir.results)       # not last in the pool: move them there
-        ir.op_res[op.id] = Int32(length(ir.results))
-        append!(ir.results, ir.results[base+1:base+n])
-    end
+    new = ir.op_res[op.id] = reserve!(ir.results, base, n, n + 1)
+    new == base || copyto!(ir.results, new + 1, ir.results, base + 1, n)
     v = new_value!(ir, T, op.id, n + 1)
-    push!(ir.results, v)
+    ir.results[new + n + 1] = v
     ir.op_nres[op.id] += Int32(1)
     return v
 end
