@@ -110,7 +110,7 @@ end
 const K_SCF_FOR = register_kind!(:scf, :for;
     operands = [:lower, :upper, :step, Symbol("init...")], results = -1, regions = 1,
     attributes = [:inclusive => Bool], owner = SCF_FOR_OWNER, check = check_scf_for,
-    removable = true)
+    summary = STRUCTURAL_REMOVABLE)
 
 # `scf.while %init...`: the `before` region, entered with `init`, ends in
 # `scf.condition %c, %payload...`, which runs the `after` region with the payload if `c`
@@ -143,9 +143,10 @@ end
 
 const K_SCF_CONDITION = register_kind!(:scf, :condition;
     operands = [:cond, Symbol("payload...")], terminator = OWNER_DIRECTED, forwarded = 2,
-    check = check_scf_condition)
+    check = check_scf_condition, summary = STRUCTURAL)
 const K_SCF_WHILE = register_kind!(:scf, :while; operands = [Symbol("init...")],
-    results = -1, regions = 2, owner = SCF_WHILE_OWNER, check = check_scf_while)
+    results = -1, regions = 2, owner = SCF_WHILE_OWNER, check = check_scf_while,
+    summary = STRUCTURAL)
 
 
 ## editing the carries

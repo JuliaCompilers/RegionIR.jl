@@ -109,7 +109,8 @@ struct KindInfo
     owner::Union{Nothing, RegionOwner}
     printer::Any                        # nothing, or (io, ir, op, indent) -> Nothing
     check::Any                          # nothing, or (ir, op) -> problems (`String`s)
-    removable::Any                      # a `Bool`, or (ir, op) -> Bool; see `removable`
+    summary::Any                        # what running an operation does, or
+                                        # (ir, op) -> that; see `register_kind!`
 end
 
 # The descriptions, by kind number: open addressing over a table that is never more than
@@ -118,7 +119,7 @@ end
 # publishes the copy, so lookups take no lock.
 const NO_KINDINFO = KindInfo(NO_KIND, :none, :none, OperandRole[], 0, Pair{Symbol, Type}[],
                              0, NOT_TERMINATOR, EdgeClass[], 0, 1, UInt32(0), nothing,
-                             nothing, nothing, false)
+                             nothing, nothing, nothing)
 mutable struct KindTable
     @atomic slots::Vector{KindInfo}
 end
@@ -166,11 +167,22 @@ function Base.show(io::IO, k::Kind)
     info === nothing ? print(io, "<kind #", k.id, ">") : print(io, info.dialect, ".", info.name)
 end
 
+const MEMORY_CLASSES = (:none, :read, :write, :ordered)
+
+function check_summary(dialect, name, s::NamedTuple)
+    (; removable, speculatable, repeatable, memory) = s
+    keys(s) == (:removable, :speculatable, :repeatable, :memory) &&
+        removable isa Bool && speculatable isa Bool && repeatable isa Bool &&
+        memory in MEMORY_CLASSES ||
+        error("$dialect.$name: a summary is `(; removable::Bool, speculatable::Bool, repeatable::Bool, memory)` with `memory` one of $MEMORY_CLASSES")
+    return s
+end
+
 """
     register_kind!(dialect, name; operands=[], results=0, attributes=[], regions=0,
                    terminator=NOT_TERMINATOR, edges=[], min_edges=length(edges),
                    forwarded=1, effects=0, owner=nothing, printer=nothing,
-                   check=nothing, removable=false) -> Kind
+                   check=nothing, removable=false, summary) -> Kind
 
 Register a kind. Registering the same kind again with an identical description returns
 the existing kind. A package registers its dialect from `__init__`; its kinds are
@@ -185,10 +197,23 @@ given, returns the problems with `op` that the description cannot express (which
 terminator ends each region, operand relations), as strings; the verifier reports them.
 Only [`verify`](@ref) runs it, on IR that is otherwise well formed.
 
-`removable` says whether an operation of the kind may be erased when nothing uses its
-results (see [`removable`](@ref)): `true`, `false` (the default), or a function
-`(ir, op) -> Bool`. For a kind that owns regions it answers for the operation itself,
-not for what its regions hold.
+`summary` says what running an operation of the kind does, for the effect queries
+([`removable`](@ref), [`speculatable`](@ref), [`interferes`](@ref)) and the passes:
+a `NamedTuple` `(; removable, speculatable, repeatable, memory)`, or a function
+`(ir, op) -> NamedTuple` for a kind whose operations differ. `removable`: it may be
+erased when nothing uses its results (it has no effect, does not throw, terminates).
+`speculatable`: it may also run where it did not, and then gives the same result as
+where it did. `repeatable`: run again with the same operands and the same memory, it
+gives the same result and has no effect (it may throw). `memory`: `:none` (it neither
+reads nor writes memory), `:read`, `:write` (it may write, or do anything else that must
+not be reordered), or `:ordered` (it reads or writes, but its order against every other
+`:ordered` operation of its dialect is carried by its operands: the dialect threads
+tokens through all of its operations that may touch the same memory, so two that no
+chain of operands orders touch disjoint memory; `:ordered` operations of two dialects
+may conflict). For a kind that owns regions it answers for the operation itself,
+not for what its regions hold. The default claims nothing: not removable, not
+speculatable, not repeatable, `:write`. `removable = true` is short for a summary that
+claims only that.
 """
 function register_kind!(dialect::Symbol, name::Symbol;
                         operands = OperandRole[], results::Int = 0,
@@ -197,7 +222,8 @@ function register_kind!(dialect::Symbol, name::Symbol;
                         edges = EdgeClass[], min_edges::Int = length(edges),
                         forwarded::Int = 1, effects::Integer = 0,
                         owner::Union{Nothing, RegionOwner} = nothing,
-                        printer = nothing, check = nothing, removable = false)
+                        printer = nothing, check = nothing, removable::Bool = false,
+                        summary = nothing)
     roles = OperandRole[r isa OperandRole ? r : _role(r) for r in operands]
     for (i, r) in enumerate(roles)
         r.variadic && i != length(roles) &&
@@ -230,6 +256,13 @@ function register_kind!(dialect::Symbol, name::Symbol;
     # converted before the table is read: a conversion that registers a kind itself
     # would otherwise be lost when this registration publishes its copy
     effects = UInt32(effects)
+    removable && summary !== nothing &&
+        error("$dialect.$name: give `removable` in the `summary`")
+    if summary === nothing
+        summary = (; removable, speculatable = false, repeatable = false, memory = :write)
+    elseif summary isa NamedTuple
+        summary = check_summary(dialect, name, summary)
+    end
     @lock KINDS_LOCK begin
         slots = @atomic :acquire KINDS.slots
         i = find_slot(slots, k)
@@ -243,7 +276,7 @@ function register_kind!(dialect::Symbol, name::Symbol;
                    old.min_edges == min_edges && old.forwarded == forwarded &&
                    old.effects == effects && old.owner === owner &&
                    old.printer === printer && old.check === check &&
-                   old.removable === removable
+                   old.summary === summary
             same || error("kind $dialect.$name is already registered with a different description")
             return k
         end
@@ -258,7 +291,7 @@ function register_kind!(dialect::Symbol, name::Symbol;
         end
         new[i] = KindInfo(k, dialect, name, roles, results, attrs, regions, terminator,
                           edges, min_edges, forwarded, effects, owner, printer,
-                          check, removable)
+                          check, summary)
         @atomic :release KINDS.slots = new
     end
     return k

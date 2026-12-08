@@ -106,6 +106,16 @@ function known_constant(ir::IR, o::Operand)
 end
 known_constant(ir::IR, v::Value) = const_of(lattice(ir, v))
 
+# Whether operand `o` stands for the same value wherever the operation runs: not a
+# binding, which another operation may assign, and not something Julia evaluates where
+# it is used (an `Expr`; on 1.12+ a binding partition read in place).
+function evaluated_once(ir::IR, o::Operand)
+    isbinding(o) && return false
+    isliteral(o) || return true
+    x = literal(ir, o)
+    return !(x isa Expr) && !(isdefined(Core, :BindingPartition) && x isa Core.BindingPartition)
+end
+
 """
     callee(ir, op) -> Union{Some, Nothing}
 

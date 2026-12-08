@@ -244,8 +244,8 @@ walk(f, ir::IR) = walk(f, ir, ROOT)
     removable(ir, op) -> Bool
 
 Whether `op` may be erased when nothing uses its results: running it has no effect, does
-not throw and terminates. Its kind answers (see [`register_kind!`](@ref)); a kind that
-does not answer is not removable. An operation that owns regions is removable only if
+not throw and terminates. Its kind answers (the `summary` of [`register_kind!`](@ref)); a
+kind that does not answer is not removable. An operation that owns regions is removable only if
 everything nested in it is, and nothing inside leaves it other than to complete it or an
 operation inside it: no `return`, no `unreachable`, no exit to an enclosing operation.
 A terminator is not removable.
@@ -267,11 +267,64 @@ function removable(ir::IR, op::Op)
     return true
 end
 
-# What the kind of `op` answers for `op` itself.
-function removable_itself(ir::IR, op::Op)
-    r = kindinfo(ir.op_kind[op.id]).removable
-    return r isa Bool ? r : r(ir, op)::Bool
+# What the kind of `op` says running `op` itself does (see `register_kind!`).
+function effect_summary(ir::IR, op::Op)
+    s = kindinfo(ir.op_kind[op.id]).summary
+    s isa NamedTuple && return s
+    t = s(ir, op)::@NamedTuple{removable::Bool, speculatable::Bool, repeatable::Bool,
+                               memory::Symbol}
+    t.memory in MEMORY_CLASSES ||
+        throw(ArgumentError("$(ir.op_kind[op.id]): memory class $(t.memory) is not one of $MEMORY_CLASSES"))
+    return t
 end
+
+removable_itself(ir::IR, op::Op) = effect_summary(ir, op).removable
+
+"""
+    speculatable(ir, op) -> Bool
+
+Whether `op` may also run where it did not run before (hoisted out of a branch or a loop),
+and then gives the same result as where it did. Its kind answers (the `summary` of
+[`register_kind!`](@ref)). An operation that owns regions is not speculatable.
+"""
+function speculatable(ir::IR, op::Op)
+    checkop(ir, op)
+    ir.op_regions[op.id] == 0 || return false
+    return effect_summary(ir, op).speculatable
+end
+
+"""
+    interferes(ir, a, b) -> Bool
+
+Whether operations `a` and `b` may conflict through memory if their order were changed:
+one may write what the other reads or writes, and their order is not carried by their
+operands. An operation that owns regions conflicts as everything inside it does. `false`
+says nothing about control (whether either may throw or leave its region), about the
+visibility of operands, or about speculation, which are asked separately.
+"""
+function interferes(ir::IR, a::Op, b::Op)
+    checkop(ir, a)
+    checkop(ir, b)
+    ma, mb = memory_effects(ir, a), memory_effects(ir, b)
+    return any(x -> any(y -> conflict(x, y), mb), ma)
+end
+
+# The memory classes of `op` and everything inside it, without `:none`, each with its
+# dialect (what `:ordered` is relative to).
+function memory_effects(ir::IR, op::Op)
+    out = Set{Tuple{Symbol, Symbol}}()
+    add(x) = (m = effect_summary(ir, x).memory;
+              m === :none || push!(out, (m, kindinfo(ir.op_kind[x.id]).dialect)))
+    add(op)
+    ir.op_regions[op.id] == 0 && return out
+    foreach(r -> walk(add, ir, r), regions(ir, op))
+    return out
+end
+
+# Whether operations of memory classes `x` and `y` (neither `:none`), with their
+# dialects, may conflict: two `:ordered` ones do not if one dialect orders both.
+conflict((x, dx)::Tuple{Symbol, Symbol}, (y, dy)::Tuple{Symbol, Symbol}) =
+    !(x === :read && y === :read) && !(x === :ordered && y === :ordered && dx === dy)
 
 # Whether terminator `t`, inside `op`, transfers only to targets inside `op` or to its
 # completion. One without edges (`unreachable`) does not complete anything.
