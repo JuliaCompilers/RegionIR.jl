@@ -112,9 +112,7 @@ struct KindInfo
     edges::Vector{EdgeClass}            # EXPLICIT: the class of each edge
     min_edges::Int                      # EXPLICIT: trailing edges beyond this are optional
     forwarded::Int                      # OWNER_DIRECTED: first forwarded operand
-    effects::UInt32
     owner::Union{Nothing, RegionOwner}
-    printer::Any                        # nothing, or (io, ir, op, indent) -> Nothing
     check::Any                          # nothing, or (ir, op) -> problems (`String`s)
     summary::Any                        # what running an operation does, or
                                         # (ir, op) -> that; see `register_kind!`
@@ -125,8 +123,8 @@ end
 # Registration copies the table (doubling it when it would be more than half full) and
 # publishes the copy, so lookups take no lock.
 const NO_KINDINFO = KindInfo(NO_KIND, :none, :none, OperandRole[], 0, Pair{Symbol, Type}[],
-                             0, Symbol[], NOT_TERMINATOR, EdgeClass[], 0, 1, UInt32(0), nothing,
-                             nothing, nothing, nothing)
+                             0, Symbol[], NOT_TERMINATOR, EdgeClass[], 0, 1, nothing, nothing,
+                             nothing)
 mutable struct KindTable
     @atomic slots::Vector{KindInfo}
 end
@@ -188,8 +186,8 @@ end
 """
     register_kind!(dialect, name; operands=[], results=0, attributes=[], regions=0,
                    terminator=NOT_TERMINATOR, edges=[], min_edges=length(edges),
-                   forwarded=1, effects=0, owner=nothing, printer=nothing,
-                   check=nothing, removable=false, summary) -> Kind
+                   forwarded=1, owner=nothing, check=nothing, removable=false,
+                   summary) -> Kind
 
 Register a kind. Registering the same kind again with an identical description returns
 the existing kind. A package registers its dialect from `__init__`; its kinds are
@@ -230,9 +228,9 @@ function register_kind!(dialect::Symbol, name::Symbol;
                         attributes = Pair{Symbol, Type}[], regions = 0,
                         terminator::TerminatorClass = NOT_TERMINATOR,
                         edges = EdgeClass[], min_edges::Int = length(edges),
-                        forwarded::Int = 1, effects::Integer = 0,
+                        forwarded::Int = 1,
                         owner::Union{Nothing, RegionOwner} = nothing,
-                        printer = nothing, check = nothing, removable::Bool = false,
+                        check = nothing, removable::Bool = false,
                         summary = nothing)
     roles = OperandRole[r isa OperandRole ? r : _role(r) for r in operands]
     allunique(r.name for r in roles) || error("$dialect.$name: two operand roles have the same name")
@@ -267,9 +265,6 @@ function register_kind!(dialect::Symbol, name::Symbol;
 
     occursin('.', String(dialect)) && error("a dialect name cannot contain `.`: $dialect")
     k = Kind(kind_id(dialect, name))
-    # converted before the table is read: a conversion that registers a kind itself
-    # would otherwise be lost when this registration publishes its copy
-    effects = UInt32(effects)
     removable && summary !== nothing &&
         error("$dialect.$name: give `removable` in the `summary`")
     if summary === nothing
@@ -289,8 +284,7 @@ function register_kind!(dialect::Symbol, name::Symbol;
                    old.region_names == region_names &&
                    old.terminator == terminator && old.edges == edges &&
                    old.min_edges == min_edges && old.forwarded == forwarded &&
-                   old.effects == effects && old.owner === owner &&
-                   old.printer === printer && old.check === check &&
+                   old.owner === owner && old.check === check &&
                    old.summary === summary
             same || error("kind $dialect.$name is already registered with a different description")
             return k
@@ -306,8 +300,7 @@ function register_kind!(dialect::Symbol, name::Symbol;
         end
         new[i] = KindInfo(k, dialect, name, roles, results, attrs, regions, region_names,
                           terminator,
-                          edges, min_edges, forwarded, effects, owner, printer,
-                          check, summary)
+                          edges, min_edges, forwarded, owner, check, summary)
         @atomic :release KINDS.slots = new
     end
     return k

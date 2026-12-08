@@ -93,7 +93,7 @@ struct HoldsBits; v::Value; end
     @test_throws ErrorException register_kind!(:test, :add; operands = [:x], results = 1)
     @test_throws ErrorException register_kind!(:test, :add; operands = [:lhs, :rhs],
                                                results = 1, removable = true,
-                                               printer = (io, ir, op) -> nothing)
+                                               check = (ir, op) -> String[])
     # exits are sealed in core
     @test_throws ErrorException register_kind!(:ext, :jump; terminator = EXPLICIT,
                                                edges = [EDGE_COMPLETION])
@@ -447,11 +447,10 @@ end end
     @test occursin("core.continue ^2(", str)
     @test occursin("core.break #$(lp.id)(", str)
     @test occursin("core.return %", str)
-    # every region is printed, also those of a kind with its own line printer
+    # every region is printed, also those of a foreign kind
     k = register_kind!(:ext, :wrap; results = 1, regions = 1,
                        owner = RegionOwner(entry_successors = (ir, op) -> [entry(only(regions(ir, op)))],
-                                           region_successors = (ir, op, r) -> [completion(op)]),
-                       printer = (io, ir, op) -> print(io, "WRAP"))
+                                           region_successors = (ir, op, r) -> [completion(op)]))
     ir = IR([Int])
     x, = arguments(ir, ROOT)
     b = Builder(ir)
@@ -460,7 +459,7 @@ end end
     return!(b, only(results(ir, w)))
     @test isempty(problems(ir))
     str = sprint(show, MIME"text/plain"(), ir)
-    @test occursin("WRAP {", str) && occursin("core.yield %1", str)
+    @test occursin("ext.wrap", str) && occursin("core.yield %1", str)
     # quoting and absence are visible
     ir = IR([Int])
     b = Builder(ir)

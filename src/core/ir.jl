@@ -253,7 +253,7 @@ Base.@nospecializeinfer function edgevec(k::Kind, @nospecialize(edges))
     return out
 end
 
-"""Flags as given (an integer), or `nothing` for the kind's default."""
+"""Flags as given (an integer), or `nothing` for none."""
 function flagword(@nospecialize(flags))
     flags === nothing && return nothing
     flags isa Integer || throw(ArgumentError("flags must be an integer, not $(repr(flags))"))
@@ -284,7 +284,7 @@ Base.@nospecializeinfer function encode_op(
         err isa ArgumentError && loc != NO_LOC || rethrow()
         throw(ArgumentError("$(err.msg) (at $loc)"))
     end
-    flg = flags === nothing ? ki.effects : flags
+    flg = something(flags, UInt32(0))
     words = Operand[]
     for (i, x) in enumerate(operands)
         o = try
@@ -319,7 +319,7 @@ end
 
 Create an unlinked operation. `operands` are its own operands; `edges` pairs each target
 with its arguments; `types` gives one type per result; `regions` is the number of regions
-to create; `flags` is `nothing` for the kind's default. Checks the kind's schema but not
+to create; `flags` is `nothing` for none. Checks the kind's schema but not
 the context: that is the verifier's job.
 """
 Base.@nospecializeinfer function new_op!(

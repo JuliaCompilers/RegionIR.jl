@@ -256,7 +256,8 @@ end
 type(ir::IR, v::Value) = (isalive(ir, v) || throw(ArgumentError("$v was erased"));
                           ir.val_type[v.id])
 
-"""The flags of `op`: its kind's default effects, or the flags it was created with."""
+"""The flags of `op`: those it was created with (none by default). The core does not interpret
+them; the Julia layer keeps the statement's `IR_FLAG`s there."""
 flags(ir::IR, op::Op) = (checkop(ir, op); ir.op_flags[op.id])
 
 """The source location of `op`."""

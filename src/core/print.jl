@@ -1,6 +1,5 @@
 # The generic printer. It is derived from kind descriptions alone and always shows every
-# region an operation owns. A kind's `printer` may replace how its operation line is
-# written; the regions are still printed here.
+# region an operation owns.
 #
 #     #4: %5, %6 = core.if %3 :: (Int64, Float64) {
 #       ^2:
@@ -47,13 +46,7 @@ end
 function print_op(io::IO, ir::IR, op::Op, indent::Int)
     pad = "  "^indent
     print(io, pad)
-    k = ir.op_kind[op.id]
-    ki = kindinfo(k)
-    if ki.printer !== nothing
-        ki.printer(io, ir, op)
-    else
-        print_op_line(io, ir, op)
-    end
+    print_op_line(io, ir, op)
     rs = regions(ir, op)
     for r in rs
         print(io, " {\n", pad, "  ")
