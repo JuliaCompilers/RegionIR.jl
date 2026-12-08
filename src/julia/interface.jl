@@ -13,12 +13,13 @@ control flow is made reducible with multiplexers (counted in `LiftStats.muxes`),
 dispatch tests a discriminator: for `:exits` only such input gets one; `:single_exit`
 also routes multi-entry continuations, multi-exit loops and the exits of each try
 through multiplexers. Exception handling becomes `try`s and cells (see
-src/structurize/exceptions.jl and src/julia/exceptions.jl). With `islands=:allow`,
-irreducible control flow, and exception handling under `:exits`, are kept as one `cfg`
-island (returning `nothing`); otherwise they are a [`LiftError`](@ref), and `ir` is left
-as it was. Exception handling the single-exit lift cannot structure is a `LiftError`
-too, found while lifting: `ir` is then partly lifted, and only good for diagnosis
-([`structurize`](@ref) imports again for its island). With `promote`, which only
+src/structurize/exceptions.jl and src/julia/exceptions.jl); under `:exits`, a value
+defined in a protected body and read after its `try` leaves through the try's results
+(counted in `LiftStats.try_carries`). With `islands=:allow`, irreducible control flow
+is kept as one `cfg` island (returning `nothing`); otherwise it gets multiplexers.
+Exception handling a lift cannot structure is a [`LiftError`](@ref), found while
+lifting: `ir` is then partly lifted, and only good for diagnosis ([`structurize`](@ref)
+imports again for its island). With `promote`, which only
 `:single_exit` takes, its loops then become `scf.while` and `scf.for` where that is
 proved to do the same ([`promote_loops!`](@ref)).
 """
@@ -39,21 +40,18 @@ function lift!(ir::IR; profile::Symbol = :exits, islands::Symbol = :forbid,
     check_terminators(ir, a; handlers = julia_enters(ir, cfg))
     reducible = isreducible(a)
     !reducible && islands === :allow && return nothing
-    if eh !== nothing && profile === :exits
-        islands === :allow && return nothing
-        throw(LiftError(ir, :exceptions, "exception handling is not lifted to :exits yet", eh))
-    end
     st = batch!(ir) do
+        H = eh === nothing ? nothing : prepare_handlers!(ir, cfg)
         if profile === :single_exit
-            st = lift_single!(ir, cfg, eh === nothing ? nothing : prepare_handlers!(ir, cfg))
-            eh === nothing || check_pops(ir)
-            promote && ((st.whiles, st.fors) = promote_loops!(ir))
-            return st
+            st = lift_single!(ir, cfg, H)
+        else
+            muxes = 0
+            reducible || (muxes = make_reducible!(ir, cfg))
+            st = lift_exits!(ir, cfg, H)
+            st.muxes = muxes
         end
-        muxes = 0
-        reducible || (muxes = make_reducible!(ir, cfg))
-        st = lift_exits!(ir, cfg)
-        st.muxes = muxes
+        eh === nothing || check_pops(ir)
+        promote && ((st.whiles, st.fors) = promote_loops!(ir))
         st
     end
     compact!(ir)
@@ -77,10 +75,9 @@ Import `code` and bring it to `profile`, verifying the result:
 
 Irreducible control flow is made reducible first, with multiplexers that dispatch on a
 discriminator. Exception handling becomes `try`s, whose handlers read what crosses into
-them from cells, under `:single_exit`; under `:exits` it cannot be lifted yet. Exception
-handling the lift cannot structure is a [`LiftError`](@ref). With `islands=:allow`, a
-function with irreducible control flow, or with exception handling that is not lifted,
-stays one unstructured `cfg` island instead.
+them from cells. Exception handling the lift cannot structure is a
+[`LiftError`](@ref). With `islands=:allow`, a function with irreducible control flow, or
+with exception handling that is not lifted, stays one unstructured `cfg` island instead.
 """
 function structurize(code::CC.IRCode; profile::Symbol = :exits, islands::Symbol = :forbid,
                      promote::Bool = profile === :single_exit)

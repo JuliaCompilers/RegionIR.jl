@@ -101,8 +101,8 @@ struct CFGBackend <: Backend end
 
 """
 RegionIR: `IRCode` to an `IR` lifted to the `:exits` profile, verified, and back.
-Irreducible control flow gets a multiplexer first (`:muxed`); exception handling, which
-the lift does not structure yet, stays a `cfg` island (`:exceptions`).
+Irreducible control flow gets a multiplexer first (`:muxed`); exception handling becomes
+`try`s; what the lift cannot structure stays a `cfg` island (`:exceptions`).
 `EXITS_OUTCOMES` counts how each input went.
 """
 struct ExitsBackend <: Backend end
@@ -177,7 +177,10 @@ function lift_exits(ir::CC.IRCode; warm::Bool = false)
         st = RegionIR.lift!(r)
         st.muxes == 0 ? :accepted : :muxed
     catch err
+        # (the lift may have changed `r` before it failed: the island is imported again)
         err isa RegionIR.LiftError && err.reason === :exceptions || rethrow()
+        r = RegionIR.IR(ir)
+        warm && RegionIR.useindex!(r)
         err.reason
     end
     EXITS_LAST[] = outcome

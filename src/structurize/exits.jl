@@ -33,13 +33,30 @@
 # of blocks does not grow the stack.
 #
 # A lifted `loop` never completes, and is followed by `unreachable`.
+#
+# With exception handling (PLAN §3.9, src/structurize/exceptions.jl), a block that
+# installs a handler becomes a `try` whose body is the tree of the block its first edge
+# enters and whose handler is the tree of its handler block, and a block goes under its
+# nearest dominator whose handlers it runs inside of: the nearest dominator whose stack
+# of active handlers is a prefix of its own. Code after the protected body therefore
+# follows the `try` instead of nesting in the body that dominates it: such a block is
+# translated in place of no branch, but as a label of where it goes, like a merge. The
+# innermost label of a block that installs a handler is the `try` itself, whose results
+# are then that label's arguments. A transfer out of a protected body leaves it, so the
+# operations that removed handlers are gone.
+#
+# A value defined in a protected body and read after its `try` is then out of scope: it
+# leaves through the results of the operations between its definition and the read, the
+# `try` or labels, each of whose incoming transfers passes the value itself, or what it
+# was carried out of an inner one as (`carry_try_values!`). These *try carries* are
+# counted apart (`LiftStats.try_carries`); without exception handling there are none.
 
 """
     LiftError(reason, message, op)
 
 Control flow that a lift cannot structure, at `op` (a `cfg` operation, or an operation
-in it), for `reason`: `:irreducible`, `:exceptions` (exception handling, which is not
-lifted yet), or `:unsupported` (a terminator the lift does not know).
+in it), for `reason`: `:irreducible`, `:exceptions` (exception handling the lift cannot
+structure), or `:unsupported` (a terminator the lift does not know).
 """
 struct LiftError <: Exception
     reason::Symbol
@@ -80,10 +97,12 @@ argument of the `cfg` (and each of its operands, for the entry block) is one *sl
 - `retained`: yielded by a `block` that defines a block argument with one input.
 
 `forwarded` counts the `loop` operands that are results of the `block` before the loop,
-which no edge argument stands for; `absent` the absent values among the slots carried.
-Nothing else is carried, so the transfers and loop operands of the output hold exactly
-`branch_slots + init_slots + retained + forwarded` operands. `whiles` and `fors` count
-the loops promotion (`promote_loops!`) made `scf.while` and `scf.for`.
+which no edge argument stands for; `absent` the absent values among the slots carried;
+`try_carries` (exit-preserving lift only) the operands that carry a value defined in a
+protected body out of it, to a read after its `try`. Nothing else is carried, so the
+transfers and loop operands of the output hold exactly `branch_slots + init_slots +
+retained + forwarded + try_carries` operands. `whiles` and `fors` count the loops
+promotion (`promote_loops!`) made `scf.while` and `scf.for`.
 """
 mutable struct LiftStats
     loops::Int
@@ -100,8 +119,9 @@ mutable struct LiftStats
     whiles::Int             # loops promoted to `scf.while`
     fors::Int               # and to `scf.for`
     trys::Int               # handlers lifted to `try`s
+    try_carries::Int
 end
-LiftStats() = LiftStats(0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0)
+LiftStats() = LiftStats(0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0)
 
 const FRAME_LOOP = 0x01         # a loop headed by block `block`
 const FRAME_BLOCK = 0x02        # a `block` followed by block `block`
@@ -120,24 +140,29 @@ mutable struct Lift
     frames::Vector{Frame}
     subst::Dict{Value, Operand}     # aliased block arguments
     wrap::Op                        # the `block` that completes in place of the `cfg`
-    children::Vector{Vector{Int}}   # merge children of each block, outermost first
-    size::Vector{Int}               # blocks each block dominates, itself included
+    place::Vector{Int}              # where each block goes: its immediate dominator,
+                                    # or with handlers the one it runs them inside of
+    label::BitVector                # translated as a label of `place`, not inline
+    children::Vector{Vector{Int}}   # labels of each block, outermost first
+    size::Vector{Int}               # blocks under each block, itself included
+    handlers::Union{Nothing, Handlers}
     stats::LiftStats
 end
 
 """
-    lift_exits!(ir, cfg::Op) -> LiftStats
+    lift_exits!(ir, cfg::Op, H=nothing) -> LiftStats
 
 Replace `cfg` by structured control flow with exits (see the top of this file). Its
-blocks must form a reducible graph whose terminators are `br`, `condbr`, `yield` and
-exits; otherwise a [`LiftError`](@ref) is thrown and `ir` is unchanged. The use index, if
-there is one, is kept. The result is not verified.
+blocks must form a reducible graph whose terminators are `br`, `condbr`, `yield`, exits
+and (with `H`, the handlers the layer took, `take_handlers!`) handler-installing
+terminators; otherwise a [`LiftError`](@ref) is thrown and `ir` is unchanged. The use
+index, if there is one, is kept. The result is not verified.
 """
-function lift_exits!(ir::IR, cfg::Op)
+function lift_exits!(ir::IR, cfg::Op, H::Union{Nothing, Handlers} = nothing)
     checkop(ir, cfg)
     ir.op_kind[cfg.id] == K_CFG || throw(ArgumentError("$cfg is not a cfg operation"))
     a = CFGBlocks(ir, cfg)
-    check_liftable(ir, a)
+    check_liftable(ir, a, H)
     # exits that complete the `cfg` itself, from anywhere in it
     breaks = Edge[]
     for r in regions(ir, cfg)
@@ -151,17 +176,19 @@ function lift_exits!(ir::IR, cfg::Op)
 
     n = length(a.blocks)
     L = Lift(ir, a, falses(n), zeros(Int, n), Frame[], Dict{Value, Operand}(), NO_OP,
-             [Int[] for _ in 1:n], ones(Int, n), LiftStats())
+             placement(ir, a, H), falses(n), [Int[] for _ in 1:n], ones(Int, n), H,
+             LiftStats())
     L.nforward[1] = 1
     for u in a.order, v in a.succs[u]
         isretreating(a, u, v) ? (L.header[v] = true) : (L.nforward[v] += 1)
     end
     for b in @view a.order[2:end]
-        ismerge(L, b) && push!(L.children[a.idom[b]], b)
+        L.label[b] = ismerge(L, b) || L.place[b] != a.idom[b]
+        L.label[b] && push!(L.children[L.place[b]], b)
     end
     foreach(reverse!, L.children)
     for b in Iterators.reverse(@view a.order[2:end])    # dominators come first in the order
-        L.size[a.idom[b]] += L.size[b]
+        L.size[L.place[b]] += L.size[b]
     end
 
     batch!(ir) do
@@ -193,8 +220,26 @@ function lift_exits!(ir::IR, cfg::Op)
         # what is left of the blocks (their branches, the arguments not moved out, the
         # blocks no path reaches) goes with the `cfg`
         discard!(ir, cfg)
+        H === nothing || (L.stats.try_carries = carry_try_values!(ir))
     end
     return L.stats
+end
+
+# Where each block of `a` goes (see the top of this file): under its immediate dominator,
+# or with handlers `H` under its nearest dominator whose active handlers are a prefix of
+# its own.
+function placement(ir::IR, a::CFGBlocks, H::Union{Nothing, Handlers})
+    place = copy(a.idom)
+    H === nothing && return place
+    stacks, _ = block_handler_stacks(ir, a.cfg, a.blocks, a.succs, keys(H.tokens), H.pops)
+    for b in @view a.order[2:end]
+        y = a.idom[b]
+        while !isprefix(stacks[y], stacks[b])
+            y = a.idom[y]
+        end
+        place[b] = y
+    end
+    return place
 end
 
 const NO_EDGE_ = Edge(NO_OP, 0)
@@ -209,8 +254,8 @@ function collect_after(ir::IR, op::Op)
     return out
 end
 
-function check_liftable(ir::IR, a::CFGBlocks)
-    check_terminators(ir, a)
+function check_liftable(ir::IR, a::CFGBlocks, H::Union{Nothing, Handlers} = nothing)
+    check_terminators(ir, a; handlers = H === nothing ? () : keys(H.tokens))
     for u in a.order, (v, e) in zip(a.succs[u], a.edges[u])
         isretreating(a, u, v) && !dominates(a, v, u) &&
             throw(LiftError(ir, :irreducible, "the control flow is irreducible: block " *
@@ -331,14 +376,19 @@ function within!(L::Lift, x::Int, k::Int, b::Builder)
     t = terminator(ir, a.blocks[x])
     # (a loop's header joins the forward edges in new values; another block's arguments
     # become the results)
-    blk = emit!(b, K_BLOCK, NO_ANYS, L.header[y] ? Any[type(ir, v) for v in args] : NO_ANYS;
-                regions = 1, loc = ir.op_loc[t.id])
-    L.header[y] || move_bindings!(ir, entry(a.blocks[y]), eachindex(args), completion(blk))
-    L.stats.blocks += 1
-    push!(L.frames, Frame(FRAME_BLOCK, y, blk))
-    run!(L, Step(STEP_WITHIN, x, k + 1, Builder(ir, at_end(only(regions(ir, blk))); loc = b.loc),
-                 nothing, NO_EDGE_))
-    pop!(L.frames)
+    types = L.header[y] ? Any[type(ir, v) for v in args] : NO_ANYS
+    if k == length(ys) && installs_handler(L, t)
+        # the innermost label of a block that installs a handler is its `try`
+        blk = try!(L, x, b, y, types)
+    else
+        blk = emit!(b, K_BLOCK, NO_ANYS, types; regions = 1, loc = ir.op_loc[t.id])
+        L.header[y] || move_bindings!(ir, entry(a.blocks[y]), eachindex(args), completion(blk))
+        L.stats.blocks += 1
+        push!(L.frames, Frame(FRAME_BLOCK, y, blk))
+        run!(L, Step(STEP_WITHIN, x, k + 1, Builder(ir, at_end(only(regions(ir, blk))); loc = b.loc),
+                     nothing, NO_EDGE_))
+        pop!(L.frames)
+    end
     if L.header[y]
         # the block joins the forward edges, the loop adds the back edges
         res = collect(results(ir, blk))
@@ -369,6 +419,10 @@ function terminator!(L::Lift, x::Int, b::Builder)
         args = collect(words(ir, t))
         transfer!(L, b, completion(L.wrap), args, ir.op_loc[t.id], ir.op_flags[t.id];
                   owner = L.wrap)
+    elseif installs_handler(L, t)
+        # a `try` that nothing completes
+        try!(L, x, b, 0, NO_ANYS)
+        emit!(b, K_UNREACHABLE; loc = ir.op_loc[t.id])
     else
         # an exit: it stays as it is
         move_ops!(ir, t, nothing, b)
@@ -388,7 +442,7 @@ end
 
 # Whether the edge from `x` to `y` only transfers control, rather than being translated
 # in place by the code of `y`.
-transfers_only(L::Lift, x::Int, y::Int) = isretreating(L.a, x, y) || ismerge(L, y)
+transfers_only(L::Lift, x::Int, y::Int) = isretreating(L.a, x, y) || L.label[y]
 
 ismerge(L::Lift, y::Int) = L.nforward[y] >= 2
 
@@ -404,17 +458,55 @@ function branch!(L::Lift, x::Int, k::Int, b::Builder)
         body = only(regions(ir, lp))
         emit!(b, K_CONTINUE; edges = EdgeSpec[(entry(body), Vector{Any}(args))], loc, flags)
         count_slots!(L, args)
-    elseif ismerge(L, y)
+    elseif L.label[y]
         blk = frame_op(L, FRAME_BLOCK, y)
         transfer!(L, b, completion(blk), args, loc, flags; owner = blk)
     else
-        if L.header[y]
-            L.stats.init_slots += length(args)
-            L.stats.absent += count(isabsent, args)
-        end
-        return tree_step(y, b, args, e)
+        return inline_step(L, y, b, args, e)
     end
     return nothing
+end
+
+# The translation of `y` in place of edge `e` into it, at `b`.
+function inline_step(L::Lift, y::Int, b::Builder, args::Vector{Operand}, e::Edge)
+    if L.header[y]
+        L.stats.init_slots += length(args)
+        L.stats.absent += count(isabsent, args)
+    end
+    return tree_step(y, b, args, e)
+end
+
+installs_handler(L::Lift, t::Op) = L.handlers !== nothing && haskey(L.handlers.tokens, t)
+
+# The `try` at `b` for the handler that block `x`'s terminator installs: its body is the
+# translation of the block its first edge enters, its handler that of its handler
+# block. It stands for label `y` (0: none, and nothing completes it): its results are
+# `y`'s arguments, or for a loop header `y` new values of `types`.
+function try!(L::Lift, x::Int, b::Builder, y::Int, types::Vector{Any})
+    ir, a = L.ir, L.a
+    t = terminator(ir, a.blocks[x])
+    loc, flags = ir.op_loc[t.id], ir.op_flags[t.id]
+    es = edges(ir, t)
+    op = emit!(b, K_TRY, Any[words(ir, t)...], types;
+               regions = length(es), loc, flags)
+    L.stats.trys += 1
+    adopt_handler!(ir.ext, ir, t, op)
+    retoken!(ir, L.handlers, t, op)
+    if y != 0
+        L.header[y] || move_bindings!(ir, entry(a.blocks[y]),
+                                      eachindex(arguments(ir, a.blocks[y])), completion(op))
+        push!(L.frames, Frame(FRAME_BLOCK, y, op))
+    end
+    # (both successors are translated in place: the handler block has this edge alone,
+    # and the protected body's first block is entered by no other forward edge, since the
+    # handler is installed only here)
+    for (k, r) in enumerate(regions(ir, op))
+        e = a.edges[x][k]
+        run!(L, inline_step(L, a.succs[x][k], Builder(ir, at_end(r); loc),
+                            collect(edge_words(ir, e)), e))
+    end
+    y != 0 && pop!(L.frames)
+    return op
 end
 
 # A `yield` where `b` is in the region of `owner`, otherwise a `break`.

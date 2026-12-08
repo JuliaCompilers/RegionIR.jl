@@ -32,6 +32,7 @@ const EH_SV = ScopedValue(1)
 @noinline eh_readsv() = EH_SV[]
 # A counter a loop's condition reads: true for the first `n` calls since the reset.
 const EH_NTICK = Ref(0)
+@noinline eh_stack_depth() = length(current_exceptions())
 @noinline eh_tick(n::Int) = (EH_NTICK[] += 1; EH_NTICK[] <= n)
 
 """
@@ -90,6 +91,7 @@ eh_trys(ir) = eh_ops(ir, K_TRY)
 # The operations of kind `k` in region `r`, nested ones included.
 eh_ops(ir, r::RegionIR.Region, k) = (out = RegionIR.Op[]; walk(op -> kind(ir, op) == k && push!(out, op), ir, r); out)
 body(ir, t) = regions(ir, t)[1]
+eh_text(ir) = sprint(show, MIME"text/plain"(), ir)
 handler(ir, t) = regions(ir, t)[2]
 # The `try` a `pop_exception` names.
 popped(ir, p) = (only(operands(ir, p))).op
@@ -824,6 +826,31 @@ function eh_goto_from_catch_past_try(x)
     @label done
     return 0
 end
+# Values defined in a protected body and read after the try: under `:exits` they leave
+# through the try's results (and, from an inner try, through the outer one's label).
+function eh_carry(x)
+    local y
+    try
+        y = eh_g(x)
+    catch
+        return -1
+    end
+    return y + 1
+end
+function eh_carry_nested(x)
+    local y
+    try
+        try
+            y = eh_g(x)
+        catch
+            return -1
+        end
+        eh_h(y - 5)
+    catch
+        return -2
+    end
+    return y * 3
+end
 
 # A store in a loop's condition, read by the catch after the loop ends: promotion must
 # keep the cell's sets.
@@ -948,6 +975,7 @@ const EH_CASES = [
     (eh_maybe_return_from_finally_in_catch, (1, 11, 12, 15, 16)),
     (eh_continue_or_throw_from_catch, (-20, -3, 2)),
     (eh_goto_from_catch_past_try, (0, 2)),
+    (eh_carry, (1, 20)), (eh_carry_nested, (1, 3, 20)),
 ]
 
 @testset "exceptions" begin
@@ -996,7 +1024,7 @@ end
 end
 
 @testset "one try per handler, nothing of Julia's form left" begin
-    for (f, _) in EH_CASES, profile in (:single_exit,)
+    for (f, _) in EH_CASES, profile in (:single_exit, :exits)
         code = first(only(code_ircode(f, (Int,))))
         r = eh_lifted(code; profile)
         @test length(eh_trys(r)) == count(s -> s isa Core.EnterNode, code.stmts.stmt)
@@ -1130,6 +1158,35 @@ end
     end
 end
 
+@testset ":exits: values read after a try leave through its results" begin
+    code = first(only(code_ircode(eh_carry, (Int,))))
+    r = IR(code)
+    st = lift!(r)
+    verify(r; profile = :exits)
+    @test st.trys == 1 && st.try_carries == 1
+    t = only(eh_trys(r))
+    y = only(results(r, t))
+    # the body yields the call's result; the handler does not complete the try
+    call = only(eh_ops(r, body(r, t), RegionIR.K_JL_INVOKE))
+    @test only(operands(r, terminator(r, body(r, t)))) == only(results(r, call))
+    @test kind(r, terminator(r, handler(r, t))) == K_RETURN
+    @test any(op -> any(==(y), operands(r, op)), eh_all(r))
+    # from the inner try out through the outer one's label: one operand each
+    r = IR(first(only(code_ircode(eh_carry_nested, (Int,)))))
+    st = lift!(r)
+    verify(r; profile = :exits)
+    @test st.trys == 2 && st.try_carries == 2
+    outer, inner = eh_trys(r)
+    @test encloses(r, body(r, outer), RegionIR.parent(r, inner))
+    v = only(results(r, inner))
+    blk = RegionIR.owner(r, RegionIR.parent(r, outer))
+    @test kind(r, blk) == RegionIR.K_BLOCK
+    # the outer body breaks to the label with the inner try's result
+    brk = only(op for op in eh_ops(r, body(r, outer), K_BREAK)
+               if RegionIR.completed_op(target(r, only(edges(r, op)))) == blk)
+    @test only(RegionIR.arguments(r, only(edges(r, brk)))) == v
+end
+
 @testset "scoped values" begin
     r = eh_lifted(eh_scoped)
     t = only(eh_trys(r))
@@ -1204,7 +1261,7 @@ function eh_misplaced_pop(body::Bool)
     return ir
 end
 
-@testset "what the lift refuses" begin
+@testset "what the lift refuses: $profile" for profile in (:single_exit, :exits)
     # a handler block also reached by ordinary control flow
     thr = (Expr(:call, Core.throw, ErrorException("a")), Union{})
     ir = build_ir([
@@ -1215,33 +1272,33 @@ end
     ], Any[Tuple{}, Bool])
     entry_preds!(ir; handlers = [4])
     r = IR(ir)
-    err = try lift!(r; profile = :single_exit); nothing catch e; e end
+    err = try lift!(r; profile); nothing catch e; e end
     @test err isa LiftError && err.reason === :exceptions
-    @test_throws LiftError RegionIR.structurize(ir; profile = :single_exit)
+    @test_throws LiftError RegionIR.structurize(ir; profile)
     # with islands allowed, it stays a `cfg` island, as imported
-    s = RegionIR.structurize(ir; profile = :single_exit, islands = :allow)
+    s = RegionIR.structurize(ir; profile, islands = :allow)
     @test kind(s, first(RegionIR.ops(s, ROOT))) == RegionIR.K_CFG
-    @test sprint(show, s) == sprint(show, IR(ir))
+    @test eh_text(s) == eh_text(IR(ir))
     # a pop in the protected body is refused once the lift has changed the IR: its use
     # index is still right, and the island is the IR as imported
     ir = eh_misplaced_pop(true)
     r = IR(ir)
     RegionIR.useindex!(r)
-    err = try lift!(r; profile = :single_exit); nothing catch e; e end
+    err = try lift!(r; profile); nothing catch e; e end
     @test err isa LiftError && err.reason === :exceptions
-    @test sprint(show, r) != sprint(show, IR(ir))
+    @test eh_text(r) != eh_text(IR(ir))
     @test r.useindex !== nothing && isempty(RegionIR.check_useindex(r))
-    s = RegionIR.structurize(ir; profile = :single_exit, islands = :allow)
-    @test sprint(show, s) == sprint(show, IR(ir))
+    s = RegionIR.structurize(ir; profile, islands = :allow)
+    @test eh_text(s) == eh_text(IR(ir))
     # a pop that the normal path reaches too, after the try, is valid Julia IR (which
     # Julia's lowering never makes), but not in the handler of the try it names
     ir = eh_misplaced_pop(false)
     CC.verify_ir(ir)
-    err = try lift!(IR(ir); profile = :single_exit); nothing catch e; e end
+    err = try lift!(IR(ir); profile); nothing catch e; e end
     @test err isa LiftError && err.reason === :exceptions &&
           occursin("not in the handler of the try it names", err.message)
-    s = RegionIR.structurize(ir; profile = :single_exit, islands = :allow)
-    @test sprint(show, s) == sprint(show, IR(ir))
+    s = RegionIR.structurize(ir; profile, islands = :allow)
+    @test eh_text(s) == eh_text(IR(ir))
     # unbalanced handlers: a block reached with and without one
     ir = build_ir([
         (stmts = [(GotoIfNot(Argument(2), 3), Any)], succs = [2, 3]),
@@ -1252,8 +1309,39 @@ end
     ], Any[Tuple{}, Bool])
     entry_preds!(ir; handlers = [4])
     r = IR(ir)
-    err = try lift!(r; profile = :single_exit); nothing catch e; e end
+    err = try lift!(r; profile); nothing catch e; e end
     @test err isa LiftError && occursin("unbalanced", err.message)
+    # an inner catch that leaves the outer protected body, reads the exception stack and
+    # only then pops: valid Julia IR (which Julia's lowering does not make), but the pop
+    # cannot move before what precedes it, and after the leave it is not in its handler
+    ir = build_ir([
+        (stmts = [(Core.EnterNode(6), Any)], succs = [2, 6]),
+        (stmts = [(Core.EnterNode(4), Any)], succs = [3, 4]),
+        (stmts = [thr, (ReturnNode(), Union{})], succs = Int[]),
+        (stmts = [(Expr(:leave, SSAValue(1)), Any)], succs = [5]),
+        (stmts = [(Expr(:call, eh_stack_depth), Int), (Expr(:pop_exception, SSAValue(2)), Any),
+                  (ReturnNode(SSAValue(6)), Int)], succs = Int[]),
+        (stmts = [(ReturnNode(-1), Any)], succs = Int[]),
+    ], Any[Tuple{}])
+    entry_preds!(ir; handlers = [4, 6])
+    CC.verify_ir(ir)
+    err = try lift!(IR(ir); profile); nothing catch e; e end
+    @test err isa LiftError && occursin("not in the handler of the try it names", err.message)
+    s = RegionIR.structurize(ir; profile, islands = :allow)
+    @test eh_text(s) == eh_text(IR(ir))
+    # a leave that does not end its block (Julia's verifier refuses it too): the enter
+    # after it would run with the handler still installed
+    ir = build_ir([
+        (stmts = [(Core.EnterNode(6), Any)], succs = [2, 6]),
+        (stmts = [(Expr(:leave, SSAValue(1)), Any), (Core.EnterNode(5), Any)], succs = [3, 5]),
+        (stmts = [(Expr(:leave, SSAValue(3)), Any)], succs = [4]),
+        (stmts = [(ReturnNode(123), Any)], succs = Int[]),
+        (stmts = [(ReturnNode(456), Any)], succs = Int[]),
+        (stmts = [(ReturnNode(789), Any)], succs = Int[]),
+    ], Any[Tuple{}])
+    entry_preds!(ir; handlers = [5, 6])
+    err = try lift!(IR(ir); profile); nothing catch e; e end
+    @test err isa LiftError && occursin("not followed by a branch", err.message)
 end
 
 @testset "upsilons that do not run" begin
