@@ -14,12 +14,7 @@ import IRStructurizer as Old
 function profile_fixture(f)
     ir = IR([Bool])
     c = only(arguments(ir, ROOT))
-    RegionIR.CHECK_EDITS[] = false
-    try
-        f(Builder(ir), c, ir)
-    finally
-        RegionIR.CHECK_EDITS[] = true
-    end
+    f(Builder(ir), c, ir)
     return ir
 end
 

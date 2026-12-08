@@ -21,6 +21,26 @@
 # are signed or unsigned as the induction variable's type is. The results of the loop
 # operations keep their ids, and so do the region arguments and the operations moved.
 
+# The types a counted loop counts in, which order its range: fixed-width integers. The
+# bounds and the step have the induction variable's type.
+counted_type(@nospecialize(T)) = T isa DataType && T <: Base.BitInteger
+
+function for_problems(ir::IR, op::Op)
+    problems = String[]
+    args = arguments(ir, only(regions(ir, op)))
+    isempty(args) && return problems           # the kind's check reports it
+    T = type(ir, first(args))
+    counted_type(T) ||
+        push!(problems, "the induction variable's type $T is not a fixed-width integer")
+    for (name, o) in zip((:lower, :upper, :step), operands(ir, op))
+        isabsent(o) && continue
+        S = operand_type(ir, unpack(ir, o))
+        S isa Type && T isa Type && S !== Any && T !== Any && S != T &&
+            push!(problems, "`$name` has type $S, the induction variable $T")
+    end
+    return problems
+end
+
 const ARITH_FLAGS = UInt32((isdefined(CC, :IR_FLAGS_REMOVABLE) ? CC.IR_FLAGS_REMOVABLE : 0) |
                            (isdefined(CC, :IR_FLAG_CONSISTENT) ? CC.IR_FLAG_CONSISTENT : 0))
 
@@ -29,11 +49,10 @@ const ARITH_FLAGS = UInt32((isdefined(CC, :IR_FLAGS_REMOVABLE) ? CC.IR_FLAGS_REM
 
 Replace every `scf.for` and `scf.while` in `ir` by the `core` control flow that does
 exactly the same (see the top of `src/julia/expand.jl`). Export to Julia IR
-([`IRCode`](@ref)) requires it. The use index is dropped; listeners hear
-`:restructured`.
+([`IRCode`](@ref)) requires it. The use index is dropped. Refused for IR that has left
+Julia's semantics (see [`setlayer!`](@ref)).
 """
 function expand_loops!(ir::IR)
-    check_idle(ir)
     loops = Op[]
     walk(ir) do op
         k = ir.op_kind[op.id]
@@ -51,7 +70,6 @@ consumer that can express some counted loops natively expands the others.
 """
 function expand_loop!(ir::IR, op::Op)
     checkop(ir, op)
-    check_idle(ir)
     k = ir.op_kind[op.id]
     k == K_SCF_FOR || k == K_SCF_WHILE ||
         throw(ArgumentError("$op is a $k, not an scf.for or scf.while"))
@@ -71,6 +89,7 @@ end
 
 # `loops` in preorder
 function expand!(ir::IR, loops::Vector{Op})
+    julia_info(ir)                  # Julia semantics, which this expansion has
     isempty(loops) && return ir
     # (refused before anything changes)
     named = token_targets(ir)
@@ -85,20 +104,14 @@ function expand!(ir::IR, loops::Vector{Op})
             throw(ArgumentError("cannot expand $op: its induction variable's type $T is not a fixed-width integer"))
     end
     drop_useindex!(ir)
-    empty!(ir.domcache)
     subst = Dict{Value, Operand}()
-    ir.sealing += 1
-    try
+    batch!(ir) do
         # innermost first, while the operands of each are still its own
         for op in Iterators.reverse(loops)
             ir.op_kind[op.id] == K_SCF_FOR ? expand_for!(ir, op) : expand_while!(ir, op, subst)
         end
         substitute_values!(ir, subst)
-    finally
-        ir.sealing -= 1
-        empty!(ir.pending)
     end
-    notify!(ir, :restructured, NO_OP)
     return ir
 end
 

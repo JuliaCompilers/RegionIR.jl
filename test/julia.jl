@@ -427,7 +427,6 @@ end
     @test isempty(rt_compare(Any[], conditional_upsilon, rt_lower(back), [(-1,), (3,), (7,)]))
     # an edit that leaves the arm with one of the upsilons unreachable: export leaves it
     # out of the phic too
-    RegionIR.forget_facts!(r)
     br = only(filter(op -> kind(r, op) == K_CONDBR &&
                            any(u -> RegionIR.encloses(r, RegionIR.parent(r, u),
                                                       RegionIR.entry_region(target(r, edges(r, op)[1]))) ||

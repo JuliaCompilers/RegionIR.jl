@@ -230,20 +230,6 @@ function verify_kind_check!(v::Verifier, op::Op)
     end
 end
 
-# The kind checks of the operations around `op`, whose contracts can say which
-# terminators may sit anywhere inside them (an `scf` loop cannot be left early): what an
-# edit of a terminator must keep true besides the terminator's own region.
-function verify_enclosing_checks!(v::Verifier, op::Op)
-    ir = v.ir
-    r = ir.op_parent[op.id]
-    while true
-        o = owner(ir, r)
-        o === nothing && return
-        verify_kind_check!(v, o)
-        r = ir.op_parent[o.id]
-    end
-end
-
 function verify_use!(v::Verifier, user::Op, i::Integer, val::Value)
     ir = v.ir
     if !isalive(ir, val)

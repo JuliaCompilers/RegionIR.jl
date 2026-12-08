@@ -69,7 +69,6 @@ control flow (see the top of this file). The blocks must end in branches between
 """
 function lift_single!(ir::IR, cfg::Op)
     checkop(ir, cfg)
-    check_idle(ir)
     ir.op_kind[cfg.id] == K_CFG || throw(ArgumentError("$cfg is not a cfg operation"))
     check_terminators(ir, CFGBlocks(ir, cfg); handlers = true)
     for r in regions(ir, cfg), op in ops(ir, r)
@@ -88,10 +87,8 @@ function lift_single!(ir::IR, cfg::Op)
             throw(LiftError(ir, :unsupported, "a block breaks out of the cfg", op))
     end
     drop_useindex!(ir)
-    empty!(ir.domcache)
     stats = LiftStats()
-    ir.sealing += 1
-    try
+    batch!(ir) do
         H = take_handlers!(ir, cfg)
         stats.muxes = normalize_single_exit!(ir, cfg, H)
         g = BlockGraph(ir, cfg, H)
@@ -121,11 +118,7 @@ function lift_single!(ir::IR, cfg::Op)
             kill!(ir, op)
         end
         completes || end_region!(ir, r_end, Builder(ir, at_end(r_end); loc = b.loc))
-    finally
-        ir.sealing -= 1
-        empty!(ir.pending)
     end
-    notify!(ir, :restructured, NO_OP)
     return stats
 end
 

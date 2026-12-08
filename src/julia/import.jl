@@ -33,7 +33,6 @@ mutable struct JuliaInfo
     arg_loc::ValueMap{Loc}          # location of that phi
     unused::OpMap{Bool}             # imported with `IR_FLAG_UNUSED` (see facts.jl)
     arg_unused::ValueMap{Bool}      # the same for a phi
-    forgotten::Bool                 # after `forget_facts!`: only types are claimed
     origins::Any                    # `Origins`, or `nothing` if import compacted first
 end
 
@@ -49,7 +48,7 @@ JuliaInfo(argtypes, sptypes, meta, debuginfo, valid_worlds) =
     JuliaInfo(argtypes, sptypes, meta, debuginfo, valid_worlds,
               ValueMap{Any}(nothing), OpMap{Any}(CC.NoCallInfo()), OpMap{Any}(Any),
               OpMap{Bool}(false), ValueMap{UInt32}(UInt32(0)), ValueMap{Loc}(NO_LOC),
-              OpMap{Bool}(false), ValueMap{Bool}(false), false, Origins())
+              OpMap{Bool}(false), ValueMap{Bool}(false), Origins())
 
 """The Julia layer's data of `ir`."""
 function julia_info(ir::IR)
@@ -440,4 +439,4 @@ copy_ext(info::JuliaInfo) =
     JuliaInfo(copy(info.argtypes), copy(info.sptypes), copy(info.meta), info.debuginfo,
               info.valid_worlds, copy(info.lattice), copy(info.info), copy(info.stmt_type),
               copy(info.goto), copy(info.arg_flags), copy(info.arg_loc), copy(info.unused),
-              copy(info.arg_unused), info.forgotten, info.origins)
+              copy(info.arg_unused), info.origins)

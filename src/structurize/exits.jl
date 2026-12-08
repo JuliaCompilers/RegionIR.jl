@@ -58,11 +58,15 @@ Base.showerror(io::IO, e::LiftError) =
 
 Asked by a lift, of the layer whose data `ir.ext` is, before block argument `arg`, whose
 only input is `input`, is replaced by it in every use: whether `input` is the same value
-wherever it is evaluated, and claims no less than `arg` (see [`refines`](@ref)). The
-core accepts values and literals that refine `arg`.
+wherever it is evaluated, and claims no less than `arg`. The core accepts literals, and
+values whose type is within `arg`'s.
 """
-aliasable(@nospecialize(ext), ir::IR, arg::Value, input::Operand) =
-    (isvalue(input) || isliteral(input)) && refines(ext, ir, input, Operand(arg))
+function aliasable(@nospecialize(ext), ir::IR, arg::Value, input::Operand)
+    isliteral(input) && return true
+    isvalue(input) || return false
+    T, S = ir.val_type[value(input).id], ir.val_type[arg.id]
+    return !(T isa Type && S isa Type) || T <: S
+end
 
 """
     LiftStats
@@ -126,13 +130,11 @@ end
 
 Replace `cfg` by structured control flow with exits (see the top of this file). Its
 blocks must form a reducible graph whose terminators are `br`, `condbr`, `yield` and
-exits; otherwise a [`LiftError`](@ref) is thrown and `ir` is unchanged. The use index is
-dropped; listeners hear nothing until the lift is done, then `:restructured`. The result
-is not verified.
+exits; otherwise a [`LiftError`](@ref) is thrown and `ir` is unchanged. The use index, if
+there is one, is kept. The result is not verified.
 """
 function lift_exits!(ir::IR, cfg::Op)
     checkop(ir, cfg)
-    check_idle(ir)
     ir.op_kind[cfg.id] == K_CFG || throw(ArgumentError("$cfg is not a cfg operation"))
     a = CFGBlocks(ir, cfg)
     check_liftable(ir, a)
@@ -147,8 +149,6 @@ function lift_exits!(ir::IR, cfg::Op)
         end
     end
 
-    drop_useindex!(ir)
-    empty!(ir.domcache)
     n = length(a.blocks)
     L = Lift(ir, a, falses(n), zeros(Int, n), Frame[], Dict{Value, Operand}(), NO_OP,
              [Int[] for _ in 1:n], ones(Int, n), LiftStats())
@@ -164,20 +164,27 @@ function lift_exits!(ir::IR, cfg::Op)
         L.size[a.idom[b]] += L.size[b]
     end
 
-    # the builder holds back the events of what it adds, which describe IR that is not
-    # well formed yet
-    ir.sealing += 1
-    try
-        # a `cfg` that completes is replaced by a `block` its blocks break to
+    batch!(ir) do
+        # a `cfg` that completes is replaced by a `block` its blocks break to, which takes
+        # its results; one that does not is replaced by what ends its region, and what
+        # follows it is dead: both leave the region first
         completes = !isempty(results(ir, cfg)) || !isempty(breaks) ||
                     any(x -> ir.op_kind[terminator(ir, a.blocks[x]).id] == K_YIELD, a.order)
-        b = Builder(ir, before(cfg); loc = ir.op_loc[cfg.id])
+        loc = ir.op_loc[cfg.id]
         if completes
+            tail = Op[]
+            b = Builder(ir, before(cfg); loc)
+            nres = length(results(ir, cfg))
             L.wrap = add!(b, K_BLOCK; types = Any[type(ir, v) for v in results(ir, cfg)],
                           regions = 1)
-            adopt_results!(ir, L.wrap, collect(results(ir, cfg)))
-            ir.op_nres[cfg.id] = 0
-            b = Builder(ir, at_end(only(regions(ir, L.wrap))); loc = b.loc)
+            swap_bindings!(ir, completion(cfg), 1:nres, completion(L.wrap), 1:nres)
+            b = Builder(ir, at_end(only(regions(ir, L.wrap))); loc)
+        else
+            tail = collect_after(ir, cfg)
+            r = ir.op_parent[cfg.id]
+            foreach(op -> unlink!(ir, op), tail)
+            unlink!(ir, cfg)
+            b = Builder(ir, at_end(r); loc)
         end
         init = Operand[o for o in operands(ir, cfg)]
         if L.header[1]
@@ -186,27 +193,13 @@ function lift_exits!(ir::IR, cfg::Op)
         end
         run!(L, Step(STEP_TREE, 1, 0, b, init, NO_EDGE_))
 
-        for e in breaks
-            ir.edge_target[edge_row(ir, e)] = completion(L.wrap)
-        end
+        foreach(e -> retarget!(ir, e, completion(L.wrap)), breaks)
         substitute!(L)
-        # what is left of the blocks: their branches, the arguments not adopted, and
-        # the blocks no path reaches
-        for r in regions(ir, cfg)
-            filter!(v -> ir.val_def[v.id] == -r.id, ir.reg_args[r.id])
-        end
-        tail = completes ? Op[] : collect_after(ir, cfg)
-        unlink!(ir, cfg)
-        kill!(ir, cfg)
-        for op in tail          # what follows a `cfg` that never completes is dead
-            unlink!(ir, op)
-            kill!(ir, op)
-        end
-    finally
-        ir.sealing -= 1
-        empty!(ir.pending)
+        # what is left of the blocks (their branches, the arguments not moved out, the
+        # blocks no path reaches) goes with the `cfg`
+        discard!(ir, cfg)
+        foreach(op -> discard!(ir, op), tail)
     end
-    notify!(ir, :restructured, NO_OP)
     return L.stats
 end
 
@@ -309,7 +302,7 @@ function tree!(L::Lift, x::Int, b::Builder, init::Union{Nothing, Vector{Operand}
         lp = emit!(b, K_LOOP, Vector{Any}(init); regions = 1,
                    region_args = [Any[type(ir, v) for v in args]], loc)
         body = only(regions(ir, lp))
-        adopt_arguments!(ir, body, args)
+        swap_bindings!(ir, entry(a.blocks[x]), eachindex(args), entry(body), eachindex(args))
         L.stats.loops += 1
         push!(L.frames, Frame(FRAME_LOOP, x, lp))
         bb = Builder(ir, at_end(body); loc)
@@ -319,15 +312,15 @@ function tree!(L::Lift, x::Int, b::Builder, init::Union{Nothing, Vector{Operand}
         emit!(b, K_UNREACHABLE; loc)
         return nothing
     end
-    init === nothing || bind_one_input!(L, args, init, edge, b)
+    init === nothing || bind_one_input!(L, a.blocks[x], args, init, edge, b)
     move_ops!(L, x, b)
     return Step(STEP_WITHIN, x, 1, b, nothing, NO_EDGE_)
 end
 
 # The arguments of a block with one forward predecessor and no back edge, entered with
 # `init`: replaced by their inputs, or defined by a `block` that yields them.
-function bind_one_input!(L::Lift, args::Vector{Value}, init::Vector{Operand}, edge::Edge,
-                         b::Builder)
+function bind_one_input!(L::Lift, r::Region, args::Vector{Value}, init::Vector{Operand},
+                         edge::Edge, b::Builder)
     ir = L.ir
     kept = Int[]
     for (k, (v, o)) in enumerate(zip(args, init))
@@ -344,7 +337,7 @@ function bind_one_input!(L::Lift, args::Vector{Value}, init::Vector{Operand}, ed
                 loc)
     emit!(Builder(ir, at_end(only(regions(ir, blk)))), K_YIELD, Vector{Any}(init[kept]);
           loc)
-    adopt_results!(ir, blk, args[kept])
+    swap_bindings!(ir, entry(r), kept, completion(blk), eachindex(kept))
     L.stats.retaining += 1
     L.stats.retained += length(kept)
     L.stats.absent += count(isabsent, init[kept])
@@ -356,19 +349,6 @@ loc_of_block(ir::IR, r::Region, default::Loc) =
 # Move the straight-line operations of block `x` to `b`.
 move_ops!(L::Lift, x::Int, b::Builder) = move_body!(L.ir, L.a.blocks[x], b)
 
-# Move the operations of region `r` before its terminator to `b`, keeping their ids.
-function move_body!(ir::IR, r::Region, b::Builder)
-    t = terminator(ir, r)
-    stop = t === nothing ? Int32(0) : t.id
-    cur = ir.reg_first[r.id]
-    while cur != stop
-        op = Op(cur)
-        cur = ir.op_next[cur]
-        unlink!(ir, op)
-        link!(ir, op, b.pos)
-        advance!(b, op)
-    end
-end
 
 # Open the `block`s for the merge children of `x` from the `k`-th on, and translate its
 # terminator inside them.
@@ -392,7 +372,7 @@ function within!(L::Lift, x::Int, k::Int, b::Builder)
         L.stats.forwarded += length(res)
         return tree_step(y, b, Operand[Operand(v) for v in res], NO_EDGE_)
     end
-    adopt_results!(ir, blk, args)
+    swap_bindings!(ir, entry(a.blocks[y]), eachindex(args), completion(blk), eachindex(args))
     return tree_step(y, b, nothing, NO_EDGE_)
 end
 
@@ -419,9 +399,7 @@ function terminator!(L::Lift, x::Int, b::Builder)
                   owner = L.wrap)
     else
         # an exit: it stays as it is
-        unlink!(ir, t)
-        link!(ir, t, b.pos)
-        advance!(b, t)
+        move_terminator!(ir, t, b)
     end
     return nothing
 end

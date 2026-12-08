@@ -238,3 +238,53 @@ function walk(f, ir::IR, r::Region)
     end
 end
 walk(f, ir::IR) = walk(f, ir, ROOT)
+
+
+"""
+    removable(ir, op) -> Bool
+
+Whether `op` may be erased when nothing uses its results: running it has no effect, does
+not throw and terminates. Its kind answers (see [`register_kind!`](@ref)); a kind that
+does not answer is not removable. An operation that owns regions is removable only if
+everything nested in it is, and nothing inside leaves it other than to complete it or an
+operation inside it: no `return`, no `unreachable`, no exit to an enclosing operation.
+A terminator is not removable.
+"""
+function removable(ir::IR, op::Op)
+    checkop(ir, op)
+    isterminator(ir.op_kind[op.id]) && return false
+    removable_itself(ir, op) || return false
+    ir.op_regions[op.id] == 0 && return true
+    ok = true
+    for r in regions(ir, op)
+        walk(ir, r) do inner
+            ok || return
+            ok = isterminator(ir.op_kind[inner.id]) ? stays_inside(ir, inner, op) :
+                                                       removable_itself(ir, inner)
+        end
+        ok || return false
+    end
+    return true
+end
+
+# What the kind of `op` answers for `op` itself.
+function removable_itself(ir::IR, op::Op)
+    r = kindinfo(ir.op_kind[op.id]).removable
+    return r isa Bool ? r : r(ir, op)::Bool
+end
+
+# Whether terminator `t`, inside `op`, transfers only to targets inside `op` or to its
+# completion. One without edges (`unreachable`) does not complete anything.
+function stays_inside(ir::IR, t::Op, op::Op)
+    isexplicit(ir, t) || return true            # to its own region's owner
+    ir.op_nedges[t.id] == 0 && return false
+    for e in edges(ir, t)
+        tg = target(ir, e)
+        isexit(tg) && return false
+        o = iscompletion(tg) ? Op(tg.id) : owner(ir, Region(tg.id))
+        o === nothing && return false
+        o == op || any(r -> encloses(ir, r, ir.op_parent[o.id]), regions(ir, op)) ||
+            return false
+    end
+    return true
+end

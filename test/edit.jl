@@ -1,4 +1,6 @@
-# Editing: the primitives, the use index, listeners, atomic signature edits.
+# Editing: the primitives and their eager checks, the use index, signature edits, the
+# debug switch and `batch!`, what `verify` finds after an edit, and the Julia layer's
+# facts.
 
 using Random
 using RegionIR: IR, Op, Value, Region, Use, Edge, Slot, Literal, Absent, Token, Builder,
@@ -9,8 +11,8 @@ using RegionIR: IR, Op, Value, Region, Use, Edge, Slot, Literal, Absent, Token, 
                 before, after, at_start, at_end_of_body, uses, users, nuses, has_useindex,
                 drop_useindex!, setoperand!, replace_uses!, replace!, replace_terminator!,
                 erase!, move!, redirect!, add_input!, remove_input!, settype!,
-                setattributes!, listen!, unlisten!, EditEvent, walk, isalive,
-                K_IF, K_LOOP, K_CFG, K_BR, K_CONDBR, K_YIELD, K_TEST_ADD, K_TEST_MUL,
+                setattributes!, batch!, walk, isalive, VerifierError,
+                K_IF, K_LOOP, K_BLOCK, K_CFG, K_BR, K_CONDBR, K_YIELD, K_TEST_ADD, K_TEST_MUL,
                 K_TEST_LT, K_TEST_EFFECT, K_TEST_OPAQUE, K_TEST_PAIR, K_TEST_SCALE,
                 K_TEST_REF
 
@@ -18,7 +20,7 @@ index_ok(ir) = isempty(RegionIR.check_useindex(ir))
 well_formed(ir) = isempty(verify(ir; throw = false)) && index_ok(ir)
 printed(ir) = sprint(show, MIME"text/plain"(), ir)
 
-# Whether `f()` is refused with an ArgumentError, leaving `ir` exactly as it was.
+# Whether `f()` is refused by an eager check, an `ArgumentError`, leaving `ir` as it was.
 function refused(f, ir)
     before = printed(ir)
     try
@@ -30,12 +32,12 @@ function refused(f, ir)
     return printed(ir) == before && well_formed(ir)
 end
 
-# Foreign owners for the edits the core cannot make without them.
+# Foreign owners and kinds, for what the core cannot know about them.
 # `one`: a block with exactly one result.
 const EXT_ONE = RegionIR.register_kind!(:ext, :one; results = 1, regions = 1,
     owner = RegionIR.RegionOwner(entry_successors = (ir, op) -> [entry(only(regions(ir, op)))],
                                  region_successors = (ir, op, r) -> [completion(op)]))
-# `grow`: a block entered with its operands, which can take more but not fewer.
+# `grow`: a block entered with its operands, which can take more.
 const EXT_GROW = RegionIR.register_kind!(:ext, :grow; operands = [Symbol("init...")],
     regions = 1,
     owner = RegionIR.RegionOwner(entry_successors = (ir, op) -> [entry(only(regions(ir, op)))],
@@ -62,16 +64,6 @@ const EXT_RELOOP = RegionIR.register_kind!(:ext, :reloop; operands = [:again], r
                                  region_successors = (ir, op, r) -> [completion(op)],
                                  reentry = (ir, op) -> unpack(ir, operands(ir, op)[1]).value ?
                                                        [only(regions(ir, op))] : Region[]))
-# `forget %init...`: like `grow`, but its shrink hook keeps forwarding the removed
-# argument to itself, which is wrong.
-const EXT_FORGET = RegionIR.register_kind!(:ext, :forget; operands = [Symbol("init...")],
-    regions = 1,
-    owner = RegionIR.RegionOwner(entry_successors = (ir, op) -> [entry(only(regions(ir, op)))],
-                                 entry_operands = (ir, op, t) -> 1:length(operands(ir, op)),
-                                 region_successors = (ir, op, r) -> [completion(op)],
-                                 grow_entry = (ir, op, t, o) -> push!(collect(operands(ir, op)), o),
-                                 shrink_entry = (ir, op, t, k) ->
-                                     [RegionIR.Operand(arguments(ir, Region(t.id))[k])]))
 # `pick %x`: enters the region its `arm` attribute names; only the first takes `%x`.
 const EXT_PICK = RegionIR.register_kind!(:ext, :pick; operands = [:x], regions = 2,
     attributes = [:arm => Int],
@@ -79,10 +71,60 @@ const EXT_PICK = RegionIR.register_kind!(:ext, :pick; operands = [:x], regions =
         entry_successors = (ir, op) -> [entry(regions(ir, op)[RegionIR.attributes(ir, op).arm])],
         entry_operands = (ir, op, t) -> [1],
         region_successors = (ir, op, r) -> [completion(op)]))
-
 # `needs_value %x`: its check asks for a value, not a literal.
 const EXT_NEEDS_VALUE = RegionIR.register_kind!(:ext, :needs_value; operands = [:x],
     check = (ir, op) -> RegionIR.isvalue(operands(ir, op)[1]) ? String[] : ["needs a value"])
+# `argloop %init...`: a loop that its body may re-enter only while the body has at least
+# two arguments.
+const EXT_ARGLOOP = RegionIR.register_kind!(:ext, :argloop; operands = [Symbol("init...")],
+    regions = 1,
+    owner = RegionIR.RegionOwner(entry_successors = (ir, op) -> [entry(only(regions(ir, op)))],
+                                 entry_operands = (ir, op, t) -> 1:length(operands(ir, op)),
+                                 region_successors = (ir, op, r) -> [completion(op)],
+                                 reentry = (ir, op) -> length(arguments(ir, only(regions(ir, op)))) >= 2 ?
+                                                       [only(regions(ir, op))] : Region[],
+                                 grow_entry = (ir, op, t, o) -> push!(collect(operands(ir, op)), o)))
+# `oddexit %init...`: a block whose body may yield only while it has an odd number of
+# arguments.
+const EXT_ODDEXIT = RegionIR.register_kind!(:ext, :oddexit; operands = [Symbol("init...")],
+    regions = 1,
+    owner = RegionIR.RegionOwner(entry_successors = (ir, op) -> [entry(only(regions(ir, op)))],
+                                 entry_operands = (ir, op, t) -> 1:length(operands(ir, op)),
+                                 region_successors = (ir, op, r) -> isodd(length(arguments(ir, r))) ?
+                                                                    [completion(op)] : RegionIR.Target[],
+                                 grow_entry = (ir, op, t, o) -> push!(collect(operands(ir, op)), o)))
+# `yield1 %x...`: a `yield` of at most one value.
+const EXT_YIELD1 = RegionIR.register_kind!(:ext, :yield1; operands = [Symbol("values...")],
+    terminator = RegionIR.OWNER_DIRECTED,
+    check = (ir, op) -> length(operands(ir, op)) <= 1 ? String[] : ["yields more than one value"])
+# `not_bool %x`: its check refuses a `Bool` operand.
+const EXT_NOT_BOOL = RegionIR.register_kind!(:ext, :not_bool; operands = [:x],
+    check = (ir, op) -> RegionIR.operand_type(ir, unpack(ir, operands(ir, op)[1])) === Bool ?
+                        ["a Bool"] : String[])
+# `exits`: a block that something inside must leave by an explicit terminator.
+function holds_explicit(ir, op)
+    n = 0
+    for r in regions(ir, op)
+        walk(o -> n += RegionIR.isexplicit_terminator(ir, o), ir, r)
+    end
+    return n > 0
+end
+const EXT_EXITS = RegionIR.register_kind!(:ext, :exits; regions = 1,
+    owner = RegionIR.RegionOwner(entry_successors = (ir, op) -> [entry(only(regions(ir, op)))],
+                                 region_successors = (ir, op, r) -> [completion(op)]),
+    check = (ir, op) -> holds_explicit(ir, op) ? String[] : ["nothing inside leaves it"])
+# `ints`: a block whose results are all `Int`s.
+const EXT_INTS = RegionIR.register_kind!(:ext, :ints; results = -1, regions = 1,
+    owner = RegionIR.RegionOwner(entry_successors = (ir, op) -> [entry(only(regions(ir, op)))],
+                                 region_successors = (ir, op, r) -> [completion(op)]),
+    check = (ir, op) -> all(v -> type(ir, v) === Int, results(ir, op)) ? String[] : ["a result is not an Int"])
+# `br1`: a branch between the blocks of a cfg that passes at most one value.
+const EXT_BR1 = RegionIR.register_kind!(:ext, :br1; terminator = RegionIR.EXPLICIT,
+    edges = [RegionIR.EDGE_BLOCK],
+    check = (ir, op) -> length(all_operands(ir, op)) <= 1 ? String[] : ["passes more than one value"])
+
+# A call info inference could have given.
+struct EditTestInfo <: CC.CallInfo end
 
 # x -> y = x + 1; z = if c (y * y) else (x); loop i from z: if i < 10 continue i + y else break i
 function sample()
@@ -133,29 +175,24 @@ function sample_cfg()
     return ir, (; x, c)
 end
 
-# Random edits on random IR: after each one the IR verifies and the index matches a scan.
-# Returns the kind of edit tried => `:applied`, `:refused` or `:skipped` (nothing to edit).
-function random_edit!(rng, ir, roots)
+# Random valid edits on random IR (they use the function's first argument, which every
+# operation can see, and literals), or edits an eager check refuses. Returns the kind of
+# edit tried => `:applied`, `:refused` or `:skipped` (nothing to edit).
+function random_edit!(rng, ir, root)
     live = filter(op -> isalive(ir, op), all_ops(ir))
     plain = filter(op -> !RegionIR.isterminator(kind(ir, op)), live)
     vals = Value[v for op in live for v in results(ir, op)]
     for op in live, r in regions(ir, op)
         append!(vals, arguments(ir, r))
     end
-    append!(vals, roots)
-    # mostly a function argument, which is visible everywhere; else any value, which the
-    # primitives must refuse where it is not visible
-    pick() = rand(rng, Bool) ? rand(rng, roots) : rand(rng, vals)
+    pick() = rand(rng, Bool) ? root : Literal(rand(rng, 1:9))
     choice = rand(rng, 1:10)
     try
         if choice == 1                                   # insert
             anchor = rand(rng, live)
-            pos = rand(rng, Bool) || RegionIR.isterminator(kind(ir, anchor)) ?
-                  before(anchor) : after(anchor)
-            a, b = rand(rng, vals), rand(rng, vals)
-            RegionIR.insert!(ir, pos, rand(rng, (K_TEST_ADD, K_TEST_MUL)), a, b;
-                             types = (Int,))
-        elseif choice == 2 && !isempty(plain)            # erase
+            RegionIR.insert!(ir, before(anchor), rand(rng, (K_TEST_ADD, K_TEST_MUL)),
+                             pick(), pick(); types = (Int,))
+        elseif choice == 2 && !isempty(plain)            # erase, refused if used
             erase!(ir, rand(rng, plain))
         elseif choice == 3                               # set an operand
             op = rand(rng, live)
@@ -163,14 +200,16 @@ function random_edit!(rng, ir, roots)
             n == 0 && return choice => :skipped
             k = rand(rng, 1:n)
             RegionIR.istoken(all_operands(ir, op)[k]) && return choice => :skipped
-            setoperand!(ir, Use(op, k), rand(rng, Bool) ? rand(rng, vals) : Literal(rand(rng, 1:9)))
-        elseif choice == 4 && !isempty(plain)            # move
-            op = rand(rng, plain)
-            anchor = rand(rng, live)
-            move!(ir, op, before(anchor))
-        elseif choice == 5                               # replace all uses by an argument
-            v = rand(rng, vals)
-            replace_uses!(ir, v => rand(rng, roots))
+            setoperand!(ir, Use(op, k), pick())
+        elseif choice == 4                               # move what only uses the root
+            movable = filter(plain) do op
+                isempty(regions(ir, op)) && all(v -> nuses(ir, v) == 0, results(ir, op)) &&
+                    all(o -> !RegionIR.isvalue(o) || unpack(ir, o) == root, operands(ir, op))
+            end
+            isempty(movable) && return choice => :skipped
+            move!(ir, rand(rng, movable), before(rand(rng, live)))
+        elseif choice == 5                               # replace all uses by the root
+            replace_uses!(ir, rand(rng, vals) => root)
         elseif choice == 6 && !isempty(plain)            # replace an add by a multiply
             op = rand(rng, plain)
             kind(ir, op) in (K_TEST_ADD, K_TEST_MUL) || return choice => :skipped
@@ -179,27 +218,23 @@ function random_edit!(rng, ir, roots)
         elseif choice == 7                               # grow or shrink a loop's carries
             lps = filter(op -> kind(ir, op) == K_LOOP, live)
             isempty(lps) && return choice => :skipped
-            lp = rand(rng, lps)
-            body = only(regions(ir, lp))
+            body = only(regions(ir, rand(rng, lps)))
             args = arguments(ir, body)
             if rand(rng, Bool) || length(args) == 1
                 add_input!(ir, entry(body), Int; value = src -> pick())
             else
                 remove_input!(ir, Slot(entry(body), length(args)))
             end
-        elseif choice == 8                               # redirect a branch in a cfg
+        elseif choice == 8                               # feed a branch other values
             brs = filter(op -> kind(ir, op) in (K_BR, K_CONDBR), live)
             isempty(brs) && return choice => :skipped
-            t = rand(rng, brs)
-            e = rand(rng, edges(ir, t))
-            cfg = RegionIR.owner(ir, RegionIR.parent(ir, t))
-            r = rand(rng, regions(ir, cfg))
-            redirect!(ir, e, entry(r), [pick() for _ in arguments(ir, r)])
+            e = rand(rng, edges(ir, rand(rng, brs)))
+            t = target(ir, e)
+            redirect!(ir, e, t, [pick() for _ in signature(ir, t)])
         elseif choice == 9                               # grow or shrink a block's arguments
             cfgs = filter(op -> kind(ir, op) == K_CFG, live)
             isempty(cfgs) && return choice => :skipped
-            cfg = rand(rng, cfgs)
-            r = rand(rng, regions(ir, cfg))
+            r = rand(rng, regions(ir, rand(rng, cfgs)))
             args = arguments(ir, r)
             if rand(rng, Bool) || isempty(args)
                 add_input!(ir, entry(r), Int; value = src -> pick())
@@ -210,15 +245,14 @@ function random_edit!(rng, ir, roots)
             lps = filter(op -> kind(ir, op) == K_LOOP, live)
             isempty(lps) && return choice => :skipped
             lp = rand(rng, lps)
-            opnds = Any[unpack(ir, o) for o in operands(ir, lp)]
-            rand(rng, Bool) && push!(opnds, pick())     # one too many: refused
-            replace!(ir, lp, K_LOOP, opnds...; regions = :keep)
+            replace!(ir, lp, K_LOOP, (unpack(ir, o) for o in operands(ir, lp))...;
+                     regions = :keep)
         else
             return choice => :skipped
         end
         return choice => :applied
     catch err
-        err isa ArgumentError || rethrow()      # a refused edit changes nothing
+        err isa ArgumentError || rethrow()      # an eager check changes nothing
         return choice => :refused
     end
 end
@@ -251,19 +285,16 @@ end
     ir, s = sample()
     yop = def(ir, s.y).op
     # a result still used: refused, nothing changes
-    n = RegionIR.nops(ir)
-    @test_throws ArgumentError erase!(ir, yop)
-    @test isalive(ir, yop) && well_formed(ir)
+    @test refused(() -> erase!(ir, yop), ir)
     # a terminator is replaced, never erased, and a region has only one
-    @test_throws ArgumentError erase!(ir, terminator(ir, ROOT))
-    @test_throws ArgumentError RegionIR.insert!(ir, RegionIR.at_end(ROOT), RegionIR.K_UNREACHABLE)
-    @test_throws ArgumentError RegionIR.insert!(ir, before(yop), RegionIR.K_UNREACHABLE)
+    @test refused(() -> erase!(ir, terminator(ir, ROOT)), ir)
+    @test refused(() -> RegionIR.insert!(ir, RegionIR.at_end(ROOT), RegionIR.K_UNREACHABLE), ir)
+    @test refused(() -> RegionIR.insert!(ir, before(yop), RegionIR.K_UNREACHABLE), ir)
     # an unused operation goes, with what is nested in it
     eff = RegionIR.insert!(ir, before(yop), K_TEST_EFFECT, s.x)
     @test well_formed(ir)
     erase!(ir, eff)
     @test !isalive(ir, eff) && well_formed(ir)
-    # an operation whose regions define values used nowhere else
     replace_uses!(ir, s.z => s.x)
     erase!(ir, s.ifop)
     @test !isalive(ir, s.ifop) && well_formed(ir)
@@ -271,38 +302,139 @@ end
     ir, s = sample()
     eff = RegionIR.insert!(ir, after(def(ir, s.y).op), K_TEST_EFFECT, s.x)
     ref = RegionIR.insert!(ir, after(eff), K_TEST_REF, Token(eff))
-    @test_throws ArgumentError erase!(ir, eff)
+    @test refused(() -> erase!(ir, eff), ir)
     erase!(ir, ref)
     erase!(ir, eff)
     @test well_formed(ir)
+    # an operation with regions whose values are used outside, whether or not the index
+    # was built before
+    for indexed in (false, true)
+        ir, s = sample()
+        indexed && nuses(ir, s.x)
+        @test refused(() -> erase!(ir, s.ifop), ir)
+    end
+end
+
+@testset "erasing with slots" begin
+    # the loop's carry `i` and the `i + y` that continues it: `i` is also read by the
+    # test and the break, so neither goes
+    ir, s = sample()
+    body = only(regions(ir, s.lp))
+    inc = only(filter(o -> kind(ir, o) == K_TEST_ADD && RegionIR.parent(ir, o) != ROOT, all_ops(ir)))
+    @test refused(() -> erase!(ir, inc), ir)
+    @test refused(() -> remove_input!(ir, Slot(entry(body), 1)), ir)
+    @test refused(() -> erase!(ir, [inc]; slots = [Slot(entry(body), 1)]), ir)
+    # a slot fed by a fixed operand, or of the function's arguments, cannot go, nor can
+    # a slot named twice
+    ir = IR([Int])
+    x = only(arguments(ir, ROOT))
+    b = Builder(ir)
+    pk = add!(b, EXT_PICK, x; attributes = (; arm = 1), regions = 2, region_args = ((Int,), ()))
+    yield!(Builder(ir, regions(ir, pk)[1]))
+    yield!(Builder(ir, regions(ir, pk)[2]))
+    return!(b, x)
+    verify(ir)
+    arm = regions(ir, pk)[1]
+    @test refused(() -> remove_input!(ir, Slot(entry(arm), 1)), ir)
+    @test refused(() -> remove_input!(ir, Slot(entry(ROOT), 1)), ir)
+    @test refused(() -> erase!(ir, Op[]; slots = [Slot(entry(arm), 1), Slot(entry(arm), 1)]), ir)
+    # a malformed transfer into the target refuses the edit: `grow` enters its body
+    # with two values for one argument
+    ir = unchecked() do
+        r = IR([Int])
+        x = only(arguments(r, ROOT))
+        b = Builder(r)
+        g = add!(b, EXT_GROW, x, x; regions = 1, region_args = ((Int,),))
+        yield!(Builder(r, only(regions(r, g))))
+        return!(b, x)
+        r
+    end
+    g = first(ops(ir, ROOT))
+    before_ = printed(ir)
+    @test_throws ArgumentError remove_input!(ir, Slot(entry(only(regions(ir, g))), 1))
+    @test printed(ir) == before_
+    # a block's results, fed by its yield and by a break from inside an `if`: the second
+    # goes with the additions that feed it
+    ir, s = sample()
+    nb = Builder(ir, before(terminator(ir, ROOT)))
+    blk = block!(nb; types = (Int, Int)) do body, blk
+        if!(body, s.c) do t, e, _
+            break!(t, blk, s.x, value!(t, K_TEST_ADD, s.x, Literal(2); type = Int))
+            yield!(e)
+        end
+        yield!(body, s.x, value!(body, K_TEST_ADD, s.x, Literal(3); type = Int))
+    end
+    verify(ir)
+    adds = filter(op -> kind(ir, op) == K_TEST_ADD &&
+                        RegionIR.encloses(ir, only(regions(ir, blk)), RegionIR.parent(ir, op)),
+                  all_ops(ir))
+    @test length(adds) == 2
+    erase!(ir, adds; slots = [Slot(completion(blk), 2)])
+    @test length(results(ir, blk)) == 1 && well_formed(ir)
+    @test length(incoming(ir, completion(blk))) == 2 &&
+          all(t -> length(t.inputs) == 1, incoming(ir, completion(blk)))
 end
 
 @testset "moving keeps handles" begin
     ir, s = sample()
     yop = def(ir, s.y).op
-    # into the then arm, before the multiply: still visible to i + y in the loop? no
-    then_r = regions(ir, s.ifop)[1]
-    @test_throws ArgumentError move!(ir, yop, at_start(then_r))
-    @test RegionIR.parent(ir, yop) == ROOT && well_formed(ir)
-    # earlier in its region is fine; the handle and its result keep their ids
+    # earlier in its region; the handle and its result keep their ids
     eff = RegionIR.insert!(ir, before(yop), K_TEST_EFFECT, s.x)
     move!(ir, yop, before(eff))
     @test def(ir, s.y) == ResultOf(yop, 1) && kind(ir, yop) == K_TEST_ADD
     @test first(ops(ir, ROOT)) == yop
     @test well_formed(ir)
-    # after its users is refused
-    @test_throws ArgumentError move!(ir, yop, before(terminator(ir, ROOT)))
-    @test well_formed(ir)
-    # an operation cannot go into its own region
-    @test_throws ArgumentError move!(ir, s.ifop, at_start(regions(ir, s.ifop)[1]))
-    # nor take a `continue` out of its loop
-    inner_if = only(filter(o -> kind(ir, o) == K_IF && RegionIR.parent(ir, o) != ROOT,
-                           all_ops(ir)))
-    @test_throws ArgumentError move!(ir, inner_if, before(terminator(ir, ROOT)))
-    @test RegionIR.parent(ir, inner_if) == only(regions(ir, s.lp)) && well_formed(ir)
-    # nor move something above the definitions its nested operations use
-    @test_throws ArgumentError move!(ir, s.ifop, before(yop))
-    @test well_formed(ir)
+    # an operation cannot go into its own region, nor after a terminator
+    @test refused(() -> move!(ir, s.ifop, at_start(regions(ir, s.ifop)[1])), ir)
+    @test refused(() -> move!(ir, eff, after(terminator(ir, ROOT))), ir)
+    @test refused(() -> move!(ir, terminator(ir, ROOT), before(eff)), ir)
+    # nor away from what the edges inside it go to: the `continue` and the `break` of the
+    # loop
+    inner_if = only(filter(o -> kind(ir, o) == K_IF && RegionIR.parent(ir, o) != ROOT, all_ops(ir)))
+    @test refused(() -> move!(ir, inner_if, before(terminator(ir, ROOT))), ir)
+end
+
+# An edge goes to a target of an operation that encloses it, so every edge to a target is
+# inside the target's operation: what a signature edit finds and an erase takes along.
+@testset "edges stay inside their targets" begin
+    ir = IR([Int, Bool])
+    x, c = arguments(ir, ROOT)
+    b = Builder(ir)
+    a = block!(b; types = (Int,)) do bb, a
+        yield!(bb, x)
+    end
+    local inner
+    other = block!(b) do bb, other
+        inner = block!(bb) do ib, _
+            break!(ib, other)
+        end
+        yield!(bb)
+    end
+    return!(b, x)
+    verify(ir)
+    brk = terminator(ir, only(regions(ir, inner)))
+    @test refused(() -> redirect!(ir, only(edges(ir, brk)), completion(a), [x]), ir)
+    @test refused(() -> RegionIR.insert!(ir, before(terminator(ir, ROOT)), RegionIR.K_BREAK;
+                                         edges = ((completion(a), (x,)),)), ir)
+    @test refused(() -> move!(ir, inner, before(terminator(ir, ROOT))), ir)
+    @test refused(() -> replace!(ir, brk, RegionIR.K_BREAK; edges = ((completion(a), (x,)),)), ir)
+    # nor to an operation without regions, or the function's arguments
+    eff = RegionIR.insert!(ir, before(a), K_TEST_EFFECT, x)
+    @test refused(() -> redirect!(ir, only(edges(ir, brk)), completion(eff), []), ir)
+    @test refused(() -> redirect!(ir, only(edges(ir, brk)), entry(ROOT), [x, c]), ir)
+    # a replacement keeps its regions only if what completes it from inside still fits
+    ir = IR([Int])
+    x = only(arguments(ir, ROOT))
+    b = Builder(ir)
+    a = block!(b; types = (Int,)) do bb, a
+        block!(bb) do ib, _
+            break!(ib, a, x)
+        end
+        yield!(bb, x)
+    end
+    return!(b, x)
+    verify(ir)
+    @test refused(() -> replace!(ir, a, K_BLOCK; types = (), regions = :keep), ir)
 end
 
 @testset "walking while editing" begin
@@ -319,27 +451,23 @@ end
     @test well_formed(ir)
 end
 
-@testset "operands and types" begin
+@testset "operands, types and attributes" begin
     ir, s = sample()
     yop = def(ir, s.y).op
     setoperand!(ir, Use(yop, 2), Literal(5))
     @test unpack(ir, operands(ir, yop)[2]) == Literal(5) && well_formed(ir)
-    # a value not visible there is refused
-    i = only(arguments(ir, only(regions(ir, s.lp))))
-    @test_throws ArgumentError setoperand!(ir, Use(yop, 1), i)
-    # nor a wider type
-    any_v = RegionIR.insert!(ir, before(yop), K_TEST_OPAQUE; types = (Any,))
-    @test_throws ArgumentError setoperand!(ir, Use(yop, 1), only(results(ir, any_v)))
-    @test well_formed(ir)
-    # a type may only narrow
-    @test refused(() -> settype!(ir, s.y, Integer), ir)
-    settype!(ir, s.y, Int)
-    @test type(ir, s.y) === Int
+    # a value that does not exist, a token where a value goes, an operand out of range
+    @test refused(() -> setoperand!(ir, Use(yop, 1), Value(Int32(10_000))), ir)
+    @test refused(() -> setoperand!(ir, Use(yop, 1), Token(yop)), ir)
+    @test refused(() -> setoperand!(ir, Use(yop, 3), s.x), ir)
+    # any type
+    settype!(ir, s.y, Integer)
+    @test type(ir, s.y) === Integer && well_formed(ir)
     sc = RegionIR.insert!(ir, after(yop), K_TEST_SCALE, s.x; types = (Int,),
                           attributes = (; factor = 2))
     setattributes!(ir, sc; factor = 3)
     @test RegionIR.attributes(ir, sc) == (; factor = 3)
-    @test_throws ArgumentError setattributes!(ir, sc; factor = "three")
+    @test refused(() -> setattributes!(ir, sc; factor = "three"), ir)
 end
 
 @testset "replacing" begin
@@ -351,29 +479,23 @@ end
     @test RegionIR.location(ir, new) == (Int32(7), Int32(0), Int32(0))
     @test well_formed(ir)
     # a different number of results needs the old ones unused
-    @test_throws ArgumentError replace!(ir, new, K_TEST_PAIR, s.x, s.x; types = (Int, Int))
-    @test well_formed(ir)
-    # a refused replacement leaves `op` in place with its results and uses
-    inner = only(results(ir, first(ops(ir, regions(ir, s.ifop)[1]))))
-    nu = nuses(ir, s.y)
-    @test_throws ArgumentError replace!(ir, new, K_TEST_ADD, inner, Literal(1))
-    @test_throws ArgumentError replace!(ir, new, K_TEST_ADD, s.x, Literal(1); types = (Any,))
-    @test isalive(ir, new) && def(ir, s.y) == ResultOf(new, 1) && type(ir, s.y) == Int
-    @test nuses(ir, s.y) == nu && well_formed(ir)
-    # kept regions must fit the replacement: here the body takes one argument, not two
-    @test_throws ArgumentError replace!(ir, s.lp, K_LOOP, s.z, s.z; regions = :keep)
-    @test RegionIR.owner(ir, only(regions(ir, s.lp))) == s.lp && well_formed(ir)
-    # a terminator's arity is checked too
-    yld = terminator(ir, regions(ir, s.ifop)[2])
-    @test_throws ArgumentError replace!(ir, yld, K_YIELD, s.x, s.x)
-    @test terminator(ir, regions(ir, s.ifop)[2]) == yld && well_formed(ir)
+    @test refused(() -> replace!(ir, new, K_TEST_PAIR, s.x, s.x; types = (Int, Int)), ir)
+    # a replacement may not use what it erases
+    tmp = RegionIR.insert!(ir, before(new), K_TEST_ADD, s.x, Literal(2); types = (Int,))
+    @test refused(() -> replace!(ir, tmp, K_TEST_EFFECT, only(results(ir, tmp)); types = ()), ir)
     # keeping regions: the loop becomes a loop again, breaks follow
     lp2 = replace!(ir, s.lp, K_LOOP, s.z; regions = :keep)
     @test RegionIR.owner(ir, only(regions(ir, lp2))) == lp2
     brk = only(filter(o -> kind(ir, o) == RegionIR.K_BREAK, all_ops(ir)))
     @test target(ir, only(edges(ir, brk))) == completion(lp2)
     @test well_formed(ir)
-    # a terminator
+    # a terminator, whose edges must fit their targets, which the edit does not erase,
+    # and which own regions
+    @test refused(() -> replace_terminator!(ir, ROOT, RegionIR.K_RETURN, s.x;
+                                            edges = ((RegionIR.function_exit, (s.x,)),)), ir)
+    ret = terminator(ir, ROOT)
+    @test refused(() -> replace!(ir, ret, RegionIR.K_BREAK; edges = ((completion(ret), ()),)), ir)
+    @test refused(() -> replace!(ir, ret, RegionIR.K_BREAK; edges = ((completion(new), ()),)), ir)
     t = replace_terminator!(ir, ROOT, RegionIR.K_RETURN, s.x;
                             edges = ((RegionIR.function_exit, ()),))
     @test terminator(ir, ROOT) == t && well_formed(ir)
@@ -398,29 +520,38 @@ end
     @test results(ir, s.ifop)[2] == r && well_formed(ir)
     # a used slot cannot go
     RegionIR.insert!(ir, before(terminator(ir, ROOT)), K_TEST_EFFECT, r)
-    @test_throws ArgumentError remove_input!(ir, Slot(completion(s.ifop), 2))
+    @test refused(() -> remove_input!(ir, Slot(completion(s.ifop), 2)), ir)
 
     # a throwing callback leaves everything as it was
-    nargs, nops_ = length(arguments(ir, body)), length(all_operands(ir, cont))
     @test_throws ErrorException add_input!(ir, entry(body), Int;
                                            value = src -> src isa Op ? Literal(0) : error("no"))
-    @test length(arguments(ir, body)) == nargs && length(all_operands(ir, cont)) == nops_
-    @test well_formed(ir)
+    @test length(arguments(ir, body)) == 1 && well_formed(ir)
     # an if's arms are entered with nothing, and it has no edit for that
-    @test_throws ArgumentError add_input!(ir, entry(regions(ir, s.ifop)[1]), Int;
-                                          value = src -> s.x)
-    @test well_formed(ir)
-    # so does a value that is not visible where it would be passed: the then arm's
-    # product, fed to the loop's back edge
-    prod = only(results(ir, first(ops(ir, regions(ir, s.ifop)[1]))))
-    @test_throws ArgumentError add_input!(ir, entry(body), Int;
-                                          value = src -> src isa Op ? Literal(0) : prod)
-    @test length(arguments(ir, body)) == nargs && length(all_operands(ir, cont)) == nops_
-    @test well_formed(ir)
-    # ... or the loop's own result as its initial value
-    @test_throws ArgumentError add_input!(ir, entry(body), Int;
-                                          value = src -> src isa Op ? only(results(ir, s.lp)) : s.x)
-    @test length(operands(ir, s.lp)) == nargs && well_formed(ir)
+    @test refused(() -> add_input!(ir, entry(regions(ir, s.ifop)[1]), Int; value = src -> s.x), ir)
+    # nor do the function's arguments change
+    @test refused(() -> add_input!(ir, entry(ROOT), Int; value = src -> s.x), ir)
+    # an owner with exactly one result cannot get a second
+    ir = IR([Int])
+    x = only(arguments(ir, ROOT))
+    b = Builder(ir)
+    one = add!(b, EXT_ONE; types = (Int,), regions = 1)
+    yield!(Builder(ir, only(regions(ir, one))), x)
+    return!(b, only(results(ir, one)))
+    verify(ir)
+    @test refused(() -> add_input!(ir, completion(one), Int; value = src -> x), ir)
+    # a foreign owner that can grow its entry, and shrinks by losing an operand
+    ir = IR([Int])
+    x = only(arguments(ir, ROOT))
+    b = Builder(ir)
+    g = add!(b, EXT_GROW, x; regions = 1, region_args = ((Int,),))
+    yield!(Builder(ir, only(regions(ir, g))))
+    return!(b, x)
+    verify(ir)
+    body = only(regions(ir, g))
+    add_input!(ir, entry(body), Int; value = src -> x)
+    @test length(operands(ir, g)) == 2 && well_formed(ir)
+    remove_input!(ir, Slot(entry(body), 1))
+    @test length(operands(ir, g)) == 1 && length(arguments(ir, body)) == 1 && well_formed(ir)
 end
 
 @testset "control edits and operand relocation" begin
@@ -445,7 +576,7 @@ end
     redirect!(ir, edges(ir, cb)[2], entry(r2), ())
     @test target(ir, edges(ir, cb)[2]) == entry(r2) && well_formed(ir)
     # the wrong number of arguments is refused
-    @test_throws ArgumentError redirect!(ir, edges(ir, cb)[1], entry(r3), ())
+    @test refused(() -> redirect!(ir, edges(ir, cb)[1], entry(r3), ()), ir)
     # growing the join's signature moves the condbr's words to a fresh range
     old = ir.op_opnd[cb.id]
     add_input!(ir, entry(r3), Int; value = src -> x)
@@ -456,15 +587,16 @@ end
     @test nuses(ir, x) == 3
     remove_input!(ir, Slot(entry(r3), 2))
     @test well_formed(ir)
-    @test_throws ArgumentError remove_input!(ir, Slot(entry(r3), 1))   # yielded
+    @test refused(() -> remove_input!(ir, Slot(entry(r3), 1)), ir)   # yielded
 end
 
-@testset "refused edits change nothing" begin
+@testset "eager checks change nothing" begin
     ir, s = sample()
     uses(ir, s.x)                                   # with the index attached
     ret = terminator(ir, ROOT)
     @test refused(() -> RegionIR.insert!(ir, after(ret), K_TEST_EFFECT, s.x), ir)
     @test refused(() -> RegionIR.insert!(ir, before(ret), K_TEST_EFFECT, Value(Int32(10_000))), ir)
+    @test refused(() -> RegionIR.insert!(ir, before(ret), K_TEST_ADD, s.x; types = (Int,)), ir)
     # operations with regions are built with a Builder
     @test refused(() -> RegionIR.insert!(ir, before(ret), RegionIR.K_BLOCK; regions = 1), ir)
     eff = RegionIR.insert!(ir, before(ret), K_TEST_EFFECT, s.x)
@@ -478,13 +610,9 @@ end
     ref = RegionIR.insert!(ir, before(ret), K_TEST_REF, Token(eff))
     @test refused(() -> setoperand!(ir, Use(ref, 1), Token(gone)), ir)
     @test refused(() -> RegionIR.insert!(ir, before(ret), K_TEST_REF, Token(gone)), ir)
-
-    # every use is checked before any changes: `m` is visible at the loop's use of `y`,
-    # not at the then arm's
-    m = only(results(ir, RegionIR.insert!(ir, before(s.lp), K_TEST_ADD, s.x, Literal(5);
-                                           types = (Int,))))
-    @test refused(() -> replace_uses!(ir, s.y => m), ir)
-    @test refused(() -> replace_uses!(ir, s.y => s.x, s.y => m), ir)
+    # a value replaced twice, or by one that does not exist
+    @test refused(() -> replace_uses!(ir, s.y => s.x, s.y => s.x), ir)
+    @test refused(() -> replace_uses!(ir, s.y => Value(Int32(10_000))), ir)
 
     # a stale token entry in the index is noticed
     RegionIR.useindex!(ir).tokens[gone.id] = Int32[1]
@@ -516,6 +644,9 @@ end
     @test refused(() -> replace_uses!(ir, Value(Int32(0)) => s.x), ir)
     @test refused(() -> replace_uses!(ir, only(results(ir, gone)) => s.x), ir)
     @test refused(() -> setoperand!(ir, Use(ret, 5), s.x), ir)
+    @test refused(() -> settype!(ir, only(results(ir, gone)), Int), ir)
+    @test refused(() -> move!(ir, gone, before(ret)), ir)
+    @test refused(() -> erase!(ir, gone), ir)
     # a loop replaced together with its body
     replace!(ir, s.lp, K_TEST_ADD, s.z, s.z)
     @test refused(() -> add_input!(ir, entry(body), Int; value = _ -> s.x), ir)
@@ -543,8 +674,24 @@ end
     @test refused(() -> replace!(ir, eff, K_TEST_EFFECT, s.x; attributes = 1), ir)
 end
 
-@testset "replacing a terminator checks its cfg" begin
-    # b1 branches to b2, which defines y and goes to b4, or to b3, which returns; b4 uses y
+# What the primitives do not check is `verify`'s to find, right after the edit with the
+# debug switch on.
+@testset "what verify finds after an edit" begin
+    has(problems, msg) = any(contains(msg), problems)
+    ir, s = sample()
+    # a value used where it is not visible, a loop's carry fed too few values
+    yop = def(ir, s.y).op
+    i = only(arguments(ir, only(regions(ir, s.lp))))
+    @test has(problems_after(() -> setoperand!(ir, Use(yop, 1), i), ir), "not visible")
+    ir, s = sample()
+    @test has(problems_after(() -> replace!(ir, s.lp, K_LOOP, s.z, s.z; regions = :keep), ir),
+              "forwards 2 values")
+    ir, s = sample()
+    @test has(problems_after(() -> move!(ir, def(ir, s.y).op, before(terminator(ir, ROOT))), ir),
+              "not visible")
+
+    # a branch that no longer lets a definition dominate its use: b1 branches to b2,
+    # which defines y and goes to b4, or to b3, which returns; b4 uses y
     ir = IR([Bool, Int])
     c, x = arguments(ir, ROOT)
     b = Builder(ir)
@@ -559,35 +706,52 @@ end
     return!(b, only(results(ir, cfg)))
     verify(ir)
     r3, r4 = regions(ir, cfg)[3:4]
-    # branching from b3 to b4 too means y no longer dominates its use
-    @test refused(() -> replace_terminator!(ir, r3, K_BR; edges = ((entry(r4), ()),)), ir)
-end
-
-@testset "signature edits need the kinds to fit" begin
-    # an owner with exactly one result cannot get a second
-    ir = IR([Int])
-    x = only(arguments(ir, ROOT))
+    @test has(problems_after(() -> replace_terminator!(ir, r3, K_BR; edges = ((entry(r4), ()),)), ir),
+              "not visible")
+    # b1 branches to b2 or b5, b5 to b2; b2 defines y and goes through b3 to b4, which
+    # uses y: sending b5 to b3 instead leaves b4's immediate dominator (b3) as it was, but
+    # b3's is now b1
+    ir = IR([Bool, Int])
+    c, x = arguments(ir, ROOT)
     b = Builder(ir)
-    one = add!(b, EXT_ONE; types = (Int,), regions = 1)
-    yield!(Builder(ir, only(regions(ir, one))), x)
-    return!(b, only(results(ir, one)))
+    cfg = cfg!(b, [Type[], Type[], Type[], Type[], Type[]]; types = (Int,)) do (b1, b2, b3, b4, b5), cfg
+        r1, r2, r3, r4, r5 = regions(ir, cfg)
+        condbr!(b1, c, r2 => (), r5 => ())
+        y = value!(b2, K_TEST_ADD, x, Literal(1); type = Int)
+        br!(b2, r3)
+        br!(b3, r4)
+        yield!(b4, y)
+        br!(b5, r2)
+    end
+    return!(b, only(results(ir, cfg)))
     verify(ir)
-    @test refused(() -> add_input!(ir, completion(one), Int; value = src -> x), ir)
+    r3, r5 = regions(ir, cfg)[3], regions(ir, cfg)[5]
+    @test has(problems_after(() -> redirect!(ir, only(edges(ir, terminator(ir, r5))), entry(r3), ()), ir),
+              "not visible")
 
-    # an owner that can grow its entry but not shrink it
+    # an operation's check that reads the explicit terminators inside it
     ir = IR([Int])
     x = only(arguments(ir, ROOT))
     b = Builder(ir)
-    g = add!(b, EXT_GROW, x; regions = 1, region_args = ((Int,),))
-    yield!(Builder(ir, only(regions(ir, g))))
+    ex = add!(b, EXT_EXITS; regions = 1)
+    eb = Builder(ir, only(regions(ir, ex)))
+    blk = block!(eb) do bb, _
+        return!(bb, x)
+    end
+    yield!(eb)
     return!(b, x)
     verify(ir)
-    body = only(regions(ir, g))
-    @test refused(() -> remove_input!(ir, Slot(entry(body), 1)), ir)
-    add_input!(ir, entry(body), Int; value = src -> x)
-    @test length(operands(ir, g)) == 2 && well_formed(ir)
-
-    # an attribute that changes where an owner goes is checked like any transfer
+    @test has(problems_after(() -> erase!(ir, blk), ir), "nothing inside leaves it")
+    # a check that reads the type of an operand given another one
+    ir = IR([Int])
+    x = only(arguments(ir, ROOT))
+    b = Builder(ir)
+    a = value!(b, K_TEST_OPAQUE; type = Any)
+    add!(b, EXT_NOT_BOOL, a)
+    return!(b, x)
+    verify(ir)
+    @test has(problems_after(() -> settype!(ir, a, Bool), ir), "a Bool")
+    # an attribute, an operand or a signature that changes what an owner allows inside
     ir = IR([Int])
     x = only(arguments(ir, ROOT))
     b = Builder(ir)
@@ -596,13 +760,7 @@ end
     yield!(Builder(ir, regions(ir, pk)[2]))
     return!(b, x)
     verify(ir)
-    @test refused(() -> setattributes!(ir, pk; arm = 2), ir)
-    # ... also when the owner's callback throws
-    before = printed(ir)
-    @test_throws BoundsError setattributes!(ir, pk; arm = 3)
-    @test printed(ir) == before && well_formed(ir)
-
-    # ... and so is an operand that does
+    @test has(problems_after(() -> setattributes!(ir, pk; arm = 2), ir), "forwards 1 values")
     ir = IR([Int])
     x = only(arguments(ir, ROOT))
     b = Builder(ir)
@@ -611,17 +769,7 @@ end
     yield!(Builder(ir, regions(ir, ch)[2]))
     return!(b, x)
     verify(ir)
-    @test refused(() -> setoperand!(ir, Use(ch, 1), Literal(2)), ir)
-    # ... including what it allows inside: here, whether the body may `continue`
-    ir = IR([Int])
-    x = only(arguments(ir, ROOT))
-    b = Builder(ir)
-    rl = add!(b, EXT_RELOOP, Literal(true); regions = 1)
-    continue!(Builder(ir, only(regions(ir, rl))), only(regions(ir, rl)))
-    return!(b, x)
-    verify(ir)
-    @test refused(() -> setoperand!(ir, Use(rl, 1), Literal(false)), ir)
-    # ... wherever inside it that is
+    @test has(problems_after(() -> setoperand!(ir, Use(ch, 1), Literal(2)), ir), "forwards 1 values")
     ir = IR([Int])
     x = only(arguments(ir, ROOT))
     b = Builder(ir)
@@ -632,24 +780,73 @@ end
     unreachable!(bb)
     return!(b, x)
     verify(ir)
-    @test refused(() -> setoperand!(ir, Use(rl, 1), Literal(false)), ir)
-    setoperand!(ir, Use(rl, 1), Literal(true))
-    @test well_formed(ir)
-    # the check of every operation an edit changes runs, inside an owner it changes too
+    @test has(problems_after(() -> setoperand!(ir, Use(rl, 1), Literal(false)), ir),
+              "re-enter an enclosing loop")
+    ir = IR([Int])
+    x = only(arguments(ir, ROOT))
+    b = Builder(ir)
+    al = add!(b, EXT_ARGLOOP, x, x; regions = 1, region_args = ((Int, Int),))
+    body = only(regions(ir, al))
+    bb = Builder(ir, body)
+    blk = add!(bb, RegionIR.K_BLOCK; regions = 1)
+    continue!(Builder(ir, only(regions(ir, blk))), body, arguments(ir, body)...)
+    unreachable!(bb)
+    return!(b, x)
+    verify(ir)
+    @test has(problems_after(() -> remove_input!(ir, Slot(entry(body), 2)), ir),
+              "re-enter an enclosing loop")
+    ir = IR([Int])
+    x = only(arguments(ir, ROOT))
+    b = Builder(ir)
+    oe = add!(b, EXT_ODDEXIT, x; regions = 1, region_args = ((Int,),))
+    yield!(Builder(ir, only(regions(ir, oe))))
+    return!(b, x)
+    verify(ir)
+    @test has(problems_after(() -> add_input!(ir, entry(only(regions(ir, oe))), Int; value = src -> x), ir),
+              "cannot yield")
+    # the check of an operation an edit changes, inside an owner
     ir = IR([Int])
     x = only(arguments(ir, ROOT))
     b = Builder(ir)
     g = add!(b, EXT_GROW, x; regions = 1, region_args = ((Int,),))
-    bb = Builder(ir, only(regions(ir, g)))
-    nv = add!(bb, EXT_NEEDS_VALUE, x)
-    yield!(bb)
+    gb = Builder(ir, only(regions(ir, g)))
+    add!(gb, EXT_NEEDS_VALUE, x)
+    yield!(gb)
     return!(b, x)
     verify(ir)
-    uses(ir, x)
-    @test refused(() -> replace_uses!(ir, x => Literal(0)), ir)
-    @test refused(() -> setoperand!(ir, Use(nv, 1), Literal(0)), ir)
-
-    # a hook that grows one target must leave the owner's other targets fitting
+    @test has(problems_after(() -> replace_uses!(ir, x => Literal(0)), ir), "needs a value")
+    # the checks of the operations feeding a new slot, and of its owner
+    ir = IR([Int])
+    x = only(arguments(ir, ROOT))
+    b = Builder(ir)
+    blk = block!(b; types = (Int,)) do bb, _
+        add!(bb, EXT_YIELD1, x)
+    end
+    return!(b, x)
+    verify(ir)
+    @test has(problems_after(() -> add_input!(ir, completion(blk), Int; value = src -> x), ir),
+              "more than one value")
+    ir = IR([Int])
+    x = only(arguments(ir, ROOT))
+    b = Builder(ir)
+    ints = add!(b, EXT_INTS; types = (Int,), regions = 1)
+    yield!(Builder(ir, only(regions(ir, ints))), x)
+    return!(b, x)
+    verify(ir)
+    @test has(problems_after(() -> add_input!(ir, completion(ints), Any; value = src -> x), ir),
+              "not an Int")
+    ir = IR([Int])
+    x = only(arguments(ir, ROOT))
+    b = Builder(ir)
+    cfg = cfg!(b, [Type[], Type[Int]]) do (b1, b2), cfg
+        add!(b1, EXT_BR1; edges = ((entry(regions(ir, cfg)[2]), (x,)),))
+        yield!(b2)
+    end
+    return!(b, x)
+    verify(ir)
+    @test has(problems_after(() -> add_input!(ir, entry(regions(ir, cfg)[2]), Int; value = src -> x), ir),
+              "more than one value")
+    # the growth of one of two targets an owner enters with the same operands
     ir = IR([Int])
     x = only(arguments(ir, ROOT))
     b = Builder(ir)
@@ -658,161 +855,105 @@ end
     yield!(Builder(ir, regions(ir, tw)[2]))
     return!(b, x)
     verify(ir)
-    @test refused(() -> add_input!(ir, entry(regions(ir, tw)[1]), Int; value = src -> x), ir)
+    @test has(problems_after(() -> add_input!(ir, entry(regions(ir, tw)[1]), Int; value = src -> x), ir),
+              "forwards 2 values")
 end
 
-@testset "edits are announced once complete" begin
-    # a listener that throws sees the whole replacement made
-    ir = IR([Int, Int])
-    p, q = arguments(ir, ROOT)
-    b = Builder(ir)
-    add = RegionIR.def(ir, value!(b, K_TEST_ADD, p, q; type = Int)).op
-    return!(b, p)
-    f = listen!((ir, ev) -> error("listener"), ir)
-    @test_throws ErrorException replace_uses!(ir, p => q, q => p)
-    unlisten!(ir, f)
-    @test [unpack(ir, o) for o in operands(ir, add)] == [q, p] && well_formed(ir)
+# A layer whose question to a lift asks for uses: the use index it builds sees what the
+# lift has taken out of the IR for a while.
+struct UsesLayer end
+RegionIR.aliasable(::UsesLayer, ir::IR, arg::Value, input::RegionIR.Operand) =
+    (nuses(ir, arg); true)
 
-    # listeners hear of what a builder makes once it is sealed, and then all of it
-    ir, s = sample()
-    seen = Op[]
-    listen!(ir) do ir, ev
-        verify(ir)
-        push!(seen, ev.op)
+@testset "a lift that builds the use index" begin
+    ir = IR([Int])
+    x = only(arguments(ir, ROOT))
+    b = Builder(ir)
+    cfg!(b, [Type[Int]], x) do (b1,), cfg
+        a = only(arguments(ir, only(regions(ir, cfg))))
+        return!(b1, value!(b1, K_TEST_ADD, a, Literal(1); type = Int))
     end
-    nb = Builder(ir, before(terminator(ir, ROOT)))
-    blk = block!(nb; types = (Int,)) do body, blk
-        yield!(body, value!(body, K_TEST_ADD, s.x, Literal(1); type = Int))
-    end
-    @test length(seen) == 3 && first(seen) == blk
-    # a helper whose operation does not seal or verify leaves nothing behind, and nothing
-    # is announced; nor may anything else edit the IR while it builds
-    empty!(seen)
-    ret = terminator(ir, ROOT)
-    @test refused(() -> block!((body, blk) -> nothing, Builder(ir, before(ret))), ir)
-    before_ = printed(ir)
-    @test_throws RegionIR.VerifierError block!(Builder(ir, before(ret)); types = (Int,)) do body, blk
-        yield!(body)
-    end
-    @test printed(ir) == before_ && well_formed(ir)
-    @test refused(ir) do
-        block!(Builder(ir, before(ret))) do body, blk
-            settype!(ir, s.y, Int)
-            yield!(body)
+    unreachable!(b)
+    ir.ext = UsesLayer()
+    verify(ir)
+    RegionIR.lift_exits!(ir, first(ops(ir, ROOT)))
+    @test well_formed(ir) && nuses(ir, x) == 1
+end
+
+@testset "the debug switch and batches" begin
+    # with the switch on, the first edit that leaves the IR invalid throws, and the IR
+    # stays as the edit left it
+    Base.ScopedValues.with(RegionIR.DEBUG => true) do
+        ir, s = sample()
+        @test ir.debug
+        yop = def(ir, s.y).op
+        i = only(arguments(ir, only(regions(ir, s.lp))))
+        @test_throws VerifierError setoperand!(ir, Use(yop, 1), i)
+        @test unpack(ir, operands(ir, yop)[1]) == i
+        # a batch waits until it is done: here, an edit in two steps
+        ir, s = sample()
+        yop = def(ir, s.y).op
+        tmp = batch!(ir) do
+            t = RegionIR.insert!(ir, after(yop), K_TEST_ADD, s.y, Literal(0); types = (Int,))
+            setoperand!(ir, Use(yop, 1), only(results(ir, t)))      # invalid for now
+            setoperand!(ir, Use(yop, 1), s.x)
+            t
         end
-    end
-    # builders add only inside what is being built, and not after a terminator
-    @test refused(ir) do
-        block!(Builder(ir, before(ret))) do body, blk
-            add!(Builder(ir, before(ret)), K_TEST_EFFECT, s.x)
-            yield!(body)
-        end
-    end
-    @test refused(() -> block!((body, blk) -> yield!(body), Builder(ir, after(ret))), ir)
-    # ... the innermost one: an inner build that fails and is caught leaves nothing in the
-    # outer one
-    before_ = printed(ir)
-    outer = block!(Builder(ir, before(ret))) do body, blk
-        try
-            block!(body) do inner, _
-                add!(body, K_TEST_EFFECT, s.x)
-                error("inner")
+        @test isalive(ir, tmp) && well_formed(ir)
+        # batches nest; the outermost verifies, unless it throws
+        @test_throws VerifierError batch!(ir) do
+            batch!(ir) do
+                setoperand!(ir, Use(yop, 1), i)
             end
-        catch
+            @test ir.depth == 1
         end
-        yield!(body)
-    end
-    @test length(collect(ops(ir, only(regions(ir, outer))))) == 1 && well_formed(ir)
-    erase!(ir, outer)
-    @test printed(ir) == before_
-    empty!(seen)
-    # nor with a value that does not exist, index attached
-    uses(ir, s.x)
-    @test refused(ir) do
-        if!(Builder(ir, before(ret)), Value(Int32(10_000))) do t, e, _
-            yield!(t)
-            yield!(e)
+        @test ir.depth == 0
+        setoperand!(ir, Use(yop, 1), s.x)
+        @test_throws ErrorException batch!(ir) do
+            setoperand!(ir, Use(yop, 1), i)
+            error("abandoned")
         end
+        @test ir.depth == 0 && unpack(ir, operands(ir, yop)[1]) == i
+        setoperand!(ir, Use(yop, 1), s.x)
+        # a copy keeps the switch, outside any batch
+        c = batch!(() -> RegionIR.copy_ir(ir), ir)
+        @test c.debug && c.depth == 0
     end
-    @test isempty(seen)
+    # building is not editing: a builder never verifies, even with the switch on
+    Base.ScopedValues.with(RegionIR.DEBUG => true) do
+        ir = IR([Int])
+        b = Builder(ir)
+        y = value!(b, K_TEST_ADD, only(arguments(ir, ROOT)), Literal(1); type = Int)
+        block!(b) do bb, _
+            yield!(bb)
+        end
+        return!(b, y)
+        @test well_formed(ir)
+        # a do-block helper whose region has no terminator is refused where it was built
+        ir = IR([Int])
+        @test_throws ArgumentError block!((body, blk) -> nothing, Builder(ir))
+    end
+    # an IR made with the switch off never verifies itself
+    ir, s = unchecked(sample)
+    @test !ir.debug
+    i = only(arguments(ir, only(regions(ir, s.lp))))
+    setoperand!(ir, Use(def(ir, s.y).op, 1), i)
+    @test !isempty(verify(ir; throw = false))
     # the builder's unchecked path is not public
     @test_throws MethodError RegionIR.insert!(ir, before(terminator(ir, ROOT)), K_TEST_EFFECT,
                                               s.x; check = false)
 end
-
-@testset "unchecked edits still keep what they need" begin
-    ir, s = sample()
-    yop = def(ir, s.y).op
-    tmp = RegionIR.insert!(ir, before(yop), K_TEST_ADD, s.x, Literal(2); types = (Int,))
-    t = only(results(ir, tmp))
-    RegionIR.CHECK_EDITS[] = false
-    try
-        # the replacement would use the result it erases
-        @test refused(() -> replace!(ir, tmp, K_TEST_EFFECT, t; types = ()), ir)
-        # a hook that keeps the argument a removal erases
-        ir = IR([Int])
-        x = only(arguments(ir, ROOT))
-        b = Builder(ir)
-        fg = add!(b, EXT_FORGET, x; regions = 1, region_args = ((Int,),))
-        yield!(Builder(ir, only(regions(ir, fg))))
-        return!(b, x)
-        @test refused(() -> remove_input!(ir, Slot(entry(only(regions(ir, fg))), 1)), ir)
-    finally
-        RegionIR.CHECK_EDITS[] = true
-    end
-end
-
-@testset "listeners" begin
-    ir, s = sample()
-    seen = EditEvent[]
-    f = listen!((ir, ev) -> push!(seen, ev), ir)
-    yop = def(ir, s.y).op
-    eff = RegionIR.insert!(ir, before(yop), K_TEST_EFFECT, s.x)
-    setoperand!(ir, Use(eff, 1), Literal(1))
-    move!(ir, eff, after(yop))
-    erase!(ir, eff)
-    @test [e.kind for e in seen] == [:inserted, :operand, :moved, :erased]
-    @test all(e -> e.op == eff, seen)
-    unlisten!(ir, f)
-    RegionIR.insert!(ir, before(yop), K_TEST_EFFECT, s.x)
-    @test length(seen) == 4
-
-    # a listener that removes itself, or adds another, while it is told of an event
-    ir, s = sample()
-    heard = Symbol[]
-    l1 = listen!(ir) do ir, ev
-        push!(heard, :first)
-        unlisten!(ir, l1)
-        listen!((ir, ev) -> push!(heard, :third), ir)
-    end
-    listen!((ir, ev) -> push!(heard, :second), ir)
-    RegionIR.insert!(ir, before(s.ifop), K_TEST_EFFECT, s.x)
-    @test heard == [:first, :second]
-    RegionIR.insert!(ir, before(s.ifop), K_TEST_EFFECT, s.x)
-    @test heard == [:first, :second, :second, :third]
-    # ... from the next event of the same edit on
-    ir, s = sample()
-    heard = Symbol[]
-    l1 = listen!(ir) do ir, ev
-        push!(heard, :first)
-        unlisten!(ir, l1)
-    end
-    listen!((ir, ev) -> push!(heard, :second), ir)
-    @test replace_uses!(ir, s.y => s.x) == 3
-    @test heard == [:first, :second, :second, :second]
-end
-
 
 @testset "random edit sequences" begin
     outcomes = Dict{Pair{Int, Symbol}, Int}()
     for seed in 1:80
         rng = Xoshiro(seed)
         ir, s = isodd(seed) ? sample() : sample_cfg()
-        roots = collect(arguments(ir, ROOT))[1:1]
+        root = first(arguments(ir, ROOT))
         uses(ir, s.x)                            # attach the index
         for step in 1:60
             before = printed(ir)
-            o = random_edit!(rng, ir, roots)
+            o = random_edit!(rng, ir, root)
             outcomes[o] = get(outcomes, o, 0) + 1
             if o.second != :applied && printed(ir) != before
                 @error "seed $seed, step $step: $o changed the IR"
@@ -822,19 +963,18 @@ end
             problems = verify(ir; throw = false)
             idx = RegionIR.check_useindex(ir)
             if !isempty(problems) || !isempty(idx)
-                @error "seed $seed, step $step" problems idx
+                @error "seed $seed, step $step: $o" problems idx
                 @test false
                 break
             end
         end
         @test well_formed(ir)
     end
-    # the sequences exercise every kind of edit, not just the refusals
+    # the sequences exercise every kind of edit
     @test all(k -> get(outcomes, k => :applied, 0) > 0, 1:10)
-    @test sum(get(outcomes, k => :refused, 0) for k in 1:10) > 0
 end
 
-@testset "facts are the editor's claims" begin
+@testset "facts are the editor's" begin
     # a constant reaches a call through a block argument; inference typed both
     code = build_ir([
         (stmts = [(GotoIfNot(Argument(2), 3), Any)], succs = [2, 3]),
@@ -843,97 +983,47 @@ end
                   (Expr(:call, GlobalRef(Base, :add_int), SSAValue(3), 1), Core.Const(2)),
                   (ReturnNode(SSAValue(4)), Any)], succs = Int[]),
     ], Any[Tuple{}, Bool])
-    # derived flags, some version-specific, and one from the source
-    derived = UInt32(CC.IR_FLAGS_EFFECTS | CC.IR_FLAG_REFINED)
-    isdefined(CC, :IR_FLAG_THROW_BLOCK) && (derived |= UInt32(CC.IR_FLAG_THROW_BLOCK))
-    code.stmts.flag[4] = derived | UInt32(CC.IR_FLAG_INBOUNDS)
     entry_preds!(code)
-    function parts(r)
-        call = only(ops_of(r, K_JL_CALL))
-        blk = regions(r, first(ops(r, ROOT)))[2]
-        e = only(edges(r, terminator(r, blk)))
-        return call, only(results(r, call)), only(RegionIR.edge_uses(r, e)), e
-    end
-    effects(r, op) = RegionIR.flags(r, op) & UInt32(CC.IR_FLAGS_EFFECTS)
+    parts(r) = (call = only(ops_of(r, K_JL_CALL)); (call, only(results(r, call))))
 
+    # folding the block argument to the constant it is keeps the call's facts, but not
+    # its call info, which rests on its operands
     r = IR(current_worlds(code))
-    call, res, edge, e = parts(r)
+    call, res = parts(r)
     @test lattice(r, res) === Core.Const(2) && known_constant(r, res) == Some(2)
-    # one edge carrying 3 would make the claims false: refused, also as a re-fed transfer
-    @test refused(() -> setoperand!(r, edge, Literal(3)), r)
-    @test refused(() -> redirect!(r, e, target(r, e), (Literal(3),)), r)
-    # folding the block argument to the constant it is claimed to be keeps every fact
+    info = julia_info(r)
+    info.info[call] = EditTestInfo()
     setoperand!(r, Use(call, 2), Literal(1))
-    @test lattice(r, res) === Core.Const(2) && effects(r, call) != 0
+    @test info.info[call] === CC.NoCallInfo()
+    @test lattice(r, res) === Core.Const(2)
     back = CC.IRCode(r)
     CC.verify_ir(back)
     @test back.stmts.type[4] === Core.Const(2) && execute(back, true) == 2
 
-    # changing what is computed comes after forgetting; then only types are claimed
+    # a replacement keeps the result's id and the type it is given, and nothing inference
+    # said about it or the call: here the same type, no longer the constant
     r = IR(current_worlds(code))
-    call, res, edge, e = parts(r)
-    seen = EditEvent[]
-    listen!((ir, ev) -> push!(seen, ev), r)
-    RegionIR.forget_facts!(r)
-    @test first(seen).kind == :forgotten && all(ev -> ev.kind == :type, seen[2:end])
-    @test RegionIR.flags(r, call) == UInt32(CC.IR_FLAG_INBOUNDS)
-    redirect!(r, e, target(r, e), (Literal(3),))
-    @test refused(() -> setoperand!(r, edge, Literal(3.0)), r)
-    @test lattice(r, res) === Any && known_constant(r, res) === nothing
-    @test known_constant(r, operands(r, call)[3]) == Some(1)    # literals still are
-    @test effects(r, call) == 0
+    call, res = parts(r)
+    new = replace!(r, call, K_JL_CALL, GlobalRef(Base, :add_int),
+                   unpack(r, operands(r, call)[2]), Literal(2))
+    @test def(r, res) == ResultOf(new, 1) && type(r, res) === Int
+    @test lattice(r, res) === Int && known_constant(r, res) === nothing
+    @test julia_info(r).info[new] === CC.NoCallInfo()
+    @test RegionIR.flags(r, new) == RegionIR.kindinfo(K_JL_CALL).effects
     back = CC.IRCode(r)
     CC.verify_ir(back)
-    @test back.stmts.type[3] === Any && back.stmts.type[4] === Any
-    @test back.stmts.flag[4] == UInt32(CC.IR_FLAG_INBOUNDS)
-    @test back.argtypes == code.argtypes
-    @test execute(back, true) == 4 && execute(back, false) == 2
+    @test back.stmts.type[4] === Int && execute(back, true) == 3
 
-    # the case that showed the claims matter: a constant typed as a singleton
-    sc = build_ir([(stmts = [(Expr(:call, GlobalRef(Core, :ifelse), true, GlobalRef(Base, :sin),
-                                   GlobalRef(Base, :cos)), Core.Const(sin)),
-                             (ReturnNode(SSAValue(1)), Any)], succs = Int[])], Any[Tuple{}])
-    r = IR(current_worlds(sc))
-    call = only(ops_of(r, K_JL_CALL))
-    @test refused(() -> setoperand!(r, Use(call, 2), Literal(false)), r)
-    RegionIR.forget_facts!(r)
-    setoperand!(r, Use(call, 2), Literal(false))
-    @test known_constant(r, only(results(r, call))) === nothing
-    @test CC.IRCode(r).stmts.type[1] === Any
-
-    # forgetting is announced even where no type changes; argument types stay
-    ac = build_ir([(stmts = [(Expr(:call, GlobalRef(Base, :add_int), Argument(2), 1), Any),
-                             (ReturnNode(SSAValue(1)), Any)], succs = Int[])],
-                  Any[Tuple{}, Core.Const(2)])
-    r = IR(current_worlds(ac))
-    call = only(ops_of(r, K_JL_CALL))
-    seen = EditEvent[]
-    listen!((ir, ev) -> push!(seen, ev), r)
-    RegionIR.forget_facts!(r)
-    @test [ev.kind for ev in seen] == [:forgotten] && effects(r, call) == 0
-    @test lattice(r, arguments(r, ROOT)[2]) === Core.Const(2)
-    @test CC.IRCode(r).argtypes[2] === Core.Const(2)
-
-    # an expression Julia evaluates in place of an argument stands for its value
-    sc = build_ir([(stmts = [(Expr(:call, GlobalRef(Core, :tuple), Expr(:static_parameter, 1)),
-                              Core.Const((Int,))),
-                             (ReturnNode(SSAValue(1)), Any)], succs = Int[])], Any[Tuple{}])
-    # (nightly's `VarState` also records where a static parameter is defined)
-    spstate(t) = fieldcount(CC.VarState) == 3 ? CC.VarState(t, typemin(Int), false) :
-                                                CC.VarState(t, false)
-    push!(sc.sptypes, spstate(Core.Const(Int)), spstate(Core.Const(1)))
-    r = IR(current_worlds(sc))
-    call = only(ops_of(r, K_JL_CALL))
-    @test refused(() -> setoperand!(r, Use(call, 2), Literal(Expr(:static_parameter, 2))), r)
-    setoperand!(r, Use(call, 2), Literal(Int))
-    @test lattice(r, only(results(r, call))) === Core.Const((Int,))
-
-    # a type may only narrow, and what is known narrows with it: nothing widens, least of
-    # all a function argument's, which the claims about the body rest on
+    # a type keeps what fits it and drops what does not, for good
     r = IR(current_worlds(code))
-    call, res, _ = parts(r)
+    call, res = parts(r)
     settype!(r, res, Int)
     @test lattice(r, res) === Core.Const(2)
+    settype!(r, res, String)
+    @test lattice(r, res) === String
+    settype!(r, res, Any)
+    @test lattice(r, res) === Any && known_constant(r, res) === nothing
+    # ... also a function argument's; a type from another type system is any type
     ec = build_ir([(stmts = [(Expr(:call, GlobalRef(Core, :ifelse), Argument(2),
                                    GlobalRef(Base, :sin), GlobalRef(Base, :cos)), Core.Const(sin)),
                              (ReturnNode(SSAValue(1)), Any)], succs = Int[])],
@@ -942,29 +1032,12 @@ end
     arg = arguments(re, ROOT)[2]
     settype!(re, arg, Bool)
     @test lattice(re, arg) === Core.Const(true) && CC.IRCode(re).argtypes[2] === Core.Const(true)
-    @test refused(() -> settype!(r, res, Any), r)
-    RegionIR.CHECK_EDITS[] = false
-    try
-        settype!(r, res, Any)
-    finally
-        RegionIR.CHECK_EDITS[] = true
-    end
-    @test type(r, res) === Any
+    v = only(results(re, only(ops_of(re, K_JL_CALL))))
+    settype!(re, v, Val{:tile})
+    @test lattice(re, v) === Val{:tile}
 
-    # a replacement inherits no call info or flags; a result it keeps keeps its facts
-    r = IR(current_worlds(code))
-    call, res, _ = parts(r)
-    new = replace!(r, call, K_JL_CALL, (unpack(r, o) for o in operands(r, call))...)
-    @test julia_info(r).info[new] === CC.NoCallInfo()
-    @test RegionIR.flags(r, new) == RegionIR.kindinfo(K_JL_CALL).effects
-    @test lattice(r, res) === Core.Const(2)
-    # ... and an `IR_FLAG_UNUSED` its creator passes is a claim export checks
-    new = replace!(r, new, K_JL_CALL, (unpack(r, o) for o in operands(r, new))...;
-                   flags = RegionIR.UNUSED_FLAG | UInt32(CC.IR_FLAGS_EFFECTS))
-    @test RegionIR.flags(r, new) & RegionIR.UNUSED_FLAG == 0
-    @test CC.IRCode(r).stmts.flag[4] & RegionIR.UNUSED_FLAG == 0
-
-    # `IR_FLAG_UNUSED` is not a flag of the IR: export sets it where the value is unused
+    # `IR_FLAG_UNUSED` is not a flag of the IR: export sets it where the value is unused,
+    # and never copies it from an operation's flags
     uc = build_ir([(stmts = [(Expr(:call, GlobalRef(Base, :add_int), Argument(2), 1), Int),
                              (ReturnNode(Argument(2)), Any)], succs = Int[])], Any[Tuple{}, Int])
     uc.stmts.flag[1] = UInt32(CC.IR_FLAGS_EFFECTS) | RegionIR.UNUSED_FLAG
@@ -979,6 +1052,9 @@ end
     back = CC.IRCode(r)
     CC.verify_ir(back)
     @test back.stmts.flag[1] & RegionIR.UNUSED_FLAG == 0 && execute(back, 5) == 6
+    replace!(r, call, K_JL_CALL, (unpack(r, o) for o in operands(r, call))...;
+             flags = RegionIR.UNUSED_FLAG | UInt32(CC.IR_FLAGS_EFFECTS))
+    @test CC.IRCode(r).stmts.flag[1] & RegionIR.UNUSED_FLAG == 0
 end
 
 end

@@ -75,15 +75,6 @@ end
     end
 end
 
-@testset "an unsigned counted loop after forget_facts!" begin
-    # the induction variable's type orders the range, so it stays
-    ir = counted_ir(0x7f, 0x80, 0x01; inclusive = true)
-    RegionIR.forget_facts!(ir)
-    @test RegionIR.type(ir, first(arguments(ir, only(regions(ir, first(ops(ir, ROOT))))))) == UInt8
-    @test isempty(scf_problems(ir))
-    @test run_expanded(ir) == (2, 0x80)
-end
-
 @testset "a counted loop of unknown type is not expanded" begin
     # nothing changes, not even the while inside it, which would be expanded first
     ir = IR([Any])
@@ -194,25 +185,13 @@ end
     ir = counted_ir(1, 10, 0; inclusive = false)
     @test any(contains("step 0 is not positive"), scf_problems(ir))
     ir = counted_ir(Int8(1), Int8(10), Int8(1); inclusive = true)
-    words = RegionIR.all_operands(ir, first(ops(ir, ROOT)))
-    RegionIR.CHECK_EDITS[] = false
-    try
-        RegionIR.setoperand!(ir, RegionIR.Use(first(ops(ir, ROOT)), 2), Literal(10))
-    finally
-        RegionIR.CHECK_EDITS[] = true
-    end
-    @test any(contains("`upper` has type Int64"), scf_problems(ir))
-    # a checked edit of the loop's own operands runs its check
+    @test any(contains("`upper` has type Int64"),
+              problems_after(() -> RegionIR.setoperand!(ir, RegionIR.Use(first(ops(ir, ROOT)), 2), Literal(10)), ir))
+    # an edit of the loop's own operands
     ir = counted_ir(1, 10, 1; inclusive = true)
-    RegionIR.forget_facts!(ir)
     fo = first(ops(ir, ROOT))
-    err = try
-        RegionIR.setoperand!(ir, RegionIR.Use(fo, 3), Literal(0))
-    catch err
-        err
-    end
-    @test err isa ArgumentError && contains(err.msg, "step 0 is not positive")
-    @test isempty(scf_problems(ir))
+    @test any(contains("step 0 is not positive"),
+              problems_after(() -> RegionIR.setoperand!(ir, RegionIR.Use(fo, 3), Literal(0)), ir))
     # constant ranges the contract excludes
     @test any(contains("not on the step grid"), scf_problems(counted_ir(Int8(1), Int8(6), Int8(2); inclusive = true)))
     @test isempty(scf_problems(counted_ir(Int8(1), Int8(7), Int8(2); inclusive = true)))
@@ -300,16 +279,13 @@ end
     @test isempty(scf_problems(ir))
 end
 
-@testset "checked edits keep an scf loop's contract" begin
+@testset "edits that break an scf loop's contract" begin
     # replacing the after region's yield by a return
     ir, wh = while_ir()
     after = regions(ir, wh)[2]
-    printed = sprint(show, MIME"text/plain"(), ir)
-    ret(r) = RegionIR.replace_terminator!(ir, r, K_RETURN, Literal(1);
-                                          edges = ((RegionIR.function_exit, ()),))
-    @test_throws "leaves it" ret(after)
-    @test sprint(show, MIME"text/plain"(), ir) == printed
-    @test isempty(scf_problems(ir))
+    ret(ir, r) = RegionIR.replace_terminator!(ir, r, K_RETURN, Literal(1);
+                                              edges = ((RegionIR.function_exit, ()),))
+    @test any(contains("leaves it"), problems_after(() -> ret(ir, after), ir))
     # and a yield of an `if` in a counted loop's body
     ir = IR([Any, Bool])
     c = arguments(ir, ROOT)[2]
@@ -323,11 +299,10 @@ end
     yield!(fb)
     return!(b, Literal(0))
     @test isempty(scf_problems(ir))
-    @test_throws "leaves it" ret(regions(ir, iff)[1])
-    @test isempty(scf_problems(ir))
+    @test any(contains("leaves it"), problems_after(() -> ret(ir, regions(ir, iff)[1]), ir))
 end
 
-@testset "moves and types keep an scf loop's contract" begin
+@testset "moves and types that break an scf loop's contract" begin
     # an `if` that returns, moved into a counted loop's body
     ir = IR([Any, Bool])
     c = arguments(ir, ROOT)[2]
@@ -339,14 +314,15 @@ end
     return!(Builder(ir, regions(ir, iff)[1]), Literal(1))
     yield!(Builder(ir, regions(ir, iff)[2]))
     return!(b, Literal(0))
+    ir.ext = fresh_info(Any[Any, Bool])
     @test isempty(scf_problems(ir))
-    @test_throws "leaves it" RegionIR.move!(ir, iff, RegionIR.at_start(only(regions(ir, fo))))
-    @test isempty(scf_problems(ir))
-    # the induction variable narrowed to a type the range cannot have
+    # the induction variable given a type the range cannot have, by the Julia layer's
+    # rules
     iv = first(arguments(ir, only(regions(ir, fo))))
-    @test_throws "fixed-width" RegionIR.settype!(ir, iv, Union{})
-    @test RegionIR.type(ir, iv) == Int
-    @test isempty(scf_problems(ir))
+    @test any(contains("fixed-width"), problems_after(() -> RegionIR.settype!(ir, iv, Union{}), ir))
+    RegionIR.settype!(ir, iv, Int)
+    @test any(contains("leaves it"),
+              problems_after(() -> RegionIR.move!(ir, iff, RegionIR.at_start(only(regions(ir, fo)))), ir))
 end
 
 @testset "natural loops" begin
@@ -477,8 +453,7 @@ end
     y = terminator(ir, body)
     inc = RegionIR.insert!(ir, RegionIR.before(y), K_JL_CALL, Literal(Core.Intrinsics.add_int),
                            arg, Literal(1); types = (Int,))
-    # (new values: the editor's claims, not refinements)
-    unchecked(() -> setoperand!(ir, Use(y, 3), only(results(ir, inc))))
+    setoperand!(ir, Use(y, 3), only(results(ir, inc)))
     tup = RegionIR.prev_op(ir, terminator(ir, ROOT))
     RegionIR.replace!(ir, tup, K_JL_CALL, Literal(tuple), results(ir, fo)[1], res;
                       types = (Tuple{Int, Int},))
@@ -490,21 +465,12 @@ end
     @test length(results(ir, fo)) == 2 && length(arguments(ir, body)) == 3
     @test isempty(check_useindex(ir))
     @test isempty(scf_problems(ir))
-    # a carry whose initial value is not visible at the loop: nothing changes
-    inner = first(results(ir, inc))
-    @test_throws ArgumentError add_carry!(ir, fo, Int; init = inner)
+    # a carry whose initial value does not exist: nothing changes
+    @test_throws ArgumentError add_carry!(ir, fo, Int; init = RegionIR.Value(Int32(10_000)))
     @test length(results(ir, fo)) == 2 && isempty(check_useindex(ir))
-    # one continued with a value the body cannot see (the loop's own result): nothing
-    # changes
-    @test_throws ArgumentError add_carry!(ir, fo, Int; init = Literal(0), next = res)
-    @test length(results(ir, fo)) == 2 && length(arguments(ir, body)) == 3
-    @test isempty(check_useindex(ir))
-    # a carry continued with a given value, announced to listeners once per signature,
-    # removed again by an index of another integer type
-    seen = Any[]
-    RegionIR.listen!((ir, ev) -> push!(seen, ev.aux), ir)
+    # a carry continued with a given value, removed again by an index of another
+    # integer type
     a2, r2 = add_carry!(ir, fo, Int; init = Literal(1), next = first(arguments(ir, body)))
-    @test seen == [entry(body), completion(fo)]
     @test operands(ir, terminator(ir, body))[3] == RegionIR.Operand(first(arguments(ir, body)))
     remove_carry!(ir, fo, Int32(3))
     @test length(results(ir, fo)) == 2 && isempty(check_useindex(ir))
@@ -525,7 +491,7 @@ end
     ret = terminator(ir, ROOT)
     tup = RegionIR.insert!(ir, RegionIR.before(ret), K_JL_CALL, Literal(tuple),
                            first(results(ir, wh)), r; types = (Tuple{Int, Int},))
-    unchecked(() -> setoperand!(ir, Use(ret, 1), only(results(ir, tup))))
+    setoperand!(ir, Use(ret, 1), only(results(ir, tup)))
     @test isempty(check_useindex(ir))
     @test isempty(scf_problems(ir))
     # the second payload slot (the condition) is not read: remove it

@@ -46,38 +46,35 @@ function lift!(ir::IR; profile::Symbol = :exits, islands::Symbol = :forbid,
         # (and with `islands = :allow` one `cfg` island)
         work = copy_ir(ir)
         st = try
-            prepare_handlers!(work, cfg)
-            st = lift_single!(work, cfg)
-            check_pops(work)
-            promote && ((st.whiles, st.fors) = promote_loops!(work))
-            st
+            batch!(work) do
+                prepare_handlers!(work, cfg)
+                st = lift_single!(work, cfg)
+                check_pops(work)
+                promote && ((st.whiles, st.fors) = promote_loops!(work))
+                st
+            end
         catch err
             err isa LiftError && err.reason === :exceptions && islands === :allow || rethrow()
             return nothing
         end
         transplant!(ir, work)
-        notify!(ir, :restructured, NO_OP)
         return st
     end
-    if profile === :single_exit
-        st = lift_single!(ir, cfg)
-        promote && ((st.whiles, st.fors) = promote_loops!(ir))
-        return st
-    end
-    muxes = 0
-    if !reducible
-        drop_useindex!(ir)
-        ir.sealing += 1             # hold back the events of half-done edits
-        try
-            muxes = make_reducible!(ir, cfg)
-        finally
-            ir.sealing -= 1
-            empty!(ir.pending)
+    return batch!(ir) do
+        if profile === :single_exit
+            st = lift_single!(ir, cfg)
+            promote && ((st.whiles, st.fors) = promote_loops!(ir))
+            return st
         end
+        muxes = 0
+        if !reducible
+            drop_useindex!(ir)
+            muxes = make_reducible!(ir, cfg)
+        end
+        st = lift_exits!(ir, cfg)
+        st.muxes = muxes
+        st
     end
-    st = lift_exits!(ir, cfg)
-    st.muxes = muxes
-    return st
 end
 
 """
@@ -127,9 +124,10 @@ end
 
 # Every `pop_exception` where Julia keeps the state it restores (see `pop_problems`).
 function check_pops(ir::IR)
+    doms = Dict{Op, Dict{Region, Region}}()
     walk(ir) do op
         ir.op_kind[op.id] == K_JL_POP_EXCEPTION || return
-        isempty(pop_problems(ir, op)) ||
+        isempty(pop_problems(ir, op, doms)) ||
             throw(LiftError(ir, :exceptions, "a pop_exception ends up where the state it " *
                                              "restores is not kept", op))
     end

@@ -448,8 +448,8 @@ end
         end
         yield!(body)
     end
-    insert!(ir, RegionIR.before(blk), RegionIR.K_TEST_REF, RegionIR.Token(ret))
     return!(b, Literal(2))
+    insert!(ir, RegionIR.before(blk), RegionIR.K_TEST_REF, RegionIR.Token(ret))
     verify(ir; profile = :exits)
     @test form_ifelse!(ir) == 1
     verify(ir; profile = :exits)
@@ -458,24 +458,15 @@ end
     @test form_ifelse!(ir) == 0
 end
 
-@testset "edit protocol" begin
+@testset "the use index" begin
     ir, _ = only(code_structured(ie_diamond, Tuple{Int, Int}))
     RegionIR.uses(ir, first(RegionIR.arguments(ir, ROOT)))      # build the use index
-    heard = Symbol[]
-    RegionIR.listen!((_, ev) -> push!(heard, ev.kind), ir)
     @test form_ifelse!(ir) == 3
-    @test heard == [:restructured]
     @test !RegionIR.has_useindex(ir)
     RegionIR.uses(ir, first(RegionIR.arguments(ir, ROOT)))
     @test isempty(RegionIR.check_useindex(ir))
     @test form_ifelse!(ir) == 0
-    @test heard == [:restructured]
-    # not while an operation is being built
-    b = Builder(ir, RegionIR.before(last(collect(ops(ir, ROOT)))))
-    @test_throws Exception block!(b) do bb, _
-        form_ifelse!(ir)
-        yield!(bb)
-    end
+    @test RegionIR.has_useindex(ir)
 end
 
 @testset "what it leaves alone" begin

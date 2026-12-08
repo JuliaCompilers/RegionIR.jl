@@ -279,11 +279,8 @@ end
     blk = only(xc_ops(ir, K_BLOCK))
     res = only(results(ir, blk))
     RegionIR.uses(ir, res)              # build the use index
-    heard = Symbol[]
-    RegionIR.listen!((_, ev) -> push!(heard, ev.kind), ir)
     @test extract_continuations!(ir) == [lp => :extracted]
     verify(ir; profile = :exits)
-    @test heard == [:restructured]
     @test !RegionIR.has_useindex(ir)
     @test isempty(xc_ops(ir, K_BLOCK))
     # the loop took over the label's result, and has a fresh one for `i`

@@ -16,8 +16,7 @@ const LOOP_OWNER = RegionOwner(
     entry_successors = (ir, op) -> [entry(only(regions(ir, op)))],
     entry_operands = (ir, op, t) -> 1:length(operands(ir, op)),
     reentry = (ir, op) -> [only(regions(ir, op))],
-    grow_entry = (ir, op, t, o) -> push!(collect(operands(ir, op)), o),
-    shrink_entry = (ir, op, t, k) -> deleteat!(collect(operands(ir, op)), k))
+    grow_entry = (ir, op, t, o) -> push!(collect(operands(ir, op)), o))
 
 # `block`: a label. Entering runs its body once; a `yield` from the body or a `break`
 # from anywhere inside completes it.
@@ -32,8 +31,7 @@ const CFG_OWNER = RegionOwner(
     entry_successors = (ir, op) -> [entry(first(regions(ir, op)))],
     entry_operands = (ir, op, t) -> 1:length(operands(ir, op)),
     region_successors = (ir, op, r) -> [completion(op)],
-    grow_entry = (ir, op, t, o) -> push!(collect(operands(ir, op)), o),
-    shrink_entry = (ir, op, t, k) -> deleteat!(collect(operands(ir, op)), k))
+    grow_entry = (ir, op, t, o) -> push!(collect(operands(ir, op)), o))
 
 # `try %scope...`: runs its protected body, and if an operation in it throws, its handler
 # (the second region, absent for a try that only sets a scope). Exception transfer is
@@ -112,19 +110,25 @@ function check_cell_access(ir::IR, op::Op)
 end
 
 const K_TRY = register_kind!(:core, :try; operands = [Symbol("scope...")], results = -1,
-                             regions = -1, owner = TRY_OWNER, check = check_try)
+                             regions = -1, owner = TRY_OWNER, check = check_try,
+                             removable = true)
 const K_CELL = register_kind!(:core, :cell; results = 1, check = check_cell)
 const K_CELL_SET = register_kind!(:core, :cell_set; operands = [:cell, Symbol("value...")],
                                   check = check_cell_access)
 const K_CELL_GET = register_kind!(:core, :cell_get; operands = [:cell], results = 1,
                                   check = check_cell_access)
 
+# (an `if` may go when its arms may: unless its condition might not be a `Bool`, on which
+# a Julia branch throws, and whose meaning another type system leaves open)
+bool_operand(ir::IR, o::Operand) =
+    isliteral(o) ? literal(ir, o) isa Bool : isvalue(o) && type(ir, value(o)) === Bool
 const K_IF = register_kind!(:core, :if; operands = [:cond], results = -1, regions = 2,
-                            owner = IF_OWNER)
+                            owner = IF_OWNER,
+                            removable = (ir, op) -> bool_operand(ir, operands(ir, op)[1]))
 const K_LOOP = register_kind!(:core, :loop; operands = [Symbol("init...")], results = -1,
                               regions = 1, owner = LOOP_OWNER)
 const K_BLOCK = register_kind!(:core, :block; results = -1, regions = 1,
-                               owner = BLOCK_OWNER)
+                               owner = BLOCK_OWNER, removable = true)
 const K_CFG = register_kind!(:core, :cfg; operands = [Symbol("init...")], results = -1,
                              regions = -1, owner = CFG_OWNER)
 

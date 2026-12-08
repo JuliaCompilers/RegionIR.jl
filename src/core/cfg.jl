@@ -216,7 +216,3 @@ function block_dominates(idom::Dict{Region, Region}, a::Region, b::Region)
         b = p
     end
 end
-
-# The same, by the dominators cached in `ir.domcache`.
-block_dominates(ir::IR, cfg::Op, a::Region, b::Region) =
-    block_dominates(get!(() -> cfg_dominators(ir, cfg), ir.domcache, cfg), a, b)
