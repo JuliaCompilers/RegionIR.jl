@@ -3,15 +3,27 @@
 # index, the verifier and the generic printer are derived. Per-kind data lives in tables
 # indexed by kind, so registering a dialect adds rows and invalidates no compiled code.
 #
-# Kind numbers are assigned in registration order and are only meaningful within a
-# session. The dialects of this package register at load time in a fixed order, so their
-# numbers are stable and may be baked into code; a dialect from another package must
-# register from its `__init__` and look its kinds up by name.
+# A kind's number is a hash of its qualified name, the same in every session whatever the
+# order in which dialects register, so `k"dialect.name"` is a compile-time constant for
+# any dialect, also in a precompiled package. A kind means something (compares, has a
+# description) only once its dialect is registered: two names whose numbers collide are
+# refused when both register, but a number alone cannot tell which name it was spelled
+# from. A dialect from another package registers from its `__init__` (what a package
+# registers while it is precompiled is not kept).
 
 struct Kind
-    id::UInt16
+    id::UInt32
 end
 const NO_KIND = Kind(0)
+
+# FNV-1a (32 bits) of "dialect.name"; 0 is the erased operation's.
+function kind_id(dialect::Symbol, name::Symbol)
+    h = 0x811c9dc5
+    for s in (dialect, :., name), c in codeunits(String(s))
+        h = (h ⊻ c) * 0x01000193
+    end
+    return h == 0 ? 0x00000001 : h
+end
 
 """
     OperandRole(name; variadic=false, token=false)
@@ -100,18 +112,59 @@ struct KindInfo
     removable::Any                      # a `Bool`, or (ir, op) -> Bool; see `removable`
 end
 
-const KINDS = KindInfo[]
-const KIND_BY_NAME = Dict{Tuple{Symbol, Symbol}, Kind}()
+# The descriptions, by kind number: open addressing over a table that is never more than
+# half full, so a lookup that hits its first slot costs one load and one comparison.
+# Registration copies the table (doubling it when it would be more than half full) and
+# publishes the copy, so lookups take no lock.
+const NO_KINDINFO = KindInfo(NO_KIND, :none, :none, OperandRole[], 0, Pair{Symbol, Type}[],
+                             0, NOT_TERMINATOR, EdgeClass[], 0, 1, UInt32(0), nothing,
+                             nothing, nothing, false)
+mutable struct KindTable
+    @atomic slots::Vector{KindInfo}
+end
+const KINDS = KindTable(fill(NO_KINDINFO, 128))
+const KINDS_LOCK = ReentrantLock()       # held by registration
 
-# The dialects registered at load time by this package; their kind numbers are fixed.
+slot(id::UInt32, probe::UInt32, n::Int) = ((id + probe) & UInt32(n - 1)) + 1
+
+# Where `k` is in `slots`, or the empty slot where it would go.
+@inline function find_slot(slots::Vector{KindInfo}, k::Kind)
+    probe = UInt32(0)
+    while true
+        i = slot(k.id, probe, length(slots))
+        info = @inbounds slots[i]
+        (info.kind == k || info.kind == NO_KIND) && return i
+        probe += UInt32(1)
+    end
+end
+
+# The description of `k`, or `nothing` if no dialect registered it.
+@inline function lookup(k::Kind)
+    k == NO_KIND && return nothing
+    slots = @atomic :acquire KINDS.slots
+    info = @inbounds slots[find_slot(slots, k)]
+    return info.kind == k ? info : nothing
+end
+function kindinfo(k::Kind)
+    info = lookup(k)
+    info === nothing && unknown_kind(k)
+    return info
+end
+@noinline unknown_kind(k::Kind) =
+    throw(ArgumentError("kind #$(k.id) is not registered (is its dialect loaded?)"))
+
+# The dialects of this package, registered when it loads: `k"..."` checks their names as
+# it expands.
 const BUILTIN_DIALECTS = Set{Symbol}()
 
-kindinfo(k::Kind) = KINDS[k.id]
 dialect(k::Kind) = kindinfo(k).dialect
 kindname(k::Kind) = kindinfo(k).name
 
-Base.show(io::IO, k::Kind) =
-    k == NO_KIND ? print(io, "<erased>") : print(io, dialect(k), ".", kindname(k))
+function Base.show(io::IO, k::Kind)
+    k == NO_KIND && return print(io, "<erased>")
+    info = lookup(k)
+    info === nothing ? print(io, "<kind #", k.id, ">") : print(io, info.dialect, ".", info.name)
+end
 
 """
     register_kind!(dialect, name; operands=[], results=0, attributes=[], regions=0,
@@ -120,7 +173,10 @@ Base.show(io::IO, k::Kind) =
                    check=nothing, removable=false) -> Kind
 
 Register a kind. Registering the same kind again with an identical description returns
-the existing kind, so a dialect can register from `__init__`.
+the existing kind. A package registers its dialect from `__init__`; its kinds are
+`k"dialect.name"`, constants that it may store before the dialect registers, but that
+mean something (compare, describe) only once it has: two kinds whose numbers collide
+cannot both be registered, so a registered kind's number is its name.
 
 Operands are `OperandRole`s or symbols; a name ending in `...` is variadic. `results` and
 `regions` are counts, or `-1` for a count fixed when the operation is created.
@@ -169,24 +225,42 @@ function register_kind!(dialect::Symbol, name::Symbol;
         error("$dialect.$name: a kind that owns regions must describe them with a `RegionOwner`")
     attrs = Pair{Symbol, Type}[Symbol(a) => T for (a, T) in attributes]
 
-    key = (dialect, name)
-    if haskey(KIND_BY_NAME, key)
-        k = KIND_BY_NAME[key]
-        old = kindinfo(k)
-        same = old.operands == roles && old.nresults == results && old.attributes == attrs &&
-               old.nregions == regions && old.terminator == terminator && old.edges == edges &&
-               old.min_edges == min_edges && old.forwarded == forwarded &&
-               old.effects == effects && old.owner === owner && old.printer === printer &&
-               old.check === check && old.removable === removable
-        same || error("kind $dialect.$name is already registered with a different description")
-        return k
+    occursin('.', String(dialect)) && error("a dialect name cannot contain `.`: $dialect")
+    k = Kind(kind_id(dialect, name))
+    # converted before the table is read: a conversion that registers a kind itself
+    # would otherwise be lost when this registration publishes its copy
+    effects = UInt32(effects)
+    @lock KINDS_LOCK begin
+        slots = @atomic :acquire KINDS.slots
+        i = find_slot(slots, k)
+        old = slots[i]
+        if old.kind == k
+            (old.dialect, old.name) == (dialect, name) ||
+                error("kinds $dialect.$name and $(old.dialect).$(old.name) have the same number")
+            same = old.operands == roles && old.nresults == results &&
+                   old.attributes == attrs && old.nregions == regions &&
+                   old.terminator == terminator && old.edges == edges &&
+                   old.min_edges == min_edges && old.forwarded == forwarded &&
+                   old.effects == effects && old.owner === owner &&
+                   old.printer === printer && old.check === check &&
+                   old.removable === removable
+            same || error("kind $dialect.$name is already registered with a different description")
+            return k
+        end
+        if 2 * (count(x -> x.kind != NO_KIND, slots) + 1) > length(slots)
+            new = fill(NO_KINDINFO, 2length(slots))
+            for x in slots
+                x.kind == NO_KIND || (new[find_slot(new, x.kind)] = x)
+            end
+            i = find_slot(new, k)
+        else
+            new = copy(slots)
+        end
+        new[i] = KindInfo(k, dialect, name, roles, results, attrs, regions, terminator,
+                          edges, min_edges, forwarded, effects, owner, printer,
+                          check, removable)
+        @atomic :release KINDS.slots = new
     end
-    length(KINDS) < typemax(UInt16) || error("too many kinds")
-    k = Kind(UInt16(length(KINDS) + 1))
-    push!(KINDS, KindInfo(k, dialect, name, roles, results, attrs, regions, terminator,
-                          edges, min_edges, forwarded, UInt32(effects), owner, printer,
-                          check, removable))
-    KIND_BY_NAME[key] = k
     return k
 end
 
@@ -203,8 +277,10 @@ end
 Look up a registered kind.
 """
 function Kind(dialect::Symbol, name::Symbol)
-    k = get(KIND_BY_NAME, (dialect, name), nothing)
-    k === nothing && throw(KeyError("$dialect.$name"))
+    k = Kind(kind_id(dialect, name))
+    info = lookup(k)
+    info !== nothing && info.dialect === dialect && info.name === name ||
+        throw(KeyError("$dialect.$name"))
     return k
 end
 function Kind(qualified::AbstractString)
@@ -215,15 +291,15 @@ end
 """
     k"dialect.name"
 
-The kind `dialect.name`. For this package's own dialects the kind is a constant;
-otherwise it is looked up when the expression runs.
+The kind `dialect.name`, a constant. For this package's own dialects the name is checked
+as the expression expands. A kind of another dialect may be stored before that dialect
+registers, but compares and has a description only once it has (see
+[`register_kind!`](@ref)).
 """
 macro k_str(s)
     d, n = Symbol.(split(s, '.'; limit=2))
-    if d in BUILTIN_DIALECTS
-        return Kind(d, n)
-    end
-    return :(Kind($(QuoteNode(d)), $(QuoteNode(n))))
+    d in BUILTIN_DIALECTS && return Kind(d, n)
+    return Kind(kind_id(d, n))
 end
 
 isterminator(k::Kind) = kindinfo(k).terminator != NOT_TERMINATOR
