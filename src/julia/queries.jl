@@ -280,37 +280,3 @@ function statement(f, ir::IR, op::Op)
     return Expr(head, args...)
 end
 statement(ir::IR, op::Op) = statement(julia_operand, ir, op)
-
-"""
-    imported_statement(ir, x::Union{Op, Value}) -> Union{Int, Nothing}
-
-The index of the statement of the `IRCode` that `ir` was imported from (by
-[`IR(::IRCode)`](@ref IR), [`structurize`](@ref) or [`code_structured`](@ref)) that
-operation or value `x` came from, or `nothing` if it did not come from one. A key for
-results of an analysis of that `IRCode`.
-
-What came from statement `%i`: the value `%i` defined (a phi's is the argument of its
-block, which a lift keeps as a region argument or the result of an operation, unless it
-replaces it by its one input; the answer goes with the value), the
-operation that became, the `br`, `condbr`, `return` or `unreachable` of a `GotoNode`,
-`GotoIfNot` or `ReturnNode`, and the `enter` of an `EnterNode` with its token. On Julia
-1.11, both operations of an assignment of an expression to a global (the expression and
-the assignment) came from its statement, whose value is the assignment's. Function
-arguments, the `cfg` operation and the jumps import adds where a block falls through, and
-everything created after import (by a lift or an edit) came from no statement.
-
-This is a record of the import, not kept up to date: since ids are never reused, the
-answer for `x` stays what it was for as long as `x` exists, and an operation that moved
-or was replaced in place, or a value whose uses were replaced, still answers the
-statement it came from, though it may no longer compute what that statement did.
-
-Import compacts a copy of `IRCode` that holds new nodes not yet inserted, whose statement
-numbers the caller does not have: then the answer is always `nothing`. To use the
-indices, compact first (`Compiler.compact!`) and analyze the IR that is imported.
-"""
-function imported_statement(ir::IR, x::Union{Op, Value})
-    o = julia_info(ir).origins
-    o === nothing && return nothing
-    i = x isa Op ? (o::Origins).op[x] : (o::Origins).value[x]
-    return i == 0 ? nothing : Int(i)
-end

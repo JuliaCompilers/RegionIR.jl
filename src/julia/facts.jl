@@ -44,8 +44,7 @@ end
 
 # A call's call info rests on its callee and operands. A replaced operation keeps
 # nothing that inference or import said about the statement it was: no call info,
-# terminator type, `GotoNode` origin or unused mark. (Which statement it was imported from
-# stays: `imported_statement` answers for the life of the id.)
+# terminator type, `GotoNode` origin or unused mark.
 function drop_facts!(info::JuliaInfo, ir::IR, op::Op, fits::Bool)
     delete!(info.info, op)
     fits && return
@@ -56,9 +55,8 @@ function drop_facts!(info::JuliaInfo, ir::IR, op::Op, fits::Bool)
 end
 
 # A redefined value keeps no lattice element, nor the flags and unused mark of the phi
-# it stood for (its location, like an operation's import origin, stays); a retyped one
-# keeps a lattice element within its new type (any type: one from another type system
-# is not a Julia lattice's).
+# it stood for (its location stays); a retyped one keeps a lattice element within its new
+# type (any type: one from another type system is not a Julia lattice's).
 function drop_facts!(info::JuliaInfo, ir::IR, v::Value, fits::Bool)
     if !fits
         delete!(info.arg_flags, v)

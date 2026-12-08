@@ -23,7 +23,7 @@ public IR, Op, Value, Region, Use, Edge, Target, Kind,
        setlayer!, layer_problems, effects, removable, speculatable, interferes, dce!, cse!, licm!,
        rewrite!, RewriteRule, @rewrite, @rewriter,
        JuliaInfo, julia_info, ImportError, structurize, code_structured, lattice,
-       known_constant, operand_type, callee, source_location, SourceLocation, imported_statement,
+       known_constant, operand_type, callee, source_location, SourceLocation,
        statement,
        LiftError, expand_loops!, promote_loops!,
        add_carry!, remove_carry!, add_payload!, remove_payload!, form_ifelse!
