@@ -246,22 +246,42 @@ function Base.insert!(d::RewriteDriver, pos::Position, @nospecialize(h), @nospec
 end
 
 """
-    replace!(driver, op, h, args...) -> Op
+    replace!(driver, op, h, args...) -> op
 
-`op` replaced by an operation of kind `h`, or a call of the function `h`, with `args`,
-keeping its result (and its type); the replacement, the users of its result and what
-`op` used are queued.
+`op` made an operation of kind `h`, or a call of the function `h`, with `args`, in place
+(see [`replace!`](@ref)), keeping its result (and its type); it, the users of its result
+and what it used are queued.
 """
 function replace!(d::RewriteDriver, op::Op, @nospecialize(h), @nospecialize(args...))
     v = only(results(d.ir, op))
     old = used_values(d, op)
-    new = replace!(d.ir, op, new_kind(h), new_operands(h, args)...; types = (type(d.ir, v),))
+    replace!(d.ir, op, new_kind(h), new_operands(h, args)...; types = (type(d.ir, v),))
     d.edits += 1
-    requeue!(d, new)
-    d.heads[new] = h
+    requeue!(d, op)
+    d.heads[op] = h
     requeue_users!(d, v)
     dropped!(d, old)
-    return new
+    return op
+end
+
+"""
+    replace!(driver, op => values)
+
+`replace!(ir, op => values)` for an operation without regions, which queues, once it is
+done, the users of `op`'s results (which now use `values`) and what `op` used.
+"""
+function replace!(d::RewriteDriver, p::Pair{Op})
+    op, xs = p
+    checkop(d.ir, op)
+    d.ir.op_regions[op.id] == 0 ||
+        throw(ArgumentError("the driver forwards the results of operations without regions"))
+    affected = Op[u for v in results(d.ir, op) for u in users(d.ir, v)]
+    old = used_values(d, op)
+    replace!(d.ir, op => map(as_operand, xs))
+    d.edits += 1
+    foreach(u -> requeue!(d, u), affected)
+    dropped!(d, old)
+    return
 end
 
 """
@@ -384,8 +404,7 @@ function apply!(d::RewriteDriver, op::Op, rule::RewriteRule, m::MatchResult)
     # an operation named by a token (one that orders it) cannot be replaced
     isempty(token_uses(d.ir, op)) || return false
     if rhs isa RBind
-        replace_uses!(d, only(results(d.ir, op)) => m.bindings[rhs.name])
-        erase!(d, op)
+        replace!(d, op => (m.bindings[rhs.name],))
     elseif rhs isa RCall
         root = only(results(d.ir, op))
         replace!(d, op, rhs.func, rhs_arguments(d, before(op), rhs, m, root)...)

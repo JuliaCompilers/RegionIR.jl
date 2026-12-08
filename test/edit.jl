@@ -244,8 +244,7 @@ function random_edit!(rng, ir, root)
             lps = filter(op -> kind(ir, op) == K_LOOP, live)
             isempty(lps) && return choice => :skipped
             lp = rand(rng, lps)
-            replace!(ir, lp, K_LOOP, (o for o in operands(ir, lp))...;
-                     regions = :keep)
+            replace!(ir, lp, K_LOOP, (o for o in operands(ir, lp))...)
         else
             return choice => :skipped
         end
@@ -422,7 +421,8 @@ end
     eff = RegionIR.insert!(ir, before(a), K_TEST_EFFECT, x)
     @test refused(() -> redirect!(ir, only(edges(ir, brk)), completion(eff), []), ir)
     @test refused(() -> redirect!(ir, only(edges(ir, brk)), entry(ROOT), [x, c]), ir)
-    # a replacement keeps its regions only if what completes it from inside still fits
+    # a replacement with fewer results keeps its regions only if what completes it from
+    # inside still fits
     ir = IR([Int])
     x = only(arguments(ir, ROOT))
     b = Builder(ir)
@@ -434,7 +434,7 @@ end
     end
     return!(b, x)
     verify(ir)
-    @test refused(() -> replace!(ir, a, K_BLOCK; types = (), regions = :keep), ir)
+    @test refused(() -> replace!(ir, a, K_BLOCK; types = ()), ir)
 end
 
 @testset "walking while editing" begin
@@ -445,7 +445,7 @@ end
     walk(ir) do op
         push!(seen, op)
         op == terminator(ir, then_r) &&
-            replace!(ir, s.ifop, K_IF, s.c; types = (Int,), regions = :keep)
+            replace!(ir, s.ifop, K_IF, s.c; types = (Int,))
     end
     @test terminator(ir, else_r) in seen && terminator(ir, ROOT) in seen
     @test well_formed(ir)
@@ -480,35 +480,134 @@ end
     @test refused(() -> setattributes!(ir, sc; factor = "three"), ir)
 end
 
-@testset "replacing" begin
-    ir, s = sample()
-    yop = def(ir, s.y).op
-    ir.op_loc[yop.id] = (Int32(7), Int32(0), Int32(0))
-    new = replace!(ir, yop, K_TEST_MUL, s.x, Literal(2))
-    @test !isalive(ir, yop) && def(ir, s.y) == ResultOf(new, 1)
-    @test RegionIR.location(ir, new) == (Int32(7), Int32(0), Int32(0))
-    @test well_formed(ir)
-    # a different number of results needs the old ones unused
-    @test refused(() -> replace!(ir, new, K_TEST_PAIR, s.x, s.x; types = (Int, Int)), ir)
-    # a replacement may not use what it erases
-    tmp = RegionIR.insert!(ir, before(new), K_TEST_ADD, s.x, Literal(2); types = (Int,))
-    @test refused(() -> replace!(ir, tmp, K_TEST_EFFECT, only(results(ir, tmp)); types = ()), ir)
-    # keeping regions: the loop becomes a loop again, breaks follow
-    lp2 = replace!(ir, s.lp, K_LOOP, s.z; regions = :keep)
-    @test RegionIR.owner(ir, only(regions(ir, lp2))) == lp2
-    brk = only(filter(o -> kind(ir, o) == RegionIR.K_BREAK, all_ops(ir)))
-    @test target(ir, only(edges(ir, brk))) == completion(lp2)
-    @test well_formed(ir)
-    # a terminator, whose edges must fit their targets, which the edit does not erase,
-    # and which own regions
-    @test refused(() -> replace_terminator!(ir, ROOT, RegionIR.K_RETURN, s.x;
-                                            edges = ((RegionIR.function_exit, (s.x,)),)), ir)
-    ret = terminator(ir, ROOT)
-    @test refused(() -> replace!(ir, ret, RegionIR.K_BREAK; edges = ((completion(ret), ()),)), ir)
-    @test refused(() -> replace!(ir, ret, RegionIR.K_BREAK; edges = ((completion(new), ()),)), ir)
-    t = replace_terminator!(ir, ROOT, RegionIR.K_RETURN, s.x;
-                            edges = ((RegionIR.function_exit, ()),))
-    @test terminator(ir, ROOT) == t && well_formed(ir)
+@testset "replacing in place" begin
+    for indexed in (false, true)
+        ir, s = sample()
+        indexed && uses(ir, s.x)
+        yop = def(ir, s.y).op
+        nxt = RegionIR.next_op(ir, yop)
+        ir.op_loc[yop.id] = (Int32(7), Int32(0), Int32(0))
+        seen = RegionIR.OpMap{Symbol}(:none)
+        seen[yop] = :add
+        # the same operation, in its place, with its location, its result and its uses
+        @test replace!(ir, yop, K_TEST_MUL, s.x, Literal(2); types = (Integer,)) === yop
+        @test kind(ir, yop) == K_TEST_MUL && collect(operands(ir, yop)) == [s.x, Literal(2)]
+        @test def(ir, s.y) == ResultOf(yop, 1) && type(ir, s.y) === Integer
+        @test RegionIR.next_op(ir, yop) == nxt && seen[yop] === :add
+        @test RegionIR.location(ir, yop) == (Int32(7), Int32(0), Int32(0))
+        @test nuses(ir, s.y) == 3 && well_formed(ir)
+        # a different number of results needs the old ones unused, and makes new ones
+        @test refused(() -> replace!(ir, yop, K_TEST_PAIR, s.x, s.x; types = (Int, Int)), ir)
+        tmp = RegionIR.insert!(ir, before(yop), K_TEST_ADD, s.x, Literal(2); types = (Int,))
+        old = only(results(ir, tmp))
+        replace!(ir, tmp, K_TEST_PAIR, s.x, s.x; types = (Int, Int))
+        @test !isalive(ir, old) && length(results(ir, tmp)) == 2 && well_formed(ir)
+        # ... and not to use them
+        tmp2 = RegionIR.insert!(ir, before(yop), K_TEST_ADD, s.x, Literal(2); types = (Int,))
+        @test refused(() -> replace!(ir, tmp2, K_TEST_EFFECT, only(results(ir, tmp2)); types = ()), ir)
+        # an owner keeps its regions, as many as the new kind takes: the breaks still
+        # complete it
+        body = only(regions(ir, s.lp))
+        @test replace!(ir, s.lp, K_LOOP, s.c) === s.lp
+        @test only(regions(ir, s.lp)) == body && RegionIR.owner(ir, body) == s.lp
+        @test refused(() -> replace!(ir, s.lp, K_TEST_ADD, s.z, s.z), ir)
+        brk = only(filter(o -> kind(ir, o) == RegionIR.K_BREAK, all_ops(ir)))
+        @test target(ir, only(edges(ir, brk))) == completion(s.lp)
+        replace!(ir, s.lp, K_LOOP, s.z)
+        @test well_formed(ir)
+        # a token holds on to what it names, from outside or from a region it keeps
+        ref = RegionIR.insert!(ir, before(yop), K_TEST_REF, Token(tmp))
+        @test refused(() -> replace!(ir, tmp, K_TEST_PAIR, s.x, Literal(1); types = (Int, Int)), ir)
+        erase!(ir, ref)
+        ref = RegionIR.insert!(ir, at_start(body), K_TEST_REF, Token(s.lp))
+        @test refused(() -> replace!(ir, s.lp, K_LOOP, s.x), ir)
+        erase!(ir, ref)
+        # a terminator, whose edges must fit their targets, which own regions
+        @test refused(() -> replace_terminator!(ir, ROOT, RegionIR.K_RETURN, s.x;
+                                                edges = ((RegionIR.function_exit, (s.x,)),)), ir)
+        ret = terminator(ir, ROOT)
+        @test refused(() -> replace!(ir, ret, RegionIR.K_BREAK; edges = ((completion(ret), ()),)), ir)
+        @test refused(() -> replace!(ir, ret, RegionIR.K_BREAK; edges = ((completion(yop), ()),)), ir)
+        @test refused(() -> replace!(ir, ret, K_TEST_ADD, s.x, s.x; types = (Int,)), ir)
+        # ... and whose edges may come and go
+        @test replace_terminator!(ir, ROOT, RegionIR.K_UNREACHABLE) === ret
+        @test isempty(edges(ir, ret)) && well_formed(ir)
+        @test replace_terminator!(ir, ROOT, RegionIR.K_RETURN, s.x;
+                                  edges = ((RegionIR.function_exit, ()),)) === ret
+        @test length(edges(ir, ret)) == 1 && well_formed(ir)
+        # a two-way branch becomes a jump
+        ir, s = sample_cfg()
+        indexed && uses(ir, s.x)
+        cfg = first(ops(ir, ROOT))
+        r2, r3, r4 = regions(ir, cfg)[2:4]
+        cb = terminator(ir, r2)
+        acc = arguments(ir, r2)[2]
+        rows(op) = [(target(ir, e), collect(arguments(ir, e))) for e in edges(ir, op)]
+        # a jump that becomes a two-way branch takes new edge rows, leaving the others (in
+        # a batch: the branch to the third block takes the second's dominance away)
+        br1 = terminator(ir, regions(ir, cfg)[1])
+        y, a = collect(arguments(ir, only(edges(ir, br1))))
+        cb_rows = rows(cb)
+        batch!(ir) do
+            replace!(ir, br1, K_CONDBR, s.c; edges = ((entry(r2), (y, a)), (entry(r3), (y,))))
+            @test rows(br1) == [(entry(r2), [y, a]), (entry(r3), [y])]
+            @test rows(cb) == cb_rows && index_ok(ir)
+            replace!(ir, br1, K_BR; edges = ((entry(r2), (y, a)),))
+        end
+        @test rows(br1) == [(entry(r2), [y, a])] && well_formed(ir)
+        add = def(ir, only(arguments(ir, edges(ir, cb)[1]))).op
+        replace!(ir, cb, K_BR; edges = ((entry(r4), (acc,)),))
+        @test length(edges(ir, cb)) == 1 && target(ir, only(edges(ir, cb))) == entry(r4)
+        @test collect(arguments(ir, only(edges(ir, cb)))) == [acc]
+        @test nuses(ir, only(results(ir, add))) == 0 && index_ok(ir)
+        replace!(ir, cb, K_CONDBR, s.c; edges = ((entry(r3), (s.x,)), (entry(r4), (acc,))))
+        @test length(edges(ir, cb)) == 2 && well_formed(ir)
+    end
+end
+
+@testset "replacing by values" begin
+    for indexed in (false, true)
+        ir, s = sample()
+        indexed && uses(ir, s.x)
+        yop = def(ir, s.y).op
+        # the results' uses take the values, the operation goes
+        @test replace!(ir, yop => (s.x,)) === nothing
+        @test !isalive(ir, yop) && !isalive(ir, s.y) && nuses(ir, s.x) == 4 && well_formed(ir)
+        @test nuses(ir, s.y) == 0
+        # an edge argument is a use like any other
+        cont = only(filter(o -> kind(ir, o) == RegionIR.K_CONTINUE, all_ops(ir)))
+        next = def(ir, only(arguments(ir, only(edges(ir, cont))))).op
+        i = only(arguments(ir, only(regions(ir, s.lp))))
+        replace!(ir, next => (i,))
+        @test collect(arguments(ir, only(edges(ir, cont)))) == [i] && well_formed(ir)
+        # nor what is defined inside the operation, or a token naming what is inside it
+        @test refused(() -> replace!(ir, s.lp => (i,)), ir)
+        # several results at once, any operand
+        p = RegionIR.insert!(ir, before(s.ifop), K_TEST_PAIR, s.x, s.x; types = (Int, Int))
+        a, b = results(ir, p)
+        u1 = RegionIR.insert!(ir, before(s.ifop), K_TEST_ADD, a, b; types = (Int,))
+        @test refused(() -> replace!(ir, p => (b, Literal(3))), ir)     # erased with it
+        @test refused(() -> replace!(ir, p => (s.x,)), ir)              # one per result
+        @test refused(() -> replace!(ir, p => s.x), ir)
+        @test refused(() -> replace!(ir, p => (s.x, Token(u1))), ir)    # no token
+        ref = RegionIR.insert!(ir, before(u1), K_TEST_REF, Token(p))
+        @test refused(() -> replace!(ir, p => (s.x, Literal(3))), ir)   # named by a token
+        erase!(ir, ref)
+        replace!(ir, p => (s.c, Literal(3)))
+        @test collect(operands(ir, u1)) == [s.c, Literal(3)] && index_ok(ir)
+        # an owner goes with what is nested in it, which nothing else may use
+        inner = def(ir, only(operands(ir, terminator(ir, regions(ir, s.ifop)[1])))).op
+        @test refused(() -> replace!(ir, s.ifop => (only(results(ir, inner)),)), ir)
+        @test refused(() -> replace!(ir, terminator(ir, ROOT) => ()), ir)
+        ref = RegionIR.insert!(ir, before(s.ifop), K_TEST_REF, Token(inner))
+        @test refused(() -> replace!(ir, s.ifop => (s.x,)), ir)
+        erase!(ir, ref)
+        # (a token inside it that names something inside it goes with both)
+        e1 = RegionIR.insert!(ir, before(inner), K_TEST_EFFECT, s.x)
+        RegionIR.insert!(ir, before(inner), K_TEST_REF, Token(e1))
+        replace!(ir, s.ifop => (s.x,))
+        @test !isalive(ir, s.ifop) && !isalive(ir, inner) && well_formed(ir)
+    end
 end
 
 @testset "signatures" begin
@@ -611,12 +710,14 @@ end
     @test refused(() -> RegionIR.insert!(ir, before(ret), RegionIR.K_BLOCK; regions = 1), ir)
     eff = RegionIR.insert!(ir, before(ret), K_TEST_EFFECT, s.x)
     @test refused(() -> move!(ir, eff, after(ret)), ir)
-    @test refused(() -> replace!(ir, eff, RegionIR.K_BLOCK; regions = 1), ir)
+    # nor does a replacement change how many regions an operation owns
+    @test refused(() -> replace!(ir, eff, RegionIR.K_BLOCK), ir)
 
     # a token may not name an erased operation, or the one being replaced
     @test refused(() -> replace!(ir, eff, K_TEST_REF, Token(eff); types = ()), ir)
     gone = RegionIR.insert!(ir, before(ret), K_TEST_EFFECT, s.x)
     erase!(ir, gone)
+    @test refused(() -> replace!(ir, eff, K_TEST_REF, Token(gone); types = ()), ir)
     ref = RegionIR.insert!(ir, before(ret), K_TEST_REF, Token(eff))
     @test refused(() -> setoperand!(ir, Use(ref, 1), Token(gone)), ir)
     @test refused(() -> RegionIR.insert!(ir, before(ret), K_TEST_REF, Token(gone)), ir)
@@ -657,8 +758,8 @@ end
     @test refused(() -> settype!(ir, only(results(ir, gone)), Int), ir)
     @test refused(() -> move!(ir, gone, before(ret)), ir)
     @test refused(() -> erase!(ir, gone), ir)
-    # a loop replaced together with its body
-    replace!(ir, s.lp, K_TEST_ADD, s.z, s.z)
+    # a loop erased together with its body, its result forwarded
+    replace!(ir, s.lp => (s.z,))
     @test refused(() -> add_input!(ir, entry(body), Int; value = _ -> s.x), ir)
     @test refused(() -> RegionIR.erase_slots!(ir, RegionIR.Op[], [Slot(entry(body), 1)]), ir)
     @test refused(() -> add_input!(ir, completion(s.lp), Int; value = _ -> s.x), ir)
@@ -694,7 +795,7 @@ end
     i = only(arguments(ir, only(regions(ir, s.lp))))
     @test has(problems_after(() -> setoperand!(ir, Use(yop, 1), i), ir), "not visible")
     ir, s = sample()
-    @test has(problems_after(() -> replace!(ir, s.lp, K_LOOP, s.z, s.z; regions = :keep), ir),
+    @test has(problems_after(() -> replace!(ir, s.lp, K_LOOP, s.z, s.z), ir),
               "forwards 2 values")
     ir, s = sample()
     @test has(problems_after(() -> move!(ir, def(ir, s.y).op, before(terminator(ir, ROOT))), ir),
@@ -1054,12 +1155,21 @@ end
     # said about it or the call: here the same type, no longer the constant
     r = IR(current_worlds(code))
     call, res = parts(r)
-    new = replace!(r, call, K_JL_CALL, GlobalRef(Base, :add_int),
-                   operands(r, call)[2], Literal(2))
-    @test def(r, res) == ResultOf(new, 1) && type(r, res) === Int
+    julia_info(r).info[call] = EditTestInfo()
+    stmt = RegionIR.imported_statement(r, call)
+    @test replace!(r, call, K_JL_CALL, GlobalRef(Base, :add_int),
+                   operands(r, call)[2], Literal(2)) === call
+    @test def(r, res) == ResultOf(call, 1) && type(r, res) === Int
     @test lattice(r, res) === Int && known_constant(r, res) === nothing
-    @test julia_info(r).info[new] === CC.NoCallInfo()
-    @test RegionIR.flags(r, new) == RegionIR.kindinfo(K_JL_CALL).effects
+    @test julia_info(r).info[call] === CC.NoCallInfo()
+    @test RegionIR.flags(r, call) == RegionIR.kindinfo(K_JL_CALL).effects
+    @test stmt !== nothing && RegionIR.imported_statement(r, call) == stmt
+    # ... nor the flags and unused mark of a phi its result stood for
+    info = julia_info(r)
+    info.arg_flags[res] = UInt32(0x10)
+    info.arg_unused[res] = true
+    replace!(r, call, K_JL_CALL, (o for o in operands(r, call))...)
+    @test !haskey(info.arg_flags, res) && !haskey(info.arg_unused, res)
     back = CC.IRCode(r)
     CC.verify_ir(back)
     @test back.stmts.type[4] === Int && execute(back, true) == 3
@@ -1105,6 +1215,22 @@ end
     replace!(r, call, K_JL_CALL, (o for o in operands(r, call))...;
              flags = RegionIR.UNUSED_FLAG | UInt32(CC.IR_FLAGS_EFFECTS))
     @test CC.IRCode(r).stmts.flag[1] & RegionIR.UNUSED_FLAG == 0
+    # a replacement is not the statement import marked unused, nor a terminator's type
+    # or `GotoNode`
+    r = IR(current_worlds(uc))
+    call = only(ops_of(r, K_JL_CALL))
+    @test CC.IRCode(r).stmts.flag[1] & RegionIR.UNUSED_FLAG != 0
+    replace!(r, call, K_JL_CALL, (o for o in operands(r, call))...)
+    @test CC.IRCode(r).stmts.flag[1] & RegionIR.UNUSED_FLAG == 0
+    info = julia_info(r)
+    ret = terminator(r, ROOT)
+    ret = RegionIR.kind(r, ret) == RegionIR.K_RETURN ? ret :
+          terminator(r, only(regions(r, first(ops(r, ROOT)))))
+    info.stmt_type[ret] = Int
+    info.goto[ret] = true
+    replace!(r, ret, RegionIR.K_RETURN, (o for o in operands(r, ret))...;
+             edges = ((RegionIR.function_exit, ()),))
+    @test !haskey(info.stmt_type, ret) && !haskey(info.goto, ret)
 end
 
 end

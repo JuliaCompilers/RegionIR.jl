@@ -48,8 +48,7 @@ function cse_region!(ir::IR, r::Region, outer::Dict{Same, Op}, n::Ref{Int})
         if same === nothing
             table[key] = op
         elseif isempty(token_uses(ir, op))
-            replace_uses!(ir, (v => w for (v, w) in zip(results(ir, op), results(ir, same)))...)
-            erase!(ir, op)
+            replace!(ir, op => results(ir, same))
             n[] += 1
         end
     end

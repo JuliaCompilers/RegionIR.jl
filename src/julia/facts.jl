@@ -2,8 +2,9 @@
 # arguments, lattice elements, call info and effect flags. They are the editor's to keep
 # true (PLAN §3.7), as in Julia's own passes: edits are not checked against them. What an
 # edit evidently makes stale goes (`drop_facts!`): a lattice element that no longer fits
-# its value's type, those of results a replacement keeps, and the call info of an
-# operation whose operands change. Nothing is inferred again.
+# its value's type, those of results a replacement keeps, the call info of an operation
+# whose operands change, and everything about an operation replaced. Nothing is inferred
+# again.
 
 # `IR_FLAG_UNUSED` says a statement's result has no use. It describes the IR rather than
 # the value, so the layer does not keep it as a flag: where import finds it, it is
@@ -41,13 +42,28 @@ function install_layer(info::JuliaInfo, rules)
     return info
 end
 
-# A call's call info rests on its callee and operands.
-drop_facts!(info::JuliaInfo, ir::IR, op::Op, ::Bool = false) =
-    (info.info[op] = CC.NoCallInfo(); nothing)
+# A call's call info rests on its callee and operands. A replaced operation keeps
+# nothing that inference or import said about the statement it was: no call info,
+# terminator type, `GotoNode` origin or unused mark. (Which statement it was imported from
+# stays: `imported_statement` answers for the life of the id.)
+function drop_facts!(info::JuliaInfo, ir::IR, op::Op, fits::Bool)
+    delete!(info.info, op)
+    fits && return
+    delete!(info.stmt_type, op)
+    delete!(info.goto, op)
+    delete!(info.unused, op)
+    return
+end
 
-# A redefined value keeps no lattice element; a retyped one only an element within its
-# new type (any type: one from another type system is not a Julia lattice's).
+# A redefined value keeps no lattice element, nor the flags and unused mark of the phi
+# it stood for (its location, like an operation's import origin, stays); a retyped one
+# keeps a lattice element within its new type (any type: one from another type system
+# is not a Julia lattice's).
 function drop_facts!(info::JuliaInfo, ir::IR, v::Value, fits::Bool)
+    if !fits
+        delete!(info.arg_flags, v)
+        delete!(info.arg_unused, v)
+    end
     l = info.lattice[v]
     l === nothing && return
     T = ir.val_type[v.id]
