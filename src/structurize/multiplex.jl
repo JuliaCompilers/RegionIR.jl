@@ -169,20 +169,12 @@ function dispatch!(ir::IR, m::Mux; excluded = (), live = nothing, from::Region =
     end
 end
 
-# The positions among `m`'s arguments that some edge into it gives a value.
-function live_positions(ir::IR, m::Mux)
+# The positions among a multiplexer's arguments that one of the edges `es` gives a
+# value, when `es` are all the edges into it.
+function live_positions(ir::IR, es::Vector{Edge})
     live = Set{Int}()
-    cfg = owner(ir, m.block)
-    note(args) = for (i, o) in enumerate(args)
+    for e in es, (i, o) in enumerate(arguments(ir, e))
         isabsent(o) || push!(live, i)
-    end
-    first(regions(ir, cfg)) == m.block && note(operands(ir, cfg))
-    for r in regions(ir, cfg)
-        t = terminator(ir, r)
-        (t === nothing || !isexplicit(ir, t)) && continue
-        for e in edges(ir, t)
-            target(ir, e) == entry(m.block) && note(arguments(ir, e))
-        end
     end
     return live
 end

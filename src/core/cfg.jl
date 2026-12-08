@@ -36,11 +36,45 @@ Base.getindex(x::BlockIndex, r::Region) =
     (k = get(x, r, 0); k == 0 ? throw(KeyError(r)) : k)
 Base.haskey(x::BlockIndex, r::Region) = get(x, r, 0) != 0
 
+# A list per node, stored in one vector: `l[i]` is a view of node `i`'s list.
+struct Lists{T}
+    data::Vector{T}
+    start::Vector{Int}          # node `i`'s list is `data[start[i]:start[i+1]-1]`
+end
+
+Base.getindex(l::Lists, i::Integer) = view(l.data, l.start[i]:l.start[i+1]-1)
+Base.length(l::Lists) = length(l.start) - 1
+Base.eachindex(l::Lists) = Base.OneTo(length(l))
+Base.iterate(l::Lists, i::Int = 1) = i > length(l) ? nothing : (l[i], i + 1)
+
+# Lists of the nodes `1:n` such that node `i` is in the list of `key(i)` (none if 0), in
+# increasing order.
+function group_by(key, n::Int)
+    start = zeros(Int, n + 2)
+    for i in 1:n
+        k = key(i)
+        k == 0 || (start[k + 2] += 1)
+    end
+    start[1] = 1
+    for k in 2:n+1
+        start[k] += start[k - 1]
+    end
+    # (start[k + 1] is now where list k's next entry goes)
+    data = Vector{Int}(undef, start[n + 1] - 1 + start[n + 2])
+    for i in 1:n
+        k = key(i)
+        k == 0 && continue
+        data[start[k + 1]] = i
+        start[k + 1] += 1
+    end
+    return Lists(data, resize!(start, n + 1))
+end
+
 """
     cfg_blocks(ir, cfg) -> (blocks, index, succs, edges)
 
 The blocks of `cfg` in region-list order, the number of each (`index`), and per block
-its successors and the edges to them (parallel vectors, one entry per edge).
+its successors and the edges to them (parallel lists, one entry per edge).
 """
 function cfg_blocks(ir::IR, cfg::Op)
     blocks = collect(regions(ir, cfg))
@@ -49,40 +83,43 @@ function cfg_blocks(ir::IR, cfg::Op)
     for (i, r) in enumerate(blocks)
         number[r.id] = i
     end
-    succs = Vector{Vector{Int}}(undef, n)
-    edges_ = Vector{Vector{Edge}}(undef, n)
+    start = Vector{Int}(undef, n + 1)
+    succs = Int[]
+    edges_ = Edge[]
     for (i, r) in enumerate(blocks)
-        ss = Int[]
-        es = Edge[]
+        start[i] = length(succs) + 1
         t = terminator(ir, r)
-        if t !== nothing && isexplicit(ir, t)
-            base = ir.op_edges[t.id]
-            for k in 1:ir.op_nedges[t.id]
-                tg = ir.edge_target[base + k]
-                # (a block of `cfg` has a number; an entry of any other region does not)
-                isentry(tg) && 1 <= tg.id <= length(number) && number[tg.id] != 0 || continue
-                push!(ss, number[tg.id])
-                push!(es, Edge(t, k))
-            end
+        (t === nothing || !isexplicit(ir, t)) && continue
+        base = ir.op_edges[t.id]
+        for k in 1:ir.op_nedges[t.id]
+            tg = ir.edge_target[base + k]
+            # (a block of `cfg` has a number; an entry of any other region does not)
+            isentry(tg) && 1 <= tg.id <= length(number) && number[tg.id] != 0 || continue
+            push!(succs, number[tg.id])
+            push!(edges_, Edge(t, k))
         end
-        succs[i] = ss
-        edges_[i] = es
     end
-    return blocks, BlockIndex(number), succs, edges_
+    start[n + 1] = length(succs) + 1
+    return blocks, BlockIndex(number), Lists(succs, start), Lists(edges_, copy(start))
 end
 
 """The predecessors of each node of a graph given by its successor lists, one per edge."""
-function predecessors(succs::Vector{Vector{Int}})
+function predecessors(succs)
     n = length(succs)
-    count = zeros(Int, n)
+    start = zeros(Int, n + 2)
     for ss in succs, j in ss
-        count[j] += 1
+        start[j + 2] += 1
     end
-    preds = [sizehint!(Int[], count[j]) for j in 1:n]
+    start[1] = 1
+    for j in 2:n+1
+        start[j] += start[j - 1]
+    end
+    data = Vector{Int}(undef, start[n + 1] - 1 + start[n + 2])
     for i in 1:n, j in succs[i]
-        push!(preds[j], i)
+        data[start[j + 1]] = i
+        start[j + 1] += 1
     end
-    return preds
+    return Lists(data, resize!(start, n + 1))
 end
 
 """
@@ -91,7 +128,7 @@ end
 The nodes `root` reaches, in reverse postorder of a depth-first search that takes the
 successors in order, and the position of each node in it (0 if not reached).
 """
-function reverse_postorder(succs::Vector{Vector{Int}}, root::Int = 1)
+function reverse_postorder(succs, root::Int = 1)
     n = length(succs)
     order = Int[]
     rank = zeros(Int, n)        # (marks the nodes seen until it is filled in)
@@ -124,8 +161,7 @@ The immediate dominator of each node in `order`, a reverse postorder from its fi
 node (Cooper, Harvey and Kennedy): the first node is its own, a node not in `order` has
 0.
 """
-function immediate_dominators(preds::Vector{Vector{Int}}, order::Vector{Int},
-                              rank::Vector{Int})
+function immediate_dominators(preds, order::Vector{Int}, rank::Vector{Int})
     idom = zeros(Int, length(preds))
     isempty(order) && return idom
     root = order[1]

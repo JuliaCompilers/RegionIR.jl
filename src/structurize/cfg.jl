@@ -6,13 +6,13 @@ struct BlockGraph
     cfg::Op
     blocks::Vector{Region}              # numbered by their position in the region list
     index::BlockIndex
-    succs::Vector{Vector{Int}}          # one entry per edge
-    edges::Vector{Vector{Edge}}         # the edges, parallel to `succs`
-    preds::Vector{Vector{Int}}          # one entry per edge
+    succs::Lists{Int}                   # one entry per edge
+    edges::Lists{Edge}                  # the edges, parallel to `succs`
+    preds::Lists{Int}                   # one entry per edge
     order::Vector{Int}                  # the blocks the entry reaches, in reverse postorder
     rank::Vector{Int}                   # position in `order`, 0 if unreachable
     idom::Vector{Int}                   # the entry is its own; 0 if unreachable
-    children::Vector{Vector{Int}}       # in the dominator tree, by block number
+    children::Lists{Int}                # in the dominator tree, by block number
     loops::Dict{Int, Set{Int}}          # header => natural loop, grown by the trys in it
     eh::Union{Nothing, EHGraph}         # the handlers, if `cfg` has any
 end
@@ -23,10 +23,7 @@ function BlockGraph(ir::IR, cfg::Op, H::Union{Nothing, Handlers} = nothing)
     preds = predecessors(succs)
     order, rank = reverse_postorder(succs)
     idom = immediate_dominators(preds, order, rank)
-    children = [Int[] for _ in 1:n]
-    for b in 1:n
-        b != 1 && idom[b] != 0 && push!(children[idom[b]], b)
-    end
+    children = group_by(b -> b == 1 ? 0 : idom[b], n)
     loops = natural_loops(succs, preds, rank, idom)
     eh = H === nothing ? nothing : eh_graph(ir, H, blocks, index, succs, preds, children, idom, loops)
     return BlockGraph(cfg, blocks, index, succs, edges_, preds, order, rank, idom, children,

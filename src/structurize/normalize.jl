@@ -89,7 +89,7 @@ function single_entry_mux!(ir::IR, cfg::Op, es::Vector{Edge})
     for e in es
         redirect_edge!(ir, m, e)
     end
-    dispatch!(ir, m; live = live_positions(ir, m))
+    dispatch!(ir, m; live = live_positions(ir, es))
     return m
 end
 
@@ -126,7 +126,7 @@ function single_exiting_latch!(ir::IR, g::BlockGraph, h::Int, back::Vector{Edge}
     for e in exits
         redirect_edge!(ir, m, e; extra = (Literal(0),))
     end
-    live = live_positions(ir, m)
+    live = live_positions(ir, [back; exits])
     b = Builder(ir, at_end(m.block))
     repeat = arguments(ir, m.block)[only(m.extra)]
     c = discriminator_test!(ir.ext, b, repeat, 1)
@@ -288,11 +288,14 @@ function find_continuation(ir::IR, g::BlockGraph, start::Int)
     while !isempty(stack)
         b = pop!(stack)
         push!(order, b)
-        append!(stack, sort(g.children[b]; rev = true))
+        # (children are listed by block number)
+        for c in Iterators.reverse(g.children[b])
+            push!(stack, c)
+        end
     end
     k = findfirst(==(start), order)
     k === nothing && (k = 1)
-    all_blocks = Set(1:length(g.blocks))
+    all_blocks = Base.OneTo(length(g.blocks))
     for x in @view order[k:end]
         t = terminator(ir, g.blocks[x])
         (t !== nothing && ir.op_kind[t.id] == K_CONDBR && length(g.succs[x]) == 2) || continue
