@@ -5,11 +5,13 @@
 # The number of each block of a cfg, by region: `index[r]`, `get(index, r, 0)` and
 # `haskey(index, r)` as for a `Dict{Region, Int}`, without hashing.
 struct BlockIndex
-    number::Vector{Int32}       # by region id; 0 for a region that is not a block
+    lo::Int32                   # the smallest region id among the blocks
+    number::Vector{Int32}       # by region id from `lo`; 0 for a region that is no block
 end
 
 function Base.get(x::BlockIndex, r::Region, default)
-    k = 1 <= r.id <= length(x.number) ? x.number[r.id] : Int32(0)
+    i = r.id - x.lo + 1
+    k = 1 <= i <= length(x.number) ? x.number[i] : Int32(0)
     return k == 0 ? default : Int(k)
 end
 Base.getindex(x::BlockIndex, r::Region) =
@@ -73,11 +75,12 @@ end
 function CFGBlocks(ir::IR, cfg::Op)
     blocks = collect(regions(ir, cfg))
     n = length(blocks)
-    number = zeros(Int32, nregions(ir))
+    lo, hi = n == 0 ? (1, 0) : extrema(r -> r.id, blocks)
+    number = zeros(Int32, hi - lo + 1)
     for (i, r) in enumerate(blocks)
-        number[r.id] = i
+        number[r.id - lo + 1] = i
     end
-    index = BlockIndex(number)
+    index = BlockIndex(lo, number)
     start = Vector{Int}(undef, n + 1)
     succs = Int[]
     edges_ = Edge[]
