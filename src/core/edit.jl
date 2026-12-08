@@ -214,6 +214,7 @@ Base.@nospecializeinfer function create!(
     end
     link!(ir, op, pos)
     index_op!(ir, op)
+    check && edited!(ir)            # `insert!`'s; building is not editing
     return op
 end
 
@@ -225,15 +226,12 @@ Create an operation at `pos` (see [`before`](@ref), [`after`](@ref), [`at_start`
 defaults to that of the anchor: the operation next to `pos`, or the owner of the region.
 An operation that owns regions is built with a [`Builder`](@ref) instead.
 """
-function Base.insert!(ir::IR, pos::Position, k::Kind, @nospecialize(operands...); types = (),
-                      attributes = (;), edges = (), regions::Integer = 0,
-                      loc::Union{Nothing, Loc} = nothing, flags = nothing)
-    op = create!(ir, pos, k, anyvec(operands), anyvec(types), edgevec(k, edges),
-                 attrtuple(k, attributes), Int(regions), NO_REGION_ARGS, loc, flagword(flags),
-                 true)
-    edited!(ir)
-    return op
-end
+Base.insert!(ir::IR, pos::Position, k::Kind, @nospecialize(operands...); types = (),
+             attributes = (;), edges = (), regions::Integer = 0,
+             loc::Union{Nothing, Loc} = nothing, flags = nothing) =
+    create!(ir, pos, k, anyvec(operands), anyvec(types), edgevec(k, edges),
+            attrtuple(k, attributes), Int(regions), NO_REGION_ARGS, loc, flagword(flags),
+            true)
 
 # Mark `op` and everything nested in it as erased, without unlinking `op` itself; the
 # operand words of what is nested leave the use index.
