@@ -861,6 +861,41 @@ function setattributes!(ir::IR, op::Op; kwargs...)
 end
 
 
+## surgery: the private writers of the lifts
+#
+# A lift builds structured operations next to the `cfg` it replaces and moves into them
+# what it keeps of the `cfg`: operations, the values its blocks and results bind, the
+# exits that complete it. These writers keep the storage consistent and every
+# signature and edge row in agreement at each step, inside the lift's `batch!`.
+
+# Exchange the values that slots `ka` of target `a` and slots `kb` of target `b` bind:
+# the value of slot `ka[i]` becomes that of slot `kb[i]` and the other way round. No
+# operand changes and both signatures keep their length, so the transfers into either
+# still fit. For a lift that creates an operation with placeholder slots of the right
+# types and moves existing values (with their ids, and what layers keep about them)
+# into them; the placeholders go with what they are moved to.
+function swap_bindings!(ir::IR, a::Target, ka, b::Target, kb)
+    length(ka) == length(kb) && allunique(ka) && allunique(kb) ||
+        error("the slots exchanged must be distinct and as many on both sides")
+    va = Value[binding(ir, Slot(a, k)) for k in ka]
+    vb = Value[binding(ir, Slot(b, k)) for k in kb]
+    for i in eachindex(va)
+        bind!(ir, b, kb[i], va[i])
+        bind!(ir, a, ka[i], vb[i])
+    end
+end
+
+function bind!(ir::IR, t::Target, k::Int, v::Value)
+    if isentry(t)
+        ir.reg_args[t.id][k] = v
+        ir.val_def[v.id] = -t.id
+    else
+        ir.results[ir.op_res[t.id] + k] = v
+        ir.val_def[v.id] = t.id
+    end
+    ir.val_index[v.id] = Int32(k)
+end
+
 # Send explicit edge `e`, with its arguments, to `t`, which takes as many. (A lift may
 # retarget an edge before it is where its target encloses it.)
 function retarget!(ir::IR, e::Edge, t::Target)
@@ -868,6 +903,33 @@ function retarget!(ir::IR, e::Edge, t::Target)
     length(edge_slots(ir, e)) == nslots(ir, t) ||
         error("$(e.op) carries $(length(edge_slots(ir, e))) values to $t")
     ir.edge_target[edge_row(ir, e)] = t
+end
+
+# Move the operations of region `r` before its terminator to `b`, in order, keeping their
+# ids; `b` must not be inside one of them, nor after a terminator.
+function move_body!(ir::IR, r::Region, b::Builder)
+    dest, _, next = resolve(ir, b.pos)
+    dest != r && encloses(ir, r, dest) && error("cannot move the body of $r into itself")
+    next == 0 && terminator(ir, dest) !== nothing &&
+        error("nothing can follow the terminator of region $dest")
+    t = terminator(ir, r)
+    stop = t === nothing ? Int32(0) : t.id
+    cur = ir.reg_first[r.id]
+    while cur != stop
+        op = Op(cur)
+        cur = ir.op_next[cur]
+        unlink!(ir, op)
+        link!(ir, op, b.pos)
+        advance!(b, op)
+    end
+end
+
+# Move terminator `t` to `b`, which is at the end of a region that has none yet.
+function move_terminator!(ir::IR, t::Op, b::Builder)
+    check_placement(ir, ir.op_kind[t.id], b.pos)
+    unlink!(ir, t)
+    link!(ir, t, b.pos)
+    advance!(b, t)
 end
 
 # For the bulk rewrites of whole passes (the lifts, loop expansion): make every operand

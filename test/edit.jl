@@ -859,6 +859,27 @@ end
               "forwards 2 values")
 end
 
+# A layer whose question to a lift asks for uses: the use index it builds sees what the
+# lift has taken out of the IR for a while.
+struct UsesLayer end
+RegionIR.aliasable(::UsesLayer, ir::IR, arg::Value, input::RegionIR.Operand) =
+    (nuses(ir, arg); true)
+
+@testset "a lift that builds the use index" begin
+    ir = IR([Int])
+    x = only(arguments(ir, ROOT))
+    b = Builder(ir)
+    cfg!(b, [Type[Int]], x) do (b1,), cfg
+        a = only(arguments(ir, only(regions(ir, cfg))))
+        return!(b1, value!(b1, K_TEST_ADD, a, Literal(1); type = Int))
+    end
+    unreachable!(b)
+    ir.ext = UsesLayer()
+    verify(ir)
+    RegionIR.lift_exits!(ir, first(ops(ir, ROOT)))
+    @test well_formed(ir) && nuses(ir, x) == 1
+end
+
 @testset "the debug switch and batches" begin
     # with the switch on, the first edit that leaves the IR invalid throws, and the IR
     # stays as the edit left it

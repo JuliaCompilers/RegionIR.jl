@@ -465,7 +465,7 @@ end
     @test length(RegionIR.uses(ir, x)) == 1
     RegionIR.lift_exits!(ir, cfg)
     verify(ir; profile = :exits)
-    @test isempty(RegionIR.check_useindex(ir))
+    @test RegionIR.has_useindex(ir) && isempty(RegionIR.check_useindex(ir))
     @test length(RegionIR.uses(ir, x)) == 1
     @test kind(ir, only(st_ops(ir, K_BLOCK))) == K_BLOCK
 end
