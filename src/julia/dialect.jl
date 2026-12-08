@@ -119,17 +119,6 @@ function block_of(ir::IR, op::Op, cfg::Union{Op, Nothing})
     end
 end
 
-function block_dominates(ir::IR, cfg::Op, a::Region, b::Region)
-    idom = get!(() -> cfg_dominators(ir, cfg), ir.domcache, cfg)
-    haskey(idom, b) || return true          # dead code
-    while true
-        a == b && return true
-        p = idom[b]
-        p == b && return false
-        b = p
-    end
-end
-
 # Whether `op` is inside the handler of `t`, or runs only after `t` ran: `t` comes
 # first in the innermost region that holds both, and from `t` out to there, each region
 # it is in is left only after `t` (nothing before it leaves the region, `continue` back

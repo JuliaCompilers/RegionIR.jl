@@ -783,6 +783,35 @@ end
     @test RegionIR.nops(ir) == n + 2
 end
 
+@testset "the graph of a cfg's blocks" begin
+    # 1 -> 5; 5 -> 2 | 3; 2 -> 4 by both edges; 3 -> 4; 4 -> 5 | 6; 6 returns; 7, which
+    # nothing reaches, -> 4
+    ir = IR([Bool])
+    c = only(arguments(ir, ROOT))
+    b = Builder(ir)
+    cfg = cfg!(b, [Type[] for _ in 1:7]) do bs, cfg
+        r = regions(ir, cfg)
+        br!(bs[1], r[5])
+        condbr!(bs[5], c, r[2] => (), r[3] => ())
+        condbr!(bs[2], c, r[4] => (), r[4] => ())
+        br!(bs[3], r[4])
+        condbr!(bs[4], c, r[5] => (), r[6] => ())
+        return!(bs[6], c)
+        br!(bs[7], r[4])
+    end
+    unreachable!(b)
+    verify(ir)
+    g = RegionIR.CFGBlocks(ir, cfg)
+    @test g.blocks == collect(regions(ir, cfg))
+    @test all(k -> g.index[g.blocks[k]] == k, 1:7)
+    @test collect(g.succs[2]) == [4, 4]
+    @test [e.k for e in g.edges[2]] == [1, 2]
+    @test collect(g.preds[4]) == [2, 2, 3, 7]
+    @test g.order == [1, 5, 3, 2, 4, 6]
+    @test g.rank == [1, 4, 3, 5, 2, 6, 0]
+    @test g.idom == [1, 5, 5, 5, 1, 4, 0]
+end
+
 @testset "malformed control does not crash the verifier" begin unchecked() do
     ir = IR([Int])
     b = Builder(ir)

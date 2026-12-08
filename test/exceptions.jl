@@ -879,6 +879,43 @@ function eh_preserve_made(v::Vector{Int}, n::Int)
     Base.@_gc_preserve_end token
     return n
 end
+# Trys in a loop in the handler of a try six levels down the dominator tree. The block
+# that ends the body of the try before the loop with a `leave` gets its terminator split
+# off into a new block, numbered after the others, which dominates the loop: the trys in
+# the loop are deeper in the dominator tree than the outer one, but not if their depth
+# is read in block-number order.
+function eh_trys_in_loop_after_split_leave(n::Int, c::Bool, d::Bool, e::Bool)
+    c && eh_log(:a)
+    d && eh_log(:b)
+    e && eh_log(:c)
+    c && eh_log(:d)
+    d && eh_log(:e)
+    e && eh_log(:f)
+    try
+        eh_g(n)
+    catch
+        try
+            eh_h(n - 15)
+        catch
+            return -1
+        end
+        i = 0
+        while i < n
+            i += 1
+            try
+                eh_g(i + 5)
+            catch
+                try
+                    eh_g(i + 2)
+                catch
+                    i > 5 && return 2
+                end
+                return 1
+            end
+        end
+    end
+    return 0
+end
 const EH_CASES = [
     (eh_basic, (1, 20)), (eh_exc, (1, 20)), (eh_finally, (1, 20)), (eh_nested, (1, 5, 20)),
     (eh_upsilon, (1, 15, 20)), (eh_rethrow, (1, 12, 20)), (eh_return_in_try, (1, 7, 20)),
@@ -930,6 +967,14 @@ end
     k = findfirst(st -> Meta.isexpr(st, :gc_preserve_begin), code.stmts.stmt)
     code.stmts.stmt[k] = Expr(:gc_preserve_begin, GlobalRef(Base, :stdout))
     @test isempty(rt_check(EH_LOG, eh_preserve_global, code, [(3,), (20,)]; backends = [SINGLE]))
+end
+
+@testset "round trip: trys in a loop after a split leave" begin
+    # structured by the single-exit lift, not kept as an island
+    r = eh_lifted(eh_trys_in_loop_after_split_leave, Tuple{Int, Bool, Bool, Bool})
+    @test length(eh_trys(r)) == 4
+    @test isempty(eh_check(eh_trys_in_loop_after_split_leave,
+                           [(3, false, true, false), (12, true, false, true), (20, false, false, false)]))
 end
 
 @testset "round trip: a store in a loop's condition, read by the catch" begin

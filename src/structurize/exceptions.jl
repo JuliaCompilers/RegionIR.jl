@@ -101,12 +101,28 @@ outermost first; `pops` says which each block removes at its end, and is put in
 innermost-first order. Throws a `LiftError` for unbalanced handlers.
 """
 function handler_stacks(ir::IR, cfg::Op, pops::Dict{Region, Vector{Op}} = removals(ir, cfg))
-    first_block = first(regions(ir, cfg))
-    stacks = Dict{Region, Vector{Op}}(first_block => Op[])
-    work = [first_block]
+    g = CFGBlocks(ir, cfg)
+    stacks, reached = block_handler_stacks(ir, cfg, g.blocks, g.succs, pops)
+    # (in the order the blocks are reached, which decides the order of iteration)
+    out = Dict{Region, Vector{Op}}()
+    for b in reached
+        out[g.blocks[b]] = stacks[b]
+    end
+    return out
+end
+
+# The same for the blocks of `cfg` by number (`nothing` for a block not reached), and the
+# blocks in the order they are reached.
+function block_handler_stacks(ir::IR, cfg::Op, blocks::Vector{Region}, succs,
+                              pops::Dict{Region, Vector{Op}})
+    stacks = Union{Nothing, Vector{Op}}[nothing for _ in blocks]
+    stacks[1] = Op[]
+    reached = [1]
+    work = [1]
     while !isempty(work)
-        r = pop!(work)
-        s = copy(stacks[r])
+        b = pop!(work)
+        r = blocks[b]
+        s = copy(stacks[b])
         hs = get(pops, r, nothing)
         if hs !== nothing
             k = length(hs)
@@ -119,20 +135,20 @@ function handler_stacks(ir::IR, cfg::Op, pops::Dict{Region, Vector{Op}} = remova
         t = terminator(ir, r)
         t === nothing && continue
         enter = installs_handler(ir.ext, ir, t)
-        for (j, e) in enumerate(block_edges(ir, cfg, r))
+        for (j, d) in enumerate(succs[b])
             s2 = enter && j == 1 ? push!(copy(s), t) : s
-            d = entry_region(target(ir, e))
-            cur = get(stacks, d, nothing)
+            cur = stacks[d]
             if cur === nothing
                 stacks[d] = s2
                 push!(work, d)
+                push!(reached, d)
             elseif cur != s2
-                eh_error(ir, "unbalanced handlers: block $d is entered with different " *
-                             "active handlers", t)
+                eh_error(ir, "unbalanced handlers: block $(blocks[d]) is entered with " *
+                             "different active handlers", t)
             end
         end
     end
-    return stacks
+    return stacks, reached
 end
 
 """
@@ -159,18 +175,16 @@ function check_handlers(ir::IR, cfg::Op)
     end
     stacks = handler_stacks(ir, cfg, pops)
     enters = handler_terminators(ir, cfg)
-    # a handler block is entered only by its handler edge
-    npreds = Dict{Region, Int}()
-    for r in keys(stacks), e in block_edges(ir, cfg, r)
-        d = entry_region(target(ir, e))
-        npreds[d] = get(npreds, d, 0) + 1
-    end
+    # a handler block is entered only by its handler edge, of the edges from the blocks
+    # the entry reaches
+    g = CFGBlocks(ir, cfg)
     for t in enters
         haskey(stacks, ir.op_parent[t.id]) || continue
         es = edges(ir, t)
         length(es) == 2 || continue
         h = entry_region(target(ir, es[2]))
-        h != entry_region(target(ir, es[1])) && npreds[h] == 1 && h != first(regions(ir, cfg)) ||
+        npreds = count(p -> haskey(stacks, g.blocks[p]), g.preds[g.index[h]])
+        h != entry_region(target(ir, es[1])) && npreds == 1 && h != first(regions(ir, cfg)) ||
             eh_error(ir, "the handler block of $t is also reached by other control flow", t)
     end
     for r in regions(ir, cfg), (op, i) in block_words(ir, r)
@@ -260,30 +274,27 @@ isprefix(a::Vector{Op}, b::Union{Nothing, Vector{Op}}) =
 
 # The handlers of the blocks of `g`, its trys, and its loops grown by each try they
 # contain (see the top of this file). `loops` are the natural loops, still plain.
-function eh_graph(ir::IR, H::Handlers, blocks::Vector{Region}, index::Dict{Region, Int},
+function eh_graph(ir::IR, H::Handlers, blocks::Vector{Region}, index::BlockIndex,
                   succs, preds, children, idom, loops::Dict{Int, Set{Int}})
     n = length(blocks)
-    cfg = owner(ir, first(blocks))
-    st = handler_stacks(ir, cfg, H.pops)
-    stack = Union{Nothing, Vector{Op}}[get(st, r, nothing) for r in blocks]
+    stack, _ = block_handler_stacks(ir, owner(ir, first(blocks)), blocks, succs, H.pops)
     out = Union{Nothing, Vector{Op}}[stack[b] === nothing ? nothing :
                                      stack[b][1:end-length(get(H.pops, blocks[b], Op[]))]
                                      for b in 1:n]
     plain = Dict(h => copy(body) for (h, body) in loops)
     innermost(b) = innermost_loop_body(plain, b)
-    function subtree(root)
-        s = Set{Int}()
-        w = [root]
-        while !isempty(w)
-            x = pop!(w); push!(s, x); append!(w, children[x])
-        end
-        return s
-    end
     # the trys, the innermost first (an inner try's block is deeper in the dominator
     # tree), so that the handler of an outer one holds the inner ones whole
+    # (by walking the tree: a block made by normalization comes after the blocks it
+    # dominates in number)
     ddepth = zeros(Int, n)
-    for b in 2:n
-        idom[b] == 0 || (ddepth[b] = ddepth[idom[b]] + 1)
+    w = [1]
+    while !isempty(w)
+        x = pop!(w)
+        for c in children[x]
+            ddepth[c] = ddepth[x] + 1
+            push!(w, c)
+        end
     end
     blocks_of = Dict{Int, Op}()
     for b in 1:n
@@ -416,18 +427,23 @@ depth_out(e::EHGraph, b::Int) = length(something(e.out[b], Op[]))
 # The trys whose body or handler holds block `x`.
 holding_trys(e::EHGraph, x::Int) = (ti for ti in values(e.tries) if x in ti.R || x in ti.H)
 
-# The blocks a conditional branch in block `x` may have in its arms: those inside the
-# same protected bodies as `x`, and not past the continuation of a try that holds it.
-function arm_region(g, x::Int)
-    e = g.eh
-    e === nothing && return Set(1:length(g.blocks))
-    s = e.stack[x]
-    out = Set{Int}(y for y in 1:length(g.blocks) if s !== nothing && isprefix(s, e.stack[y]))
-    for ti in holding_trys(e, x)
-        ti.cont == 0 || setdiff!(out, dominated(g, ti.cont, 1:length(g.blocks)))
-    end
-    return out
+# The blocks a conditional branch in block `x` may have in its arms: those inside every
+# protected body `x` is in (and perhaps in more), and not past the continuation of a try
+# that holds `x`.
+struct ArmRegion
+    stacks::Vector{Union{Nothing, Vector{Op}}}  # the handlers active at each block
+    stack::Vector{Op}                           # and at `x`
+    idom::Vector{Int}
+    conts::Vector{Int}                          # the continuations of the trys holding `x`
 end
+
+# (`x` is reached)
+arm_region(g, x::Int) =
+    ArmRegion(g.eh.stack, g.eh.stack[x], g.idom,
+              [ti.cont for ti in holding_trys(g.eh, x) if ti.cont != 0])
+
+Base.in(y::Int, a::ArmRegion) =
+    isprefix(a.stack, a.stacks[y]) && !any(k -> dominates(a.idom, k, y), a.conts)
 
 # Whether the edge from a branch in block `x` (or its arms) into `s` leaves a protected
 # body around `x`: a `break` to that try in the lift, not a continuation.

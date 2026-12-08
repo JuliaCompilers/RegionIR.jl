@@ -110,7 +110,9 @@ end
 
 mutable struct Lift
     ir::IR
-    a::CFGAnalysis
+    a::CFGBlocks
+    header::BitVector               # the target of an edge back in reverse postorder
+    nforward::Vector{Int}           # forward edges in, the entry's from the `cfg` counted
     frames::Vector{Frame}
     subst::Dict{Value, Operand}     # aliased block arguments
     wrap::Op                        # the `block` that completes in place of the `cfg`
@@ -132,7 +134,7 @@ function lift_exits!(ir::IR, cfg::Op)
     checkop(ir, cfg)
     check_idle(ir)
     ir.op_kind[cfg.id] == K_CFG || throw(ArgumentError("$cfg is not a cfg operation"))
-    a = CFGAnalysis(ir, cfg)
+    a = CFGBlocks(ir, cfg)
     check_liftable(ir, a)
     # exits that complete the `cfg` itself, from anywhere in it
     breaks = Edge[]
@@ -148,13 +150,17 @@ function lift_exits!(ir::IR, cfg::Op)
     drop_useindex!(ir)
     empty!(ir.domcache)
     n = length(a.blocks)
-    L = Lift(ir, a, Frame[], Dict{Value, Operand}(), NO_OP, [Int[] for _ in 1:n],
-             ones(Int, n), LiftStats())
-    for b in 2:n
-        ismerge(a, b) && push!(L.children[a.idom[b]], b)
+    L = Lift(ir, a, falses(n), zeros(Int, n), Frame[], Dict{Value, Operand}(), NO_OP,
+             [Int[] for _ in 1:n], ones(Int, n), LiftStats())
+    L.nforward[1] = 1
+    for u in a.order, v in a.succs[u]
+        isretreating(a, u, v) ? (L.header[v] = true) : (L.nforward[v] += 1)
+    end
+    for b in @view a.order[2:end]
+        ismerge(L, b) && push!(L.children[a.idom[b]], b)
     end
     foreach(reverse!, L.children)
-    for b in n:-1:2         # a block's number exceeds its dominators'
+    for b in Iterators.reverse(@view a.order[2:end])    # dominators come first in the order
         L.size[a.idom[b]] += L.size[b]
     end
 
@@ -164,7 +170,7 @@ function lift_exits!(ir::IR, cfg::Op)
     try
         # a `cfg` that completes is replaced by a `block` its blocks break to
         completes = !isempty(results(ir, cfg)) || !isempty(breaks) ||
-                    any(r -> ir.op_kind[terminator(ir, r).id] == K_YIELD, a.blocks)
+                    any(x -> ir.op_kind[terminator(ir, a.blocks[x]).id] == K_YIELD, a.order)
         b = Builder(ir, before(cfg); loc = ir.op_loc[cfg.id])
         if completes
             L.wrap = add!(b, K_BLOCK; types = Any[type(ir, v) for v in results(ir, cfg)],
@@ -174,7 +180,7 @@ function lift_exits!(ir::IR, cfg::Op)
             b = Builder(ir, at_end(only(regions(ir, L.wrap))); loc = b.loc)
         end
         init = Operand[o for o in operands(ir, cfg)]
-        if a.header[1]
+        if L.header[1]
             L.stats.init_slots += length(init)
             L.stats.absent += count(isabsent, init)
         end
@@ -216,22 +222,21 @@ function collect_after(ir::IR, op::Op)
     return out
 end
 
-function check_liftable(ir::IR, a::CFGAnalysis)
+function check_liftable(ir::IR, a::CFGBlocks)
     check_terminators(ir, a)
-    if !a.reducible
-        for u in 1:length(a.blocks), e in a.succs[u]
-            e.to <= u && !block_dominates(a.idom, e.to, u) &&
-                throw(LiftError(ir, :irreducible, "the control flow is irreducible: block " *
-                                "$(a.blocks[e.to]) is entered from $(a.blocks[u]), which it " *
-                                "does not dominate", e.edge.op))
-        end
+    for u in a.order, (v, e) in zip(a.succs[u], a.edges[u])
+        isretreating(a, u, v) && !dominates(a, v, u) &&
+            throw(LiftError(ir, :irreducible, "the control flow is irreducible: block " *
+                            "$(a.blocks[v]) is entered from $(a.blocks[u]), which it " *
+                            "does not dominate", e.op))
     end
 end
 
 # The blocks must end in branches between them, `yield` or exits, or (with `handlers`)
 # install a handler.
-function check_terminators(ir::IR, a::CFGAnalysis; handlers::Bool = false)
-    for r in a.blocks
+function check_terminators(ir::IR, a::CFGBlocks; handlers::Bool = false)
+    for x in a.order
+        r = a.blocks[x]
         t = terminator(ir, r)
         t === nothing && throw(LiftError(ir, :unsupported, "block $r has no terminator", a.cfg))
         k = ir.op_kind[t.id]
@@ -286,7 +291,7 @@ function run!(L::Lift, s::Union{Nothing, Step})
     while s !== nothing
         s = s.kind == STEP_TREE ? tree!(L, s.x, s.b, s.init, s.edge) :
             s.kind == STEP_WITHIN ? within!(L, s.x, s.k, s.b) :
-                                    branch!(L, s.x, L.a.succs[s.x][s.k], s.b)
+                                    branch!(L, s.x, s.k, s.b)
     end
 end
 
@@ -299,7 +304,7 @@ branch_step(x, k, b) = Step(STEP_BRANCH, x, k, b, nothing, NO_EDGE_)
 function tree!(L::Lift, x::Int, b::Builder, init::Union{Nothing, Vector{Operand}}, edge::Edge)
     ir, a = L.ir, L.a
     args = collect(arguments(ir, a.blocks[x]))
-    if a.header[x]
+    if L.header[x]
         loc = loc_of_block(ir, a.blocks[x], b.loc)
         lp = emit!(b, K_LOOP, Vector{Any}(init); regions = 1,
                    region_args = [Any[type(ir, v) for v in args]], loc)
@@ -381,7 +386,7 @@ function within!(L::Lift, x::Int, k::Int, b::Builder)
     run!(L, Step(STEP_WITHIN, x, k + 1, Builder(ir, at_end(only(regions(ir, blk))); loc = b.loc),
                  nothing, NO_EDGE_))
     pop!(L.frames)
-    if a.header[y]
+    if L.header[y]
         # the block joins the forward edges, the loop adds the back edges
         res = collect(results(ir, blk))
         L.stats.forwarded += length(res)
@@ -398,8 +403,7 @@ function terminator!(L::Lift, x::Int, b::Builder)
     if k == K_BR
         return branch_step(x, 1, b)
     elseif k == K_CONDBR
-        e1, e2 = a.succs[x]
-        nest = nested_edge(L, x, e1, e2)
+        nest = nested_edge(L, x)
         loc, flags = ir.op_loc[t.id], ir.op_flags[t.id]
         iff = emit!(b, K_IF, Any[operands(ir, t)[1]]; regions = 2, loc, flags)
         L.stats.ifs += 1
@@ -424,38 +428,41 @@ end
 
 # Which edge of a conditional branch from `x` to nest in the `if`: the one that only
 # transfers control if exactly one does, else the one whose code is smaller.
-function nested_edge(L::Lift, x::Int, e1::CFGEdge, e2::CFGEdge)
-    a = L.a
-    t1, t2 = transfers_only(a, x, e1), transfers_only(a, x, e2)
+function nested_edge(L::Lift, x::Int)
+    y1, y2 = L.a.succs[x]
+    t1, t2 = transfers_only(L, x, y1), transfers_only(L, x, y2)
     t1 != t2 && return t1 ? 1 : 2
     t1 && return 1
-    return L.size[e2.to] < L.size[e1.to] ? 2 : 1
+    return L.size[y2] < L.size[y1] ? 2 : 1
 end
 
-# Whether edge `e` from `x` only transfers control, rather than being translated in place
-# by the code of its target.
-transfers_only(a::CFGAnalysis, x::Int, e::CFGEdge) = isback(a, x, e.to) || ismerge(a, e.to)
+# Whether the edge from `x` to `y` only transfers control, rather than being translated
+# in place by the code of `y`.
+transfers_only(L::Lift, x::Int, y::Int) = isretreating(L.a, x, y) || ismerge(L, y)
 
-function branch!(L::Lift, x::Int, e::CFGEdge, b::Builder)
+ismerge(L::Lift, y::Int) = L.nforward[y] >= 2
+
+# The `k`-th edge of block `x`.
+function branch!(L::Lift, x::Int, k::Int, b::Builder)
     ir, a = L.ir, L.a
-    args = collect(arguments(ir, e.edge))
-    t = e.edge.op
+    e, y = a.edges[x][k], a.succs[x][k]
+    args = collect(arguments(ir, e))
+    t = e.op
     loc, flags = ir.op_loc[t.id], ir.op_flags[t.id]
-    y = e.to
-    if isback(a, x, y)
+    if isretreating(a, x, y)
         lp = frame_op(L, FRAME_LOOP, y)
         body = only(regions(ir, lp))
         emit!(b, K_CONTINUE; edges = EdgeSpec[(entry(body), Vector{Any}(args))], loc, flags)
         count_slots!(L, args)
-    elseif ismerge(a, y)
+    elseif ismerge(L, y)
         blk = frame_op(L, FRAME_BLOCK, y)
         transfer!(L, b, completion(blk), args, loc, flags; owner = blk)
     else
-        if a.header[y]
+        if L.header[y]
             L.stats.init_slots += length(args)
             L.stats.absent += count(isabsent, args)
         end
-        return tree_step(y, b, args, e.edge)
+        return tree_step(y, b, args, e)
     end
     return nothing
 end

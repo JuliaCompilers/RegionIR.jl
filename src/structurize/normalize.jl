@@ -20,112 +20,6 @@
 # Afterwards, block arguments that every incoming edge leaves absent and nothing uses
 # are dropped (a multiplexer leaves them).
 
-# A snapshot of the blocks of a `cfg`, numbered by their position in its region list;
-# rebuilt after every edit.
-struct BlockGraph
-    cfg::Op
-    blocks::Vector{Region}
-    index::Dict{Region, Int}
-    succs::Vector{Vector{Int}}          # one entry per edge
-    edges::Vector{Vector{Edge}}         # the edges, parallel to `succs`
-    preds::Vector{Vector{Int}}          # one entry per edge
-    rpo::Vector{Int}                    # position in reverse postorder, 0 if unreachable
-    idom::Vector{Int}                   # the entry is its own; 0 if unreachable
-    children::Vector{Vector{Int}}       # in the dominator tree, by block number
-    loops::Dict{Int, Set{Int}}          # header => natural loop, grown by the trys in it
-    eh::Union{Nothing, EHGraph}         # the handlers, if `cfg` has any
-end
-
-function BlockGraph(ir::IR, cfg::Op, H::Union{Nothing, Handlers} = nothing)
-    blocks = collect(regions(ir, cfg))
-    n = length(blocks)
-    index = Dict(r => i for (i, r) in enumerate(blocks))
-    succs = [Int[] for _ in 1:n]
-    edges_ = [Edge[] for _ in 1:n]
-    for (i, r) in enumerate(blocks), e in block_edges(ir, cfg, r)
-        push!(succs[i], index[entry_region(target(ir, e))])
-        push!(edges_[i], e)
-    end
-    preds = [Int[] for _ in 1:n]
-    for i in 1:n, j in succs[i]
-        push!(preds[j], i)
-    end
-    # reverse postorder and dominators
-    order = Int[]
-    seen = falses(n)
-    seen[1] = true
-    stack = [(1, 1)]
-    while !isempty(stack)
-        b, k = stack[end]
-        if k <= length(succs[b])
-            stack[end] = (b, k + 1)
-            s = succs[b][k]
-            seen[s] || (seen[s] = true; push!(stack, (s, 1)))
-        else
-            push!(order, b)
-            pop!(stack)
-        end
-    end
-    reverse!(order)
-    rpo = zeros(Int, n)
-    for (k, b) in enumerate(order)
-        rpo[b] = k
-    end
-    idom = zeros(Int, n)
-    idom[1] = 1
-    changed = true
-    while changed
-        changed = false
-        for b in order
-            b == 1 && continue
-            new = 0
-            for p in preds[b]
-                idom[p] == 0 && continue
-                new = new == 0 ? p : intersect_rpo(idom, rpo, p, new)
-            end
-            new != idom[b] && (idom[b] = new; changed = true)
-        end
-    end
-    children = [Int[] for _ in 1:n]
-    for b in 1:n
-        b != 1 && idom[b] != 0 && push!(children[idom[b]], b)
-    end
-    loops = Dict{Int, Set{Int}}()
-    for src in 1:n, h in succs[src]
-        dominates(idom, h, src) || continue
-        body = get!(Set{Int}, loops, h)
-        push!(body, h)
-        work = [src]
-        while !isempty(work)
-            b = pop!(work)
-            b in body && continue
-            push!(body, b)
-            append!(work, preds[b])
-        end
-    end
-    eh = H === nothing ? nothing : eh_graph(ir, H, blocks, index, succs, preds, children, idom, loops)
-    return BlockGraph(cfg, blocks, index, succs, edges_, preds, rpo, idom, children, loops, eh)
-end
-
-function intersect_rpo(idom, rpo, a, b)
-    while a != b
-        while rpo[a] > rpo[b]; a = idom[a]; end
-        while rpo[b] > rpo[a]; b = idom[b]; end
-    end
-    return a
-end
-
-"""Whether block `a` dominates block `b`."""
-dominates(g::BlockGraph, a::Int, b::Int) = dominates(g.idom, a, b)
-function dominates(idom::Vector{Int}, a::Int, b::Int)
-    idom[b] == 0 && return false
-    while true
-        a == b && return true
-        b == 1 && return false
-        b = idom[b]
-    end
-end
-
 # The edges from block `src` to block `dst`.
 edges_between(g::BlockGraph, src::Int, dst::Int) =
     Edge[e for (e, s) in zip(g.edges[src], g.succs[src]) if s == dst]
@@ -195,7 +89,7 @@ function single_entry_mux!(ir::IR, cfg::Op, es::Vector{Edge})
     for e in es
         redirect_edge!(ir, m, e)
     end
-    dispatch!(ir, m; live = live_positions(ir, m))
+    dispatch!(ir, m; live = live_positions(ir, es))
     return m
 end
 
@@ -232,7 +126,7 @@ function single_exiting_latch!(ir::IR, g::BlockGraph, h::Int, back::Vector{Edge}
     for e in exits
         redirect_edge!(ir, m, e; extra = (Literal(0),))
     end
-    live = live_positions(ir, m)
+    live = live_positions(ir, [back; exits])
     b = Builder(ir, at_end(m.block))
     repeat = arguments(ir, m.block)[only(m.extra)]
     c = discriminator_test!(ir.ext, b, repeat, 1)
@@ -394,11 +288,14 @@ function find_continuation(ir::IR, g::BlockGraph, start::Int)
     while !isempty(stack)
         b = pop!(stack)
         push!(order, b)
-        append!(stack, sort(g.children[b]; rev = true))
+        # (children are listed by block number)
+        for c in Iterators.reverse(g.children[b])
+            push!(stack, c)
+        end
     end
     k = findfirst(==(start), order)
     k === nothing && (k = 1)
-    all_blocks = Set(1:length(g.blocks))
+    all_blocks = Base.OneTo(length(g.blocks))
     for x in @view order[k:end]
         t = terminator(ir, g.blocks[x])
         (t !== nothing && ir.op_kind[t.id] == K_CONDBR && length(g.succs[x]) == 2) || continue
