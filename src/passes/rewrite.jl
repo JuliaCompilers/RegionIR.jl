@@ -218,7 +218,7 @@ used_values(d::RewriteDriver, op::Op) =
 function dropped!(d::RewriteDriver, vs)
     for v in vs
         isalive(d.ir, v) || continue
-        x = defining_op(d, v)
+        x = matched_def(d, v)
         x === nothing || requeue!(d, x)
         requeue_users!(d, v)
     end
@@ -307,15 +307,13 @@ function merge_bindings!(dest::Dict{Symbol, Any}, src::Dict{Symbol, Any})
 end
 
 # The operation that defines `x`, if `x` is the result of one the driver matches.
-function defining_op(d::RewriteDriver, @nospecialize(x))
-    x isa Value || return nothing
-    dx = def(d.ir, x)
-    dx isa ResultOf && matchable(d.ir, dx.op) || return nothing
-    return dx.op
+function matched_def(d::RewriteDriver, @nospecialize(x))
+    op = defining_op(d.ir, x)
+    return op !== nothing && matchable(d.ir, op) ? op : nothing
 end
 
 function pattern_match(d::RewriteDriver, @nospecialize(x), pat::PCall)
-    op = defining_op(d, x)
+    op = matched_def(d, x)
     op === nothing && return nothing
     return match_call(d, op, pat)
 end

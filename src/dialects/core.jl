@@ -171,7 +171,7 @@ fills the body (`op` is the loop, for `continue` and `break`). `types` are the r
 """
 function loop!(f, b::Builder, @nospecialize(init...); types = (), carry_types = nothing)
     carry_types = carry_types === nothing ?
-                  Any[operand_type(b.ir, x) for x in anyvec(init)] : anyvec(carry_types)
+                  Any[init_type(b.ir, x) for x in anyvec(init)] : anyvec(carry_types)
     return build!(b, K_LOOP, init...; types, regions = 1, region_args = (carry_types,)) do op
         body = only(regions(b.ir, op))
         f(only(region_builders(b, op)), collect(arguments(b.ir, body)), op)
@@ -200,9 +200,9 @@ function cfg!(f, b::Builder, block_args, @nospecialize(init...); types = ())
                   regions = length(block_args), region_args = block_args)
 end
 
-operand_type(ir::IR, v::Value) = type(ir, v)
-operand_type(ir::IR, l::Literal) = Core.Typeof(l.value)
-operand_type(ir::IR, @nospecialize(x)) = Any
+init_type(ir::IR, v::Value) = type(ir, v)
+init_type(ir::IR, l::Literal) = Core.Typeof(l.value)
+init_type(ir::IR, @nospecialize(x)) = Any
 
 """Insert `yield values...`."""
 yield!(b::Builder, @nospecialize(values...)) = add!(b, K_YIELD, values...)

@@ -73,12 +73,16 @@ end
 issue!(v::Verifier, op::Op, msg) = (push!(v.issues, VerifierIssue(op, msg)); nothing)
 
 """
-    layer_problems(ext, ir) -> Vector{Pair{Op, String}}
+    layer_problems(rules, ir) -> Vector{Pair{Op, String}}
 
-Asked by [`verify`](@ref), of the layer whose data `ir.ext` is, once the IR is well formed:
-what is wrong with it by the layer's own rules that a kind check cannot see, because it
-depends on other operations than the one checked (see [`register_kind!`](@ref)). Edits do
-not ask; `verify` does. The core has no rules of its own here.
+The extension point for a layer's verifier rules: what is wrong with `ir` by the rules of
+the layer `rules` stands for, as pairs of the operation at fault and a message.
+[`verify`](@ref) asks it of `ir`'s layer once the IR is well formed, so a method may read
+whatever it needs; edits do not ask. These are the rules a kind check cannot express,
+because they relate operations (see [`register_kind!`](@ref)), or because they are about
+types, which the core does not interpret. A consumer that converts the IR to its own types
+adds a method for the `rules` it gives [`setlayer!`](@ref). The core has no rules of its
+own here.
 """
 layer_problems(@nospecialize(ext), ir::IR) = Pair{Op, String}[]
 

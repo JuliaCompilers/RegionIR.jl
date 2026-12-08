@@ -448,6 +448,16 @@ end
     end
     @test terminator(ir, else_r) in seen && terminator(ir, ROOT) in seen
     @test well_formed(ir)
+    # erasing the visited operation skips what was nested in it
+    ir, s = sample()
+    inner = Set(op for r in regions(ir, s.ifop) for op in RegionIR.ops(ir, r))
+    seen = Op[]
+    walk(ir) do op
+        push!(seen, op)
+        op == s.ifop && (RegionIR.replace_uses!(ir, s.z => s.x); RegionIR.erase!(ir, op))
+    end
+    @test s.ifop in seen && isempty(intersect(seen, inner))
+    @test terminator(ir, ROOT) in seen
 end
 
 @testset "operands, types and attributes" begin

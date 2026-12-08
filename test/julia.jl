@@ -169,6 +169,19 @@ const JL_TRUE = true
     @test something(callee(ir, call)) === Base.slt_int
     @test known_constant(ir, z) == Some(0)
     @test known_constant(ir, x) === nothing
+    # over the public spelling of operands, and the type each evaluates to
+    @test known_constant(ir, unpack(ir, z)) == Some(0)
+    @test known_constant(ir, GlobalRef(Base, :slt_int)) == Some(Base.slt_int)
+    @test known_constant(ir, Literal(QuoteNode(:s))) == Some(:s)
+    @test known_constant(ir, Literal(:(f(x)))) === nothing
+    @test known_constant(ir, Absent()) === nothing
+    @test RegionIR.operand_type(ir, unpack(ir, z)) === Int
+    @test RegionIR.operand_type(ir, unpack(ir, x)) === RegionIR.type(ir, unpack(ir, x))
+    @test RegionIR.operand_type(ir, Literal(Int)) === Type{Int}
+    @test RegionIR.operand_type(ir, Absent()) === Any
+    @test RegionIR.defining_op(ir, unpack(ir, x)) === nothing
+    @test RegionIR.defining_op(ir, only(results(ir, call))) == call
+    @test RegionIR.defining_op(ir, unpack(ir, z)) === nothing
     # the lattice element is kept beside the widened type
     code = build_ir([
         (stmts = [(Expr(:call, GlobalRef(Core, :tuple), 1, Argument(2)), Core.Const((1, 2))),

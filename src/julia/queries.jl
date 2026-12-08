@@ -81,31 +81,45 @@ end
 """
     known_constant(ir, x) -> Union{Some, Nothing}
 
-The value an operand (or `Value`) is known to have: a literal (unquoted), a binding that
-holds the same constant in every world of the IR's `valid_worlds`, or a value inference
-typed as a constant or a singleton. `nothing` if it is not known.
+The value operand `x` (a `Value`, `Literal`, `GlobalRef`, `Absent` or `Token`) is known to
+have, as `Some(value)`, or `nothing` if it is not known: a literal's object (a quoted one
+unquoted; an expression is not a value), a binding that holds the same constant in every
+world of the IR's `valid_worlds` (or, without them, in the current world), or a value
+inference typed as a constant or a singleton. `Some(nothing)` is the constant `nothing`.
 """
-function known_constant(ir::IR, o::Operand)
-    if isliteral(o)
-        x = literal(ir, o)
-        x isa QuoteNode && return Some(x.value)
-        x isa Expr && return nothing            # an unevaluated field, not a value
-        l = partition_element(x)
-        l === nothing || return l isa Core.Const ? Some(l.val) : nothing
-        return Some(x)
-    elseif isbinding(o)
-        worlds = julia_info(ir).valid_worlds
-        if worlds === nothing
-            w = Base.get_world_counter()
-            worlds = (; min_world = w, max_world = w)
-        end
-        return binding_constant(globalref(ir, o), worlds)
-    elseif isvalue(o)
-        return known_constant(ir, value(o))
+function known_constant(ir::IR, l::Literal)
+    x = l.value
+    x isa QuoteNode && return Some(x.value)
+    x isa Expr && return nothing                # an unevaluated field, not a value
+    p = partition_element(x)
+    p === nothing || return p isa Core.Const ? Some(p.val) : nothing
+    return Some(x)
+end
+function known_constant(ir::IR, g::GlobalRef)
+    worlds = julia_info(ir).valid_worlds
+    if worlds === nothing
+        w = Base.get_world_counter()
+        worlds = (; min_world = w, max_world = w)
     end
-    return nothing
+    return binding_constant(g, worlds)
 end
 known_constant(ir::IR, v::Value) = const_of(lattice(ir, v))
+known_constant(::IR, ::Union{Absent, Token}) = nothing
+known_constant(ir::IR, o::Operand) = known_constant(ir, unpack(ir, o))
+
+"""
+    operand_type(ir, x) -> Type
+
+The type of what operand `x` evaluates to: a value's [`type`](@ref), otherwise the type of
+its [`known_constant`](@ref) (`Core.Typeof`, so a type object `T` gives `Type{T}`). `Any`
+when it is not known: an absent operand, a token, a binding that is not a constant over
+the IR's worlds, an unevaluated expression.
+"""
+operand_type(ir::IR, v::Value) = type(ir, v)
+function operand_type(ir::IR, @nospecialize(x))
+    c = known_constant(ir, x)
+    return c === nothing ? Any : Core.Typeof(something(c))
+end
 
 # Whether operand `o` stands for the same value wherever the operation runs: not a
 # binding, which another operation may assign, and not something Julia evaluates where

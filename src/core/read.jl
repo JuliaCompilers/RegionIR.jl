@@ -147,6 +147,19 @@ function def(ir::IR, v::Value)
     return d > 0 ? ResultOf(Op(d), k) : ArgumentOf(Region(-d), k)
 end
 
+"""
+    defining_op(ir, x) -> Union{Op, Nothing}
+
+The operation whose result operand `x` is; `nothing` for a region's argument and for an
+operand that is not a `Value`.
+"""
+function defining_op(ir::IR, x::Value)
+    isalive(ir, x) || throw(ArgumentError("$x does not exist or was erased"))
+    d = @inbounds ir.val_def[x.id]
+    return d > 0 ? Op(d) : nothing
+end
+defining_op(::IR, @nospecialize(x)) = nothing
+
 """The region in which `v` is defined."""
 function def_region(ir::IR, v::Value)
     d = ir.val_def[v.id]
@@ -205,7 +218,17 @@ function encloses(ir::IR, a::Region, b::Region)
     return false
 end
 
-"""Every operation nested in `r`, in preorder (an operation before its regions' contents)."""
+"""
+    walk(f, ir[, r])
+
+Call `f(op)` for every operation nested in region `r` (by default the function's root
+region), in preorder: an operation before the contents of its regions. `f` may erase the
+operation it is given, and then what was nested in it is not visited. Like
+[`ops`](@ref), the walk holds on to the operation after the current one: erasing or
+moving that one or an enclosing operation is not allowed, and an operation inserted
+right after the current one may be skipped. To edit more freely, collect the operations
+first and ask [`isalive`](@ref) before each.
+"""
 function walk(f, ir::IR, r::Region)
     # With a stack of its own, so that how deeply the IR nests is not limited by Julia's.
     # A frame per operation whose regions are being walked: the operation to resume with
@@ -217,7 +240,7 @@ function walk(f, ir::IR, r::Region)
             op = cur
             cur = ir.op_next[op]
             f(Op(op))
-            checkop(ir, Op(op))
+            isalive(ir, Op(op)) || continue
             i = ir.op_regions[op]
             if i != 0
                 push!(stack, (cur, ir.region_lists[i], 1))
