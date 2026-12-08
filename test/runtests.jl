@@ -13,6 +13,7 @@ Base.ScopedValues.with(RegionIR.DEBUG => true) do
         @test pkgversion(IRStructurizer) >= v"0.8"
     end
     include("core.jl")
+    include("kinds.jl")
     include("julia.jl")
     include("edit.jl")
     include("structurize.jl")
