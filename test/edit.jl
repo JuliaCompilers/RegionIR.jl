@@ -1238,7 +1238,7 @@ end
     @test def(r, res) == ResultOf(call, 1) && type(r, res) === Int
     @test lattice(r, res) === Int && known_constant(r, res) === nothing
     @test julia_info(r).info[call] === CC.NoCallInfo()
-    @test RegionIR.flags(r, call) == RegionIR.kindinfo(K_JL_CALL).effects
+    @test RegionIR.flags(r, call) == 0
     @test stmt !== nothing && RegionIR.imported_statement(r, call) == stmt
     # ... nor the flags and unused mark of a phi its result stood for
     info = julia_info(r)

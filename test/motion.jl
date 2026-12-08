@@ -1,6 +1,7 @@
-# CSE and LICM (src/passes/cse.jl, licm.jl) over kinds that describe their effects.
+# CSE and LICM (src/passes/cse.jl, licm.jl) over kinds that describe their effects, and
+# the effects themselves.
 
-using RegionIR: cse!, licm!, speculatable, interferes, Builder, value!, add!, if!, loop!,
+using RegionIR: cse!, licm!, effects, speculatable, interferes, Builder, value!, add!, if!, loop!,
                 yield!, continue!, break!, return!, unreachable!, ROOT, results, operands,
                 regions, register_kind!, Literal, isalive, verify
 
@@ -172,4 +173,97 @@ end
         ir.ext = fresh_info(Any[Tuple{}])
         @test speculatable(ir, call) == yes
     end
+end
+
+# a loop whose body computes the same size twice
+mt_sizes(s::String, n::Int) = (t = 0; for i in 1:n; t += sizeof(s) * i + sizeof(s); end; t)
+
+@testset "effects" begin
+    # on a bare IR: a constant summary answers for the action, and reading a binding
+    # operand adds to it: not removable (the global may be undefined), not speculatable,
+    # a read, which tokens do not order
+    g = GlobalRef(@__MODULE__, :mt_global)
+    local ops
+    ir = mt_ir() do ir, b, (x,)
+        ops = [RegionIR.def(ir, value!(b, k, x, a; type = Int)).op
+               for (k, a) in ((MT_F, Literal(1)), (MT_F, g), (MT_LOAD, g), (MT_OLOAD, g),
+                              (MT_OLOAD, x), (MT_STORE, g))]
+        return!(b, g)
+    end
+    @test effects(ir, ops[1]) == MT_PURE
+    @test effects(ir, ops[2]) ==
+          (; removable = false, speculatable = false, repeatable = true, memory = :read)
+    @test effects(ir, ops[3]).memory === :read && !speculatable(ir, ops[3])
+    @test effects(ir, ops[4]).memory === :write && effects(ir, ops[5]).memory === :ordered
+    @test interferes(ir, ops[4], ops[5]) && !interferes(ir, ops[5], ops[5])
+    @test effects(ir, ops[6]).memory === :write
+    @test effects(ir, RegionIR.terminator(ir, ROOT)).memory === :read
+    @test_throws ArgumentError effects(ir, RegionIR.Op(1000))
+    # a constant summary is read as registered, whatever the types it was written with
+    k = register_kind!(:mt, :loose; results = 1,
+                       summary = NamedTuple{(:removable, :speculatable, :repeatable, :memory),
+                                            Tuple{Bool, Bool, Bool, Any}}((true, true, true, :none)))
+    ir = mt_ir() do ir, b, (x,)
+        return!(b, value!(b, k; type = Int))
+    end
+    @test effects(ir, RegionIR.def(ir, operands(ir, RegionIR.terminator(ir, ROOT))[1]).op) ==
+          MT_PURE
+
+    # a Julia statement's summary answers for its whole evaluation: inference's flags
+    # prove a call through a constant binding removable, which `effects` keeps; an
+    # expression among its operands is run where it runs, and could do anything
+    flags = UInt32(CC.IR_FLAGS_REMOVABLE | CC.IR_FLAG_CONSISTENT | CC.IR_FLAG_TERMINATES)
+    local calls
+    ir = mt_ir() do ir, b, (x,)
+        calls = [RegionIR.def(ir, value!(b, RegionIR.K_JL_CALL, f, x, arg; type = Bool,
+                                         flags)).op
+                 for (f, arg) in ((Literal(===), Literal(1)), (GlobalRef(Core, :(===)), Literal(1)),
+                                  (Literal(===), Literal(Expr(:static_parameter, 1))))]
+        return!(b, x)
+    end
+    ir.ext = fresh_info(Any[Tuple{}])
+    @test effects(ir, calls[1]) ==
+          (; removable = true, speculatable = true, repeatable = true, memory = :none)
+    @test effects(ir, calls[2]) ==
+          (; removable = true, speculatable = false, repeatable = true, memory = :read)
+    @test effects(ir, calls[3]) ==
+          (; removable = true, speculatable = false, repeatable = false, memory = :write)
+    # ... as does one that only checks it is given a `Bool`
+    local check
+    ir = mt_ir() do ir, b, (x,)
+        check = RegionIR.def(ir, value!(b, RegionIR.K_JL_CHECK_BOOL,
+                                        Literal(Expr(:static_parameter, 1)); type = Bool)).op
+        return!(b, x)
+    end
+    ir.ext = fresh_info(Any[Tuple{}])
+    @test effects(ir, check) ==
+          (; removable = false, speculatable = false, repeatable = false, memory = :write)
+
+    # on imported Julia IR: the two sizes are one where Julia calls `sizeof` itself (1.12
+    # on), not through a binding, which may change; nothing moves, since every other call
+    # goes through a binding, and `sizeof` is not total
+    for profile in (:exits, :single_exit)
+        ir, _ = only(RegionIR.code_structured(mt_sizes, Tuple{String, Int}; profile))
+        sizes = mt_count(ir, RegionIR.K_JL_CALL) -
+                count(op -> RegionIR.kind(ir, op) == RegionIR.K_JL_CALL &&
+                            operands(ir, op)[1] != Literal(Core.sizeof),
+                      (out = RegionIR.Op[]; RegionIR.walk(op -> push!(out, op), ir); out))
+        @test cse!(ir) == max(sizes - 1, 0)
+        @test licm!(ir) == 0
+        @test isempty(verify(ir; throw = false))
+        @test runs_as(mt_sizes, ir, [("ab", 0), ("abc", 4)])
+    end
+    # a `pi` stays where it is: its refinement rests on where it runs
+    local p
+    ir = mt_ir(Any[Any]) do ir, b, (x,)
+        lp = loop!(b; types = (Int,)) do body, _, lp
+            v = value!(body, RegionIR.K_JL_PI, x; type = Int, attributes = (; type = Int))
+            p = RegionIR.def(ir, v).op
+            break!(body, lp, v)
+        end
+        return!(b, only(results(ir, lp)))
+    end
+    ir.ext = fresh_info(Any[Any])
+    @test !speculatable(ir, p) && effects(ir, p).memory === :none
+    @test licm!(ir) == 0
 end

@@ -27,6 +27,18 @@ const DCE_TERM = RegionIR.register_kind!(:ext, :dce_term; results = 1, regions =
     owner = RegionIR.RegionOwner(entry_successors = (ir, op) -> [RegionIR.entry(only(regions(ir, op)))],
                                  region_successors = (ir, op, r) -> [RegionIR.completion(op)]))
 
+# Terminators that complete their owner and take a flag they do not pass on: one that
+# does nothing else, and one that claims nothing about what else it does.
+const DCE_YIELD_IF = RegionIR.register_kind!(:ext, :dce_yield_if;
+    operands = [:flag, Symbol("values...")], terminator = RegionIR.OWNER_DIRECTED,
+    forwarded = 2, summary = RegionIR.STRUCTURAL_REMOVABLE)
+const DCE_YIELD_ACT = RegionIR.register_kind!(:ext, :dce_yield_act;
+    operands = [:flag, Symbol("values...")], terminator = RegionIR.OWNER_DIRECTED,
+    forwarded = 2)
+
+# A binding no one defines: reading it throws, so erasing a read would hide that.
+const DCE_UNDEFINED = GlobalRef(@__MODULE__, :dce_undefined_global)
+
 @testset "dce" begin
 
 @testset "removable" begin
@@ -219,6 +231,84 @@ end
     verify(ir)
     @test dce!(ir) == (; ops = 0, slots = 0)
     verify(ir)
+end
+
+@testset "a binding read stays" begin
+    # a dead operation of a kind that claims removability for its action
+    ir = IR([Int])
+    x, = arguments(ir, ROOT)
+    b = Builder(ir)
+    read = value!(b, K_TEST_ADD, x, DCE_UNDEFINED; type = Int)
+    value!(b, K_TEST_ADD, x, Literal(1); type = Int)
+    return!(b, x)
+    @test !removable(ir, RegionIR.def(ir, read).op)
+    @test dce!(ir) == (; ops = 1, slots = 0)
+    @test isalive(ir, RegionIR.def(ir, read).op)
+    # an `if` whose arm passes the binding on: neither the `if`, unused, nor its slot
+    # goes, whether or not another result is used
+    for used in (false, true)
+        ir = IR([Int, Bool])
+        x, c = arguments(ir, ROOT)
+        b = Builder(ir)
+        iff = if!(b, c; types = (Int, Int)) do t, e, _
+            yield!(t, DCE_UNDEFINED, x)
+            yield!(e, x, x)
+        end
+        return!(b, used ? results(ir, iff)[2] : x)
+        verify(ir)
+        @test !removable(ir, iff)
+        @test dce!(ir) == (; ops = 0, slots = used ? 0 : 1)
+        @test isalive(ir, iff) && length(results(ir, iff)) == (used ? 2 : 1)
+        @test operands(ir, RegionIR.terminator(ir, regions(ir, iff)[1]))[1] == DCE_UNDEFINED
+        @test isempty(verify(ir; throw = false))
+    end
+    # a loop carry fed by it on the back edge stays too
+    ir = IR([Int, Bool])
+    x, c = arguments(ir, ROOT)
+    b = Builder(ir)
+    lp = loop!(b, x; types = ()) do body, (i,), lp
+        if!(body, c) do t, e, _
+            continue!(t, lp, DCE_UNDEFINED)
+            break!(e, lp)
+        end
+        unreachable!(body)
+    end
+    return!(b, x)
+    verify(ir)
+    @test dce!(ir) == (; ops = 0, slots = 0)
+    @test length(arguments(ir, only(regions(ir, lp)))) == 1
+    # ... or by an expression Julia evaluates on the edge
+    ir = IR([Int, Bool])
+    x, c = arguments(ir, ROOT)
+    b = Builder(ir)
+    lp = loop!(b, x; types = ()) do body, (i,), lp
+        if!(body, c) do t, e, _
+            continue!(t, lp, Literal(Expr(:static_parameter, 1)))
+            break!(e, lp)
+        end
+        unreachable!(body)
+    end
+    return!(b, x)
+    ir.ext = fresh_info(Any[Tuple{}])
+    @test dce!(ir) == (; ops = 0, slots = 0)
+    # a terminator that reads it where it does not pass it on (`forwarded`), or that does
+    # anything besides transferring: the block it ends stays, unused; one that only
+    # transfers goes
+    for (k, flag, stays) in ((DCE_YIELD_IF, DCE_UNDEFINED, true),
+                             (DCE_YIELD_IF, Literal(true), false),
+                             (DCE_YIELD_ACT, Literal(true), true))
+        ir = IR([Int])
+        x, = arguments(ir, ROOT)
+        b = Builder(ir)
+        blk = block!(b) do bb, _
+            add!(bb, k, flag)
+        end
+        return!(b, x)
+        verify(ir)
+        @test removable(ir, blk) == !stays
+        @test dce!(ir) == (; ops = stays ? 0 : 1, slots = 0)
+        @test isalive(ir, blk) == stays
+    end
 end
 
 @testset "Julia functions" begin

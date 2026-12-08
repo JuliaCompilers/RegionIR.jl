@@ -149,14 +149,13 @@ function operand_type(ir::IR, @nospecialize(x))
     return c === nothing ? Any : Core.Typeof(something(c))
 end
 
-# Whether operand `o` stands for the same value wherever the operation runs: not a
-# binding, which another operation may assign, and not something Julia evaluates where
-# it is used (an `Expr`; on 1.12+ a binding partition read in place).
-function evaluated_once(ir::IR, o::Operand)
-    isbinding(o) && return false
-    isliteral(o) || return true
-    x = literal(ir, o)
-    return !(x isa Expr) && !(isdefined(Core, :BindingPartition) && x isa Core.BindingPartition)
+# What Julia does with a literal operand where the operation using it runs (see the
+# core's `in_place`): an expression is evaluated there (`:code`), a binding partition
+# (1.14) reads its global (`:read`).
+function in_place(::JuliaInfo, @nospecialize(x))
+    x isa Expr && return :code
+    isdefined(Core, :BindingPartition) && x isa Core.BindingPartition && return :read
+    return nothing
 end
 
 """
