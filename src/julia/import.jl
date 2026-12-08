@@ -221,7 +221,6 @@ function IR(code::CC.IRCode)
     compacted && (info.origins = nothing)
     # `IR_FLAG_UNUSED` is recorded apart from the flags (see facts.jl)
     walk(ir) do op
-        take_unused!(info, ir, op)
         for r in regions(ir, op), a in arguments(ir, r)
             if info.arg_flags[a] & UNUSED_FLAG != 0
                 info.arg_unused[a] = true
@@ -277,7 +276,7 @@ function import_block!(st::Importer, blk::Int, r::Region, rs, region_of, phis, l
         end
         T = stmts.type[i]
         W = CC.widenconst(T)
-        flags = stmts.flag[i]
+        flags = stmts.flag[i] & ~UNUSED_FLAG
         op = if stmt isa Core.PhiNode
             import_error(st, "PhiNode after the start of its block")
         elseif stmt isa Core.PiNode
@@ -300,6 +299,10 @@ function import_block!(st::Importer, blk::Int, r::Region, rs, region_of, phis, l
             import_expr!(st, b, stmt, W, flags)
         else
             emit!(b, K_JL_VALUE, Any[import_operand(st, stmt)], Any[W]; flags)
+        end
+        if stmts.flag[i] & UNUSED_FLAG != 0
+            info.unused[op] = true
+            st.info_op == NO_OP || (info.unused[st.info_op] = true)
         end
         res = only(results(ir, op))
         st.ssa[i] = res
@@ -335,7 +338,7 @@ function import_block!(st::Importer, blk::Int, r::Region, rs, region_of, phis, l
     st.stmt = term
     stmt = stmts.stmt[term]
     b.loc = stmt_loc(code, term)
-    flags = stmts.flag[term]
+    flags = stmts.flag[term] & ~UNUSED_FLAG
     op = if stmt isa Core.GotoNode
         r2, args = target_args(stmt.label)
         op = emit!(b, K_BR; edges = EdgeSpec[(entry(r2), args)], flags)
@@ -378,6 +381,7 @@ function import_block!(st::Importer, blk::Int, r::Region, rs, region_of, phis, l
         end
         op
     end
+    stmts.flag[term] & UNUSED_FLAG == 0 || (info.unused[op] = true)
     origins = info.origins::Origins
     origins.op[op] = term
     ir.op_nres[op.id] == 0 || (origins.value[only(results(ir, op))] = term)

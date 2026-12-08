@@ -12,12 +12,6 @@
 # never copies it from an operation's flags.
 const UNUSED_FLAG = isdefined(CC, :IR_FLAG_UNUSED) ? UInt32(CC.IR_FLAG_UNUSED) : UInt32(0)
 
-function take_unused!(info::JuliaInfo, ir::IR, op::Op)
-    ir.op_flags[op.id] & UNUSED_FLAG == 0 && return
-    info.unused[op] = true
-    ir.op_flags[op.id] &= ~UNUSED_FLAG
-end
-
 # What the layer knows an operand to be, as a lattice element; `nothing` for absent. An
 # unquoted expression that Julia evaluates in place of an argument stands for its value
 # (`Compiler.argextype`); any other expression is syntax, compared as such.

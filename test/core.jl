@@ -1019,6 +1019,41 @@ end end
     end
 end
 
+@testset "only the core writes the columns of an IR" begin
+    # an assignment to a column or an element of one (plain, updating or broadcast), or a
+    # mutating call on one, in any file outside src/core (a write through another name for
+    # a column is not seen)
+    cols = join(fieldnames(RegionIR.IR), "|")
+    assign = Regex("\\.($cols)(\\[(?:[^\\[\\]]|\\[[^\\[\\]]*\\])*\\])*\\s*" *
+                   "\\.?(?:[-+*/\\\\^%&|⊻]|<<|>>>?|÷)?=(?![=>])")
+    calls = Regex("\\b(?:(?:push|append|empty|filter|deleteat|insert|resize|splice|pop|" *
+                  "pushfirst|popfirst|fill|sort|reverse|unique|copyto|setindex|sizehint|" *
+                  "circshift|permute|keepat)!\\(\\s*[\\w.]*\\.|" *
+                  "(?:map|broadcast)!\\([^,]*,\\s*[\\w.]*\\.|" *
+                  "(?:setfield|setproperty)!\\([^,]*,\\s*:)($cols)\\b")
+    src = joinpath(pkgdir(RegionIR), "src")
+    writes = String[]
+    for (root, _, files) in walkdir(src), f in files
+        first(splitpath(relpath(root, src))) == "core" && continue
+        endswith(f, ".jl") || continue
+        text = read(joinpath(root, f), String)
+        for re in (assign, calls), m in eachmatch(re, text)
+            line = count(==('\n'), view(text, 1:m.offset)) + 1
+            push!(writes, "$(relpath(joinpath(root, f), src)):$line: $(m.match)")
+        end
+    end
+    @test isempty(writes)
+    # the scan sees one
+    @test occursin(assign, "    ir.val_def[ir.results[base + k].id] = 0")
+    @test occursin(assign, "ir.operands[lo:hi] .= words")
+    @test occursin(assign, "ir.op_flags[i] |= mask")
+    @test occursin(calls, "push!(F.ir.reg_args[r.id], v)")
+    @test occursin(calls, "copyto!(\n    ir.operands, 3, words)")
+    @test occursin(calls, "setfield!(ir, :op_flags, flags)")
+    @test occursin(calls, "map!(identity, ir.op_flags, flags)")
+    @test !occursin(assign, "ir.op_kind[op.id] == K_CFG") && !occursin(assign, "x = ir.op_kind[i]")
+end
+
 @testset "the core does not depend on the compiler" begin
     for (root, _, files) in walkdir(joinpath(pkgdir(RegionIR), "src", "core")), f in files
         src = read(joinpath(root, f), String)
