@@ -33,6 +33,14 @@ function operand_lattice(info::JuliaInfo, ir::IR, o::Operand)
     return nothing
 end
 
+# A consumer that converts imported IR marks the Julia layer's data, which stays (see
+# `setlayer!`): `rules` is what `verify` then checks in place of Julia's type rules.
+function install_layer(info::JuliaInfo, rules)
+    rules === nothing && throw(ArgumentError("a conversion cannot be undone"))
+    info.rules = rules
+    return info
+end
+
 # A call's call info rests on its callee and operands.
 drop_facts!(info::JuliaInfo, ir::IR, op::Op, ::Bool = false) =
     (info.info[op] = CC.NoCallInfo(); nothing)

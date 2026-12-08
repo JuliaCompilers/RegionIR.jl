@@ -28,7 +28,7 @@
 Export `ir`, imported from Julia IR and then possibly edited or lifted, to Julia IR.
 """
 function CC.IRCode(ir::IR)
-    info = julia_info(ir)
+    info = julia_semantics(ir)
     ex = Exporter(ir, info)
     live_targets!(ex, ROOT, Set{Target}())
     entry = new_block!(ex, Value[])

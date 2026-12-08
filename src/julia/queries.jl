@@ -1,5 +1,14 @@
 # Queries of the Julia layer: lattice elements, constants, callees, source locations.
 
+# The Julia layer's data of `ir`, which must still have Julia's semantics (not converted
+# by a consumer, see `setlayer!`).
+function julia_semantics(ir::IR)
+    info = julia_info(ir)
+    info.rules === nothing ||
+        throw(ArgumentError("this IR was converted to a consumer's types and has left Julia's semantics"))
+    return info
+end
+
 """
     lattice(ir, v::Value)
 
