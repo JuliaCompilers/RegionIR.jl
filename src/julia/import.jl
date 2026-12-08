@@ -149,7 +149,11 @@ function IR(code::CC.IRCode)
         if i <= length(ss)
             stack[end] = (b, i + 1)
             s = ss[i]
-            if !live[s]
+            if !(1 <= s <= nb)
+                t = last(blocks[b].stmts)
+                throw(ImportError("block $b has a successor $s, which does not exist", t,
+                                  stmt_loc(code, t)))
+            elseif !live[s]
                 live[s] = true
                 push!(stack, (s, 1))
             end
@@ -290,7 +294,11 @@ function import_block!(st::Importer, blk::Int, r::Region, rs, region_of, phis, l
     end
 
     # the terminator; the next block is reachable whenever control can fall into it
-    target_args(t) = (rs[region_of[t]], edge_args(st, t, blk))
+    function target_args(t)
+        haskey(region_of, t) ||
+            import_error(st, "branches to block $t, which is not a reachable block of the CFG")
+        return rs[region_of[t]], edge_args(st, t, blk)
+    end
     if term === nothing
         # a block that ends without a terminator goes to its one successor, or nowhere
         # (after a call that does not return)

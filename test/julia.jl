@@ -566,6 +566,19 @@ end
     ], Any[Tuple{}])
     err = try IR(ir) catch e; e end
     @test err isa ImportError && occursin("mystery", err.message)
+    # a branch to a block that does not exist, also where its CFG lists it
+    code, _ = only(Base.code_ircode(jl_anywhile, Tuple{Int, Int}))
+    k = findfirst(x -> x isa GotoNode, code.stmts.stmt)
+    for label in (999, length(code.cfg.blocks) + 1)
+        code.stmts.stmt[k] = GotoNode(label)
+        err = try IR(code) catch e; e end
+        @test err isa ImportError && err.stmt == k && occursin("block $label", err.message)
+    end
+    b = CC.block_for_inst(code.cfg, k)
+    code.cfg.blocks[b].succs[1] = 999
+    err = try IR(code) catch e; e end
+    @test err isa ImportError && err.stmt == k && err.loc == RegionIR.stmt_loc(code, k) &&
+          occursin("successor 999", err.message)
 end
 
 @testset "exception handling" begin
