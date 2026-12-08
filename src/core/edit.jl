@@ -853,18 +853,22 @@ end
 """
     setlayer!(ir, ext) -> ir
 
-Make `ext` the layer whose data `ir` keeps, in place of the one it has (the Julia layer's
-`JuliaInfo`, for imported IR). A consumer that converts the IR to its own type system
-says so this way, once, before it converts (in the same [`batch!`](@ref)): from then on
-`verify` asks `ext` for its problems (`layer_problems`) and the lifts' questions, and
-what needs Julia's semantics (`IRCode(ir)`, `expand_loops!`, the Julia layer's queries)
-refuses the IR. `ext` may keep what it still needs of the layer it replaces.
+Make `ext` the layer of `ir`. A consumer that converts the IR to its own type system says
+so this way, once, before it converts (in the same [`batch!`](@ref)), with `ext` the rules
+its `verify` checks (`layer_problems`). On IR imported from Julia, the Julia layer's data
+stays and is marked as converted: its facts are still maintained and its queries still
+answer, `verify` checks the consumer's rules in place of Julia's type rules, and what
+needs Julia's semantics (`IRCode(ir)`, `expand_loops!`) refuses the IR. Otherwise `ext`
+replaces the layer's data.
 """
 function setlayer!(ir::IR, @nospecialize(ext))
-    ir.ext = ext
+    ir.ext = install_layer(ir.ext, ext)
     edited!(ir)
     return ir
 end
+
+# The layer's data once `new` is installed over `old`; a layer that stays marks itself.
+install_layer(@nospecialize(old), @nospecialize(new)) = new
 
 """Set some of `op`'s attributes, keeping the others."""
 function setattributes!(ir::IR, op::Op; kwargs...)

@@ -8,7 +8,7 @@ using RegionIR: IR, Op, Value, Slot, Use, Literal, ROOT, walk, kind, operands, r
                 regions, arguments, terminator, entry, completion, signature, transfers,
                 incoming, erase!, setoperand!, replace_uses!, replace!,
                 settype!, verify, uses, nuses, unpack,
-                K_LOOP, K_SCF_FOR, K_SCF_WHILE, K_JL_CALL, K_BLOCK
+                K_LOOP, K_SCF_FOR, K_SCF_WHILE, K_JL_CALL, K_BLOCK, K_IF
 
 acc_ops(ir) = (out = Op[]; walk(op -> push!(out, op), ir); out)
 acc_ops(ir, k) = filter(op -> kind(ir, op) == k, acc_ops(ir))
@@ -54,9 +54,7 @@ addi(a, b) = a + b
 end
 using .AccTiles: Tile
 
-struct TileLayer
-    julia::Any              # what the consumer keeps of the Julia layer
-end
+struct TileLayer end         # the consumer's rules
 tile_shape(@nospecialize(T)) = T isa DataType && T <: Tile ? T.parameters[2] : nothing
 function RegionIR.layer_problems(::TileLayer, ir::IR)
     out = Pair{Op, String}[]
@@ -67,17 +65,22 @@ function RegionIR.layer_problems(::TileLayer, ir::IR)
                                             for o in operands(ir, op)[1:3]]]
             all(T -> T == Tile{Int32, Tuple{}}, Ts) ||
                 push!(out, op => "a counted loop of $(Ts): not 0-d Int32 tiles")
-        elseif kind(ir, op) == K_JL_CALL &&
-               unpack(ir, operands(ir, op)[1]) == GlobalRef(AccTiles, :addi)
+        elseif kind(ir, op) == K_JL_CALL && RegionIR.callee(ir, op) == Some(AccTiles.addi)
             shapes = [tile_shape(RegionIR.type(ir, RegionIR.value(o))) for o in operands(ir, op)[2:end]]
             allequal(shapes) && shapes[1] !== nothing ||
                 push!(out, op => "tile shapes $shapes do not agree")
+        elseif kind(ir, op) == K_IF
+            c = unpack(ir, operands(ir, op)[1])
+            c isa Literal && c.value isa Bool ||
+                c isa Value && RegionIR.type(ir, c) <: Union{Bool, Tile{Bool}} ||
+                push!(out, op => "a branch on $c, not a Bool or a Bool tile")
         end
     end
     return out
 end
 
 acc_kernel(n::Int32) = (s = Int32(0); for i in Int32(1):n; s += i; end; s)
+acc_branch(x::Int32, c::Bool) = c ? x : x + Int32(1)
 
 @testset "acceptance" begin
 
@@ -247,8 +250,10 @@ end
     T0 = Tile{Int32, Tuple{}}
     # the consumer leaves Julia's semantics and converts in one batch: the IR is valid
     # under neither layer between the edits
+    info = RegionIR.julia_info(ir)
+    adds = Op[]
     RegionIR.batch!(ir) do
-        RegionIR.setlayer!(ir, TileLayer(RegionIR.julia_info(ir)))
+        RegionIR.setlayer!(ir, TileLayer())
         # the bounds and step become tiles made before the loop
         for i in 1:3
             o = operands(ir, fo)[i]
@@ -262,7 +267,8 @@ end
         for op in collect(RegionIR.ops(ir, body))
             kind(ir, op) == K_JL_CALL || continue
             a, b = (unpack(ir, o) for o in operands(ir, op)[2:end])
-            replace!(ir, op, K_JL_CALL, GlobalRef(AccTiles, :addi), a, b; types = (T0,))
+            push!(adds, replace!(ir, op, K_JL_CALL, Literal(AccTiles.addi), a, b;
+                                 types = (T0,)))
         end
         # the initial carry, a literal, becomes a tile too
         init = RegionIR.insert!(ir, RegionIR.before(fo), K_JL_CALL,
@@ -271,6 +277,10 @@ end
         setoperand!(ir, Use(fo, 4), only(results(ir, init)))
     end
     @test isempty(verify(ir; profile = :single_exit, throw = false))
+    # the Julia layer's data stays, its facts maintained, and its queries answer
+    @test RegionIR.julia_info(ir) === info
+    @test all(op -> RegionIR.callee(ir, op) == Some(AccTiles.addi), adds)
+    @test all(v -> RegionIR.lattice(ir, v) === T0, arguments(ir, body))
     # a wrong shape is the consumer's to find
     s = arguments(ir, body)[2]
     @test any(contains("tile shapes"),
@@ -291,6 +301,25 @@ end
             foreach(v -> settype!(ir2, v, T0), arguments(ir2, only(regions(ir2, fo2))))
         end
     end)
+end
+
+@testset "a branch on a tile" begin
+    ir, _ = only(RegionIR.code_structured(acc_branch, (Int32, Bool); profile = :single_exit))
+    iff = only(acc_ops(ir, K_IF))
+    c = arguments(ir, ROOT)[3]
+    T0 = Tile{Bool, Tuple{}}
+    # under Julia's rules a branch condition is a `Bool`
+    @test any(contains("not a Bool"), problems_after(() -> settype!(ir, c, T0), ir))
+    # converted, the consumer's rule for conditions applies in their place
+    RegionIR.batch!(ir) do
+        RegionIR.setlayer!(ir, TileLayer())
+        settype!(ir, c, T0)
+    end
+    @test isempty(verify(ir; throw = false))
+    @test any(contains("not a Bool or a Bool tile"),
+              problems_after(() -> settype!(ir, c, Tile{Int32, Tuple{}}), ir))
+    settype!(ir, c, Tile{Bool, Tuple{16}})
+    @test isempty(verify(ir; throw = false))
 end
 
 end

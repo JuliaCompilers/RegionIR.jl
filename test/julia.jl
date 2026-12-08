@@ -146,6 +146,11 @@ function corpus()
     return cases
 end
 
+# (for the Julia layer's rule for branch conditions)
+jl_anywhile(x, n::Int) = (i = 0; while i * i < n; i += 1; end; i)
+struct JlOtherRules end
+const JL_TRUE = true
+
 @testset "julia" begin
 
 @testset "import" begin
@@ -178,6 +183,17 @@ end
     a = arguments(ir, ROOT)[2]
     @test RegionIR.type(ir, a) === Int && lattice(ir, a) === Core.Const(2)
     @test known_constant(ir, a) == Some(2)
+    # a value of a singleton type is that instance, `nothing` too
+    nir = IR(Any[Any, Union{Int, Nothing}])
+    local p
+    RegionIR.batch!(nir) do
+        b = RegionIR.Builder(nir)
+        p = RegionIR.value!(b, K_JL_PI, arguments(nir, ROOT)[2]; type = Nothing,
+                            attributes = (; type = Nothing))
+        RegionIR.return!(b, p)
+    end
+    nir.ext = fresh_info(Any[Any, Union{Int, Nothing}])
+    @test lattice(nir, p) === Nothing && known_constant(nir, p) == Some(nothing)
     back = CC.IRCode(ir)
     @test back.stmts.type[1] === Core.Const((1, 2)) && back.argtypes[2] === Core.Const(2)
 end
@@ -203,6 +219,108 @@ end
         end
     end
     @test compared > 100
+end
+
+# a branch on a value inference cannot show to be a `Bool`
+jl_anybranch(x) = (Base.inferencebarrier(x) ? 1 : 2) + 1
+
+@testset "a branch on a condition that may not be a Bool" begin
+    code = only(Base.code_ircode(jl_anybranch, Tuple{Any})).first
+    for profile in (:cfg, :exits)
+        ir = only(code_structured(jl_anybranch, Tuple{Any}; profile)).first
+        checks = [op for op in ops_of(ir, RegionIR.K_JL_CHECK_BOOL)]
+        @test length(checks) == 1
+        @test !RegionIR.removable(ir, only(checks))
+        back = CC.IRCode(ir)
+        CC.verify_ir(back)
+        profile == :cfg && @test isempty(differences(code, back))
+        @test execute(back, true) == 2 && execute(back, false) == 3
+        err = try execute(back, 1) catch e; e end
+        @test err isa TypeError && err.func === :if
+    end
+    # a check without its branch cannot be exported on its own
+    ir = only(code_structured(jl_anybranch, Tuple{Any}; profile = :exits)).first
+    blk = only(ops_of(ir, RegionIR.K_BLOCK))
+    RegionIR.replace_uses!(ir, only(results(ir, blk)) => Literal(1))
+    RegionIR.erase!(ir, blk)
+    @test length(ops_of(ir, RegionIR.K_JL_CHECK_BOOL)) == 1
+    @test_throws ArgumentError CC.IRCode(ir)
+end
+
+# What `core.if`, `core.condbr` and `scf.condition` assume of their condition, which none
+# of them checks, is the Julia layer's rule: a `Bool` (a literal, or a value of that type,
+# as `julia.check_bool` gives).
+@testset "the Julia layer's rule for branch conditions" begin
+    problems(ir) = [i.message for i in verify(ir; throw = false)]
+    function problems(f, ir)
+        try
+            f()
+        catch err
+            err isa RegionIR.VerifierError || rethrow()
+        end
+        return problems(ir)
+    end
+    notbool(ms) = any(contains("not a Bool"), ms)
+    function anyif(checked)
+        ir = IR([Any, Any])
+        c = arguments(ir, ROOT)[2]
+        b = RegionIR.Builder(ir)
+        checked && (c = RegionIR.value!(b, RegionIR.K_JL_CHECK_BOOL, c; type = Bool))
+        RegionIR.if!(b, c) do t, e, _
+            RegionIR.yield!(t)
+            RegionIR.yield!(e)
+        end
+        RegionIR.return!(b, Literal(7))
+        ir.ext = fresh_info(Any[Tuple{}, Any])
+        return ir
+    end
+    # an `if` on what may not be a `Bool`, which `dce!` would erase, is refused
+    @test notbool(problems(anyif(false)))
+    # checked, it verifies, and the `if` may go while its check stays
+    ir = anyif(true)
+    verify(ir)
+    @test RegionIR.dce!(ir) == (; ops = 1, slots = 0)
+    chk = only(ops_of(ir, RegionIR.K_JL_CHECK_BOOL))
+    @test any(contains("gives a Any"),
+              problems(() -> RegionIR.settype!(ir, only(results(ir, chk)), Any), ir))
+    # a consumer that converted the IR has its own rules for conditions
+    ir = anyif(false)
+    RegionIR.setlayer!(ir, JlOtherRules())
+    @test isempty(problems(ir))
+    # an imported branch, given back the condition it was checked for, or a global
+    ir = only(code_structured(jl_anybranch, Tuple{Any}; profile = :cfg)).first
+    br = only(ops_of(ir, K_CONDBR))
+    x = arguments(ir, ROOT)[2]
+    @test notbool(problems(() -> RegionIR.setoperand!(ir, RegionIR.Use(br, 1), x), ir))
+    @test notbool(problems(() -> RegionIR.setoperand!(ir, RegionIR.Use(br, 1),
+                                                      GlobalRef(Base, :jl_flag)), ir))
+    RegionIR.setoperand!(ir, RegionIR.Use(br, 1), Literal(true))
+    @test isempty(problems(ir))
+    # the condition of an `scf.while`, which loop expansion turns into an `if`'s
+    ir = only(code_structured(jl_anywhile, Tuple{Any, Int}; profile = :single_exit)).first
+    cond = only(ops_of(ir, RegionIR.K_SCF_CONDITION))
+    x = arguments(ir, ROOT)[2]
+    @test notbool(problems(() -> RegionIR.setoperand!(ir, RegionIR.Use(cond, 1), x), ir))
+    # a branch on a `Bool` phi with one input, which both lifts replace by the input: a
+    # quoted `Bool`, a value that is never computed, or (kept) a binding partition, which
+    # Julia reads where it is used (from 1.15 on)
+    inputs = Any[(QuoteNode(true), Any, 1), (Argument(2), Union{}, 1)]
+    VERSION >= v"1.15-" && push!(inputs, (Base.lookup_binding_partition(
+        Base.get_world_counter(), GlobalRef(@__MODULE__, :JL_TRUE)), Any, 0))
+    for (x, argtype, aliased) in inputs, profile in (:exits, :single_exit)
+        code = build_ir([
+            (stmts = [(GotoNode(2), Any)], succs = [2]),
+            (stmts = [(PhiNode(Int32[1], Any[x]), Bool), (GotoIfNot(SSAValue(2), 4), Any)],
+             succs = [3, 4]),
+            (stmts = [(ReturnNode(1), Any)], succs = Int[]),
+            (stmts = [(ReturnNode(2), Any)], succs = Int[]),
+        ], Any[Tuple{}, argtype])
+        entry_preds!(code)
+        ir = RegionIR.IR(code)
+        @test RegionIR.lift!(ir; profile).aliased == aliased
+        @test isempty(verify(ir; profile, throw = false))
+        argtype === Union{} || @test execute(CC.IRCode(ir), nothing) == 1
+    end
 end
 
 @testset "normalization" begin

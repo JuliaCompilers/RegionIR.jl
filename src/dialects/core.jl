@@ -109,41 +109,47 @@ function check_cell_access(ir::IR, op::Op)
     return problems
 end
 
+# The summary of an operation whose own action is a transfer of control (an owner
+# entering its regions, a terminator), removable or not: its regions answer for the rest.
+const STRUCTURAL = (; removable = false, speculatable = false, repeatable = false,
+                    memory = :none)
+const STRUCTURAL_REMOVABLE = (; STRUCTURAL..., removable = true)
+
 const K_TRY = register_kind!(:core, :try; operands = [Symbol("scope...")], results = -1,
                              regions = -1, owner = TRY_OWNER, check = check_try,
-                             removable = true)
+                             summary = STRUCTURAL_REMOVABLE)
 const K_CELL = register_kind!(:core, :cell; results = 1, check = check_cell)
 const K_CELL_SET = register_kind!(:core, :cell_set; operands = [:cell, Symbol("value...")],
                                   check = check_cell_access)
 const K_CELL_GET = register_kind!(:core, :cell_get; operands = [:cell], results = 1,
                                   check = check_cell_access)
 
-# (an `if` may go when its arms may: unless its condition might not be a `Bool`, on which
-# a Julia branch throws, and whose meaning another type system leaves open)
-bool_operand(ir::IR, o::Operand) =
-    isliteral(o) ? literal(ir, o) isa Bool : isvalue(o) && type(ir, value(o)) === Bool
+# (an `if` never throws: that its condition is a truth value is the layer's rule, and the
+# Julia importer checks a condition that might not be a `Bool` before the branch)
 const K_IF = register_kind!(:core, :if; operands = [:cond], results = -1, regions = 2,
-                            owner = IF_OWNER,
-                            removable = (ir, op) -> bool_operand(ir, operands(ir, op)[1]))
+                            owner = IF_OWNER, summary = STRUCTURAL_REMOVABLE)
 const K_LOOP = register_kind!(:core, :loop; operands = [Symbol("init...")], results = -1,
-                              regions = 1, owner = LOOP_OWNER)
+                              regions = 1, owner = LOOP_OWNER, summary = STRUCTURAL)
 const K_BLOCK = register_kind!(:core, :block; results = -1, regions = 1,
-                               owner = BLOCK_OWNER, removable = true)
+                               owner = BLOCK_OWNER, summary = STRUCTURAL_REMOVABLE)
 const K_CFG = register_kind!(:core, :cfg; operands = [Symbol("init...")], results = -1,
-                             regions = -1, owner = CFG_OWNER)
+                             regions = -1, owner = CFG_OWNER, summary = STRUCTURAL)
 
 const K_YIELD = register_kind!(:core, :yield; operands = [Symbol("values...")],
-                               terminator = OWNER_DIRECTED, forwarded = 1)
-const K_BR = register_kind!(:core, :br; terminator = EXPLICIT, edges = [EDGE_BLOCK])
+                               terminator = OWNER_DIRECTED, forwarded = 1,
+                               summary = STRUCTURAL)
+const K_BR = register_kind!(:core, :br; terminator = EXPLICIT, edges = [EDGE_BLOCK],
+                           summary = STRUCTURAL)
 const K_CONDBR = register_kind!(:core, :condbr; operands = [:cond], terminator = EXPLICIT,
-                                edges = [EDGE_BLOCK, EDGE_BLOCK])
+                                edges = [EDGE_BLOCK, EDGE_BLOCK], summary = STRUCTURAL)
 const K_CONTINUE = register_kind!(:core, :continue; terminator = EXPLICIT,
-                                  edges = [EDGE_REENTRY])
+                                  edges = [EDGE_REENTRY], summary = STRUCTURAL)
 const K_BREAK = register_kind!(:core, :break; terminator = EXPLICIT,
-                               edges = [EDGE_COMPLETION])
+                               edges = [EDGE_COMPLETION], summary = STRUCTURAL)
 const K_RETURN = register_kind!(:core, :return; operands = [:value], terminator = EXPLICIT,
-                                edges = [EDGE_EXIT])
-const K_UNREACHABLE = register_kind!(:core, :unreachable; terminator = EXPLICIT)
+                                edges = [EDGE_EXIT], summary = STRUCTURAL)
+const K_UNREACHABLE = register_kind!(:core, :unreachable; terminator = EXPLICIT,
+                                     summary = STRUCTURAL)
 
 
 ## builder helpers

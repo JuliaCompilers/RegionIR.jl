@@ -26,9 +26,12 @@
     IRCode(ir::IR) -> IRCode
 
 Export `ir`, imported from Julia IR and then possibly edited or lifted, to Julia IR.
+A `julia.check_bool` is exported only as part of the branch it checks (right before it,
+its only use, at the same location), as it was imported; one left on its own, as when
+DCE removes the branch, is refused.
 """
 function CC.IRCode(ir::IR)
-    info = julia_info(ir)
+    info = julia_semantics(ir)
     ex = Exporter(ir, info)
     live_targets!(ex, ROOT, Set{Target}())
     entry = new_block!(ex, Value[])
@@ -203,6 +206,7 @@ function layout_owner!(ex::Exporter, op::Op, cur::Int)
         b.cond = operands(ir, op)[1]
         b.dest = entry(else_r)
         b.op = op
+        fold_check!(ex, b)
         layout_entry!(ex, then_r)
         layout_entry!(ex, else_r)
     elseif k == K_LOOP
@@ -313,6 +317,7 @@ function layout_terminator!(ex::Exporter, t::Op, cur::Int, next::Region)
             b.cond = operands(ir, t)[1]
             b.dest = target(ir, es[2])
             b.op = t
+            fold_check!(ex, b)
         else
             # Julia reaches a handler through a block of its own, so a phi there cannot
             # take a value on that edge: values cross it through upsilons and phics
@@ -477,9 +482,27 @@ function push_term!(ex::Exporter, op::Op, @nospecialize(stmt))
     return push_stmt!(ex, stmt, T, flag, inf, ir.op_loc[op.id])
 end
 
+# A branch whose condition is checked to be a `Bool` right before it, and used nowhere
+# else, is the `GotoIfNot` the check was imported from: it checks its condition itself.
+function fold_check!(ex::Exporter, b::OutBlock)
+    ir = ex.ir
+    c = b.cond
+    isvalue(c) && !isempty(b.ops) || return
+    check = last(b.ops)
+    ir.op_kind[check.id] == K_JL_CHECK_BOOL && only(results(ir, check)) == value(c) &&
+        nuses(ir, value(c)) == 1 && ir.op_loc[check.id] == ir.op_loc[b.op.id] || return
+    pop!(b.ops)
+    b.cond = operands(ir, check)[1]
+    return
+end
+
 function export_stmt(ex::Exporter, op::Op, k::Kind)
     ir = ex.ir
-    if k == K_JL_POP_EXCEPTION
+    if k == K_JL_CHECK_BOOL
+        # (an exact export would branch on the value where the check is)
+        throw(ArgumentError("cannot export $op, a check of a branch condition that is not " *
+                            "the only use of its result right before the branch, to Julia IR"))
+    elseif k == K_JL_POP_EXCEPTION
         h = token(only(operands(ir, op)))
         return Expr(:pop_exception, Core.SSAValue(ir.op_kind[h.id] == K_TRY ? ex.opssa[h] :
                                                   ex.ssa[only(results(ir, h))]))

@@ -35,15 +35,47 @@ const REMOVABLE = UInt32(CC.IR_FLAGS_REMOVABLE)
 julia_removable(ir::IR, op::Op) =
     ir.op_flags[op.id] & REMOVABLE == REMOVABLE && terminates(ir, op)
 
-function register_head!(head::Symbol, class::CodecClass; name::Symbol = head)
-    k = register_kind!(:julia, name; operands = [VARIADIC], results = 1,
-                       removable = julia_removable)
+# What a Julia statement does: removable from inference's flags; nothing else claimed.
+julia_summary(ir::IR, op::Op) =
+    (; removable = julia_removable(ir, op), speculatable = false, repeatable = false,
+     memory = :write)
+
+const STABLE = UInt32(CC.IR_FLAG_CONSISTENT | CC.IR_FLAG_EFFECT_FREE)
+const julia_unknown = (; removable = false, speculatable = false, repeatable = false,
+                       memory = :write)
+
+# What a call does. Speculation needs a proof that holds wherever the call runs, which
+# imported flags are not (they may rest on a test that dominated the call): the callee
+# and the operand types give it (`movable`). Inference's consistency and effect-freedom
+# say the call gives the same result for the same operands, without effects; a removable
+# one of those, or a movable one, touches no memory.
+function julia_call_summary(ir::IR, op::Op)
+    ir.ext isa JuliaInfo || return julia_unknown       # no facts: claim nothing
+    removable = julia_removable(ir, op)
+    # (a callee or argument read from a binding, or evaluated in place, is read where
+    # the call runs, and may fail)
+    speculatable = all(o -> evaluated_once(ir, o), operands(ir, op)) && movable(ir, op)
+    repeatable = ir.op_flags[op.id] & STABLE == STABLE
+    memory = speculatable || repeatable && removable ? :none : :write
+    return (; removable, speculatable, repeatable, memory)
+end
+
+# A `pi` only refines its value's type: no memory, but never speculatable (the
+# refinement rests on where it is). A value statement reads its global, if it names one.
+pi_summary(ir::IR, op::Op) = (; julia_summary(ir, op)..., memory = :none)
+value_summary(ir::IR, op::Op) =
+    (; julia_summary(ir, op)..., memory = isbinding(operands(ir, op)[1]) ? :read : :none)
+
+function register_head!(head::Symbol, class::CodecClass; name::Symbol = head,
+                        summary = julia_summary)
+    k = register_kind!(:julia, name; operands = [VARIADIC], results = 1, summary)
     CODECS[head] = Codec(k, class)
     HEAD_OF[k] = head
     return k
 end
 
-for head in (:call, :new, :splatnew, :foreigncall, :isdefined, :copyast,
+register_head!(:call, OPERANDS; summary = julia_call_summary)
+for head in (:new, :splatnew, :foreigncall, :isdefined, :copyast,
              :throw_undef_if_not, :cfunction, :leave,
              :gc_preserve_begin, :gc_preserve_end, :new_opaque_closure)
     register_head!(head, OPERANDS)
@@ -65,20 +97,62 @@ const K_JL_GC_PRESERVE_BEGIN = Kind(:julia, :gc_preserve_begin)
 # `invoke` keeps its target (a `MethodInstance` or `CodeInstance`) as an attribute; its
 # operands are the callee and the arguments. `invoke_modify` is the same shape.
 const K_JL_INVOKE = register_kind!(:julia, :invoke; operands = [VARIADIC], results = 1,
-                                   attributes = [:target => Any], removable = julia_removable)
+                                   attributes = [:target => Any],
+                                   summary = julia_call_summary)
 const K_JL_INVOKE_MODIFY = register_kind!(:julia, :invoke_modify; operands = [VARIADIC],
                                           results = 1, attributes = [:target => Any],
-                                          removable = julia_removable)
+                                          summary = julia_summary)
 
 # `PiNode`: the value, refined to the `type` attribute.
 const K_JL_PI = register_kind!(:julia, :pi; operands = [:value], results = 1,
-                               attributes = [:type => Any], removable = julia_removable)
+                               attributes = [:type => Any], summary = pi_summary)
 
 # A statement that is just a value: an `SSAValue`, `Argument`, `GlobalRef` (a read of
 # the global) or literal in statement position, including the `nothing` of a deleted
 # statement.
 const K_JL_VALUE = register_kind!(:julia, :value; operands = [:value], results = 1,
-                                  removable = julia_removable)
+                                  summary = value_summary)
+
+check_bool_summary(ir::IR, op::Op) =
+    (; removable = false, speculatable = false, repeatable = true,
+     memory = evaluated_once(ir, operands(ir, op)[1]) ? :none : :read)
+
+# `check_bool %c`: `c`, which must be a `Bool`; otherwise it throws the `TypeError` a
+# Julia branch on `c` throws. The importer puts it in front of a `GotoIfNot` whose
+# condition is not known to be a `Bool`, so that `core.if` and `core.condbr` never throw;
+# export folds it back into the branch (see export.jl). Checking a global, or anything
+# Julia evaluates in place, reads it.
+const K_JL_CHECK_BOOL = register_kind!(:julia, :check_bool; operands = [:value], results = 1,
+                                       summary = check_bool_summary)
+
+# Whether a branch on `cond` (an operand in its public form) cannot throw: a `Bool`
+# literal, quoted or not, or a value whose type is within `Bool` (`Union{}`: one that is
+# never computed). A global is read when the branch runs, which may throw whatever its
+# declared type.
+function is_bool_condition(ir::IR, @nospecialize(cond))
+    if cond isa Value
+        T = type(ir, cond)
+        return T isa Type && T <: Bool
+    end
+    cond isa Literal || return false
+    x = cond.value
+    return (x isa QuoteNode ? x.value : x) isa Bool
+end
+
+# The Julia layer's rule for what `core.if`, `core.condbr` and `scf.condition` assume of
+# their condition, since none of them throws (a `check_bool` before them does).
+function condition_problems(ir::IR, op::Op)
+    k = ir.op_kind[op.id]
+    if k == K_JL_CHECK_BOOL
+        T = type(ir, only(results(ir, op)))
+        T === Bool && return String[]
+        return ["a check of a branch condition gives a $T, not a Bool"]
+    end
+    c = unpack(ir, operands(ir, op)[1])
+    is_bool_condition(ir, c) && return String[]
+    what = c isa Value ? "a $(type(ir, c))" : repr(c)
+    return ["a branch on $what, not a Bool, may throw (`julia.check_bool` checks it first)"]
+end
 
 # Exception handling, in unstructured form until structured lifting replaces it.
 # `upsilon` writes the value (or nothing) that a `phic` in a handler reads; the `phic`

@@ -1,5 +1,14 @@
 # Queries of the Julia layer: lattice elements, constants, callees, source locations.
 
+# The Julia layer's data of `ir`, which must still have Julia's semantics (not converted
+# by a consumer, see `setlayer!`).
+function julia_semantics(ir::IR)
+    info = julia_info(ir)
+    info.rules === nothing ||
+        throw(ArgumentError("this IR was converted to a consumer's types and has left Julia's semantics"))
+    return info
+end
+
 """
     lattice(ir, v::Value)
 
@@ -64,6 +73,7 @@ end
 function const_of(@nospecialize(l))
     l isa Core.Const && return Some(l.val)
     T = CC.widenconst(l)
+    T === Nothing && return Some(nothing)       # (which `singleton_type` cannot say)
     v = CC.singleton_type(T)
     return v === nothing ? nothing : Some(v)
 end
@@ -96,6 +106,16 @@ function known_constant(ir::IR, o::Operand)
     return nothing
 end
 known_constant(ir::IR, v::Value) = const_of(lattice(ir, v))
+
+# Whether operand `o` stands for the same value wherever the operation runs: not a
+# binding, which another operation may assign, and not something Julia evaluates where
+# it is used (an `Expr`; on 1.12+ a binding partition read in place).
+function evaluated_once(ir::IR, o::Operand)
+    isbinding(o) && return false
+    isliteral(o) || return true
+    x = literal(ir, o)
+    return !(x isa Expr) && !(isdefined(Core, :BindingPartition) && x isa Core.BindingPartition)
+end
 
 """
     callee(ir, op) -> Union{Some, Nothing}

@@ -74,7 +74,7 @@ end
 
 # `loops` in preorder
 function expand!(ir::IR, loops::Vector{Op})
-    julia_info(ir)                  # Julia semantics, which this expansion has
+    julia_semantics(ir)             # Julia semantics, which this expansion has
     isempty(loops) && return ir
     # (refused before anything changes)
     named = token_targets(ir)

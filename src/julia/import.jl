@@ -34,6 +34,8 @@ mutable struct JuliaInfo
     unused::OpMap{Bool}             # imported with `IR_FLAG_UNUSED` (see facts.jl)
     arg_unused::ValueMap{Bool}      # the same for a phi
     origins::Any                    # `Origins`, or `nothing` if import compacted first
+    rules::Any                      # `nothing` (Julia's semantics), or the verifier rules of
+                                    # the consumer that converted the IR (see `setlayer!`)
 end
 
 # The statement of the imported `IRCode` each operation and value came from (0: none), as
@@ -48,7 +50,7 @@ JuliaInfo(argtypes, sptypes, meta, debuginfo, valid_worlds) =
     JuliaInfo(argtypes, sptypes, meta, debuginfo, valid_worlds,
               ValueMap{Any}(nothing), OpMap{Any}(CC.NoCallInfo()), OpMap{Any}(Any),
               OpMap{Bool}(false), ValueMap{UInt32}(UInt32(0)), ValueMap{Loc}(NO_LOC),
-              OpMap{Bool}(false), ValueMap{Bool}(false), Origins())
+              OpMap{Bool}(false), ValueMap{Bool}(false), Origins(), nothing)
 
 """The Julia layer's data of `ir`."""
 function julia_info(ir::IR)
@@ -347,8 +349,11 @@ function import_block!(st::Importer, blk::Int, r::Region, rs, region_of, phis, l
     elseif stmt isa Core.GotoIfNot
         rt, at = target_args(blk + 1)
         rf, af = target_args(stmt.dest)
-        emit!(b, K_CONDBR, Any[import_operand(st, stmt.cond)];
-              edges = EdgeSpec[(entry(rt), at), (entry(rf), af)], flags)
+        cond = import_operand(st, stmt.cond)
+        if !is_bool_condition(ir, cond)
+            cond = only(results(ir, emit!(b, K_JL_CHECK_BOOL, Any[cond], Any[Bool])))
+        end
+        emit!(b, K_CONDBR, Any[cond]; edges = EdgeSpec[(entry(rt), at), (entry(rf), af)], flags)
     elseif stmt isa Core.ReturnNode
         if isdefined(stmt, :val)
             emit!(b, K_RETURN, Any[import_operand(st, stmt.val)];
@@ -431,11 +436,3 @@ function import_expr!(st::Importer, b::Builder, e::Expr, @nospecialize(W), flags
     end
     return emit!(b, codec.kind, ops, Any[W]; flags)
 end
-
-# A copy for `copy_ir`: the side tables are the copy's own (the import's statement map,
-# which nothing changes, is shared).
-copy_ext(info::JuliaInfo) =
-    JuliaInfo(copy(info.argtypes), copy(info.sptypes), copy(info.meta), info.debuginfo,
-              info.valid_worlds, copy(info.lattice), copy(info.info), copy(info.stmt_type),
-              copy(info.goto), copy(info.arg_flags), copy(info.arg_loc), copy(info.unused),
-              copy(info.arg_unused), info.origins)
