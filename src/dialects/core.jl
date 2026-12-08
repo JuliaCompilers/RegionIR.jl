@@ -126,7 +126,8 @@ const K_CELL_GET = register_kind!(:core, :cell_get; operands = [:cell], results 
 
 # (an `if` never throws: that its condition is a truth value is the layer's rule, and the
 # Julia importer checks a condition that might not be a `Bool` before the branch)
-const K_IF = register_kind!(:core, :if; operands = [:cond], results = -1, regions = 2,
+const K_IF = register_kind!(:core, :if; operands = [:cond], results = -1,
+                            regions = [:then, :else],
                             owner = IF_OWNER, summary = STRUCTURAL_REMOVABLE)
 const K_LOOP = register_kind!(:core, :loop; operands = [Symbol("init...")], results = -1,
                               regions = 1, owner = LOOP_OWNER, summary = STRUCTURAL)

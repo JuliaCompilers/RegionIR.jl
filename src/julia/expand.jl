@@ -32,7 +32,8 @@ function for_problems(ir::IR, op::Op)
     T = type(ir, first(args))
     counted_type(T) ||
         push!(problems, "the induction variable's type $T is not a fixed-width integer")
-    for (name, o) in zip((:lower, :upper, :step), operands(ir, op))
+    for name in (:lower, :upper, :step)
+        o = operand(ir, op, name)
         o isa Absent && continue
         S = operand_type(ir, o)
         S isa Type && T isa Type && S !== Any && T !== Any && S != T &&

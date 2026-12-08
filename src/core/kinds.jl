@@ -102,6 +102,7 @@ struct KindInfo
     nresults::Int                       # -1: any number, fixed at creation
     attributes::Vector{Pair{Symbol, Type}}
     nregions::Int                       # -1: any number, fixed at creation
+    region_names::Vector{Symbol}        # empty, or one name per region
     terminator::TerminatorClass
     edges::Vector{EdgeClass}            # EXPLICIT: the class of each edge
     min_edges::Int                      # EXPLICIT: trailing edges beyond this are optional
@@ -119,7 +120,7 @@ end
 # Registration copies the table (doubling it when it would be more than half full) and
 # publishes the copy, so lookups take no lock.
 const NO_KINDINFO = KindInfo(NO_KIND, :none, :none, OperandRole[], 0, Pair{Symbol, Type}[],
-                             0, NOT_TERMINATOR, EdgeClass[], 0, 1, UInt32(0), nothing,
+                             0, Symbol[], NOT_TERMINATOR, EdgeClass[], 0, 1, UInt32(0), nothing,
                              nothing, nothing, nothing)
 mutable struct KindTable
     @atomic slots::Vector{KindInfo}
@@ -192,7 +193,10 @@ mean something (compare, describe) only once it has: two kinds whose numbers col
 cannot both be registered, so a registered kind's number is its name.
 
 Operands are `OperandRole`s or symbols; a name ending in `...` is variadic. `results` and
-`regions` are counts, or `-1` for a count fixed when the operation is created.
+`regions` are counts, or `-1` for a count fixed when the operation is created; `regions`
+may instead name each region (`[:then, :else]`). The names of the operand roles and
+regions are how a pass reads the parts of an operation ([`operand`](@ref),
+[`operands`](@ref), [`region`](@ref)); within each list they must differ.
 `attributes` lists the names and types of the kind's attributes. `check(ir, op)`, if
 given, returns the problems with `op` that the description cannot express (which
 terminator ends each region, operand relations), as strings; the verifier reports them.
@@ -218,7 +222,7 @@ claims only that.
 """
 function register_kind!(dialect::Symbol, name::Symbol;
                         operands = OperandRole[], results::Int = 0,
-                        attributes = Pair{Symbol, Type}[], regions::Int = 0,
+                        attributes = Pair{Symbol, Type}[], regions = 0,
                         terminator::TerminatorClass = NOT_TERMINATOR,
                         edges = EdgeClass[], min_edges::Int = length(edges),
                         forwarded::Int = 1, effects::Integer = 0,
@@ -226,6 +230,10 @@ function register_kind!(dialect::Symbol, name::Symbol;
                         printer = nothing, check = nothing, removable::Bool = false,
                         summary = nothing)
     roles = OperandRole[r isa OperandRole ? r : _role(r) for r in operands]
+    allunique(r.name for r in roles) || error("$dialect.$name: two operand roles have the same name")
+    region_names = regions isa Integer ? Symbol[] : Symbol[r for r in regions]
+    allunique(region_names) || error("$dialect.$name: two regions have the same name")
+    regions = regions isa Integer ? Int(regions) : length(region_names)
     for (i, r) in enumerate(roles)
         r.variadic && i != length(roles) &&
             error("$dialect.$name: variadic operand role `$(r.name)` must come last")
@@ -273,6 +281,7 @@ function register_kind!(dialect::Symbol, name::Symbol;
                 error("kinds $dialect.$name and $(old.dialect).$(old.name) have the same number")
             same = old.operands == roles && old.nresults == results &&
                    old.attributes == attrs && old.nregions == regions &&
+                   old.region_names == region_names &&
                    old.terminator == terminator && old.edges == edges &&
                    old.min_edges == min_edges && old.forwarded == forwarded &&
                    old.effects == effects && old.owner === owner &&
@@ -290,7 +299,8 @@ function register_kind!(dialect::Symbol, name::Symbol;
         else
             new = copy(slots)
         end
-        new[i] = KindInfo(k, dialect, name, roles, results, attrs, regions, terminator,
+        new[i] = KindInfo(k, dialect, name, roles, results, attrs, regions, region_names,
+                          terminator,
                           edges, min_edges, forwarded, effects, owner, printer,
                           check, summary)
         @atomic :release KINDS.slots = new

@@ -106,6 +106,36 @@ struct HoldsBits; v::Value; end
                                                operands = [OperandRole(:t; token = true)])
     @test_throws ErrorException register_kind!(:ext, :bad_yield; terminator = OWNER_DIRECTED,
                                                operands = [:x], forwarded = 0)
+    # the names of a kind's operand roles differ, and so do those of its regions
+    @test_throws ErrorException register_kind!(:ext, :twice; operands = [:a, Symbol("a...")])
+    @test_throws ErrorException register_kind!(:ext, :twice; regions = [:r, :r],
+                                               owner = RegionIR.RegionOwner(
+                                                   entry_successors = (ir, op) -> ()))
+end
+
+@testset "parts by role" begin
+    ir = IR([Int, Bool])
+    x, c = arguments(ir, ROOT)
+    b = Builder(ir)
+    iff = if!(b, c; types = (Int,)) do t, e, _
+        yield!(t, x)
+        yield!(e, Literal(1))
+    end
+    lp = loop!(b, x, Literal(2); types = (Int,)) do body, (i, j), lp
+        break!(body, lp, i)
+    end
+    return!(b, only(results(ir, lp)))
+    @test RegionIR.operand(ir, iff, :cond) == c
+    @test RegionIR.region(ir, iff, :then) == regions(ir, iff)[1]
+    @test RegionIR.region(ir, iff, :else) == regions(ir, iff)[2]
+    @test operands(ir, lp, :init) == [x, Literal(2)]
+    @test RegionIR.operand(ir, terminator(ir, ROOT), :value) == only(results(ir, lp))
+    @test isempty(operands(ir, terminator(ir, RegionIR.region(ir, iff, :else)), :values)[2:end])
+    # a name the kind does not have, a variadic role as one operand and the reverse
+    @test_throws ArgumentError RegionIR.operand(ir, iff, :upper)
+    @test_throws ArgumentError RegionIR.region(ir, lp, :then)
+    @test_throws ArgumentError RegionIR.operand(ir, lp, :init)
+    @test_throws ArgumentError operands(ir, iff, :cond)
 end
 
 @testset "construction and reading" begin

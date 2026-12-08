@@ -148,7 +148,7 @@ function condition_problems(ir::IR, op::Op)
         T === Bool && return String[]
         return ["a check of a branch condition gives a $T, not a Bool"]
     end
-    c = operands(ir, op)[1]
+    c = operand(ir, op, :cond)
     is_bool_condition(ir, c) && return String[]
     what = c isa Value ? "a $(type(ir, c))" : repr(c)
     return ["a branch on $what, not a Bool, may throw (`julia.check_bool` checks it first)"]

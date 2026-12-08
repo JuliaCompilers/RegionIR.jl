@@ -70,6 +70,47 @@ end
 """The operand at `use`, as [`operands`](@ref) gives it."""
 operand(ir::IR, u::Use) = unpack(ir, word(ir, u))
 
+# The index of the operand role `name` of `op`'s kind, and the role.
+function role_index(ir::IR, op::Op, name::Symbol)
+    roles = kindinfo(ir.op_kind[op.id]).operands
+    for i in eachindex(roles)
+        @inbounds roles[i].name === name && return i, roles[i]
+    end
+    throw(ArgumentError("$(ir.op_kind[op.id]) has no operand role `$name`"))
+end
+
+"""
+    operand(ir, op, name::Symbol)
+
+The operand of `op` in the role its kind names `name` (see [`register_kind!`](@ref)):
+`operand(ir, iff, :cond)`, `operand(ir, fo, :upper)`. Throws for a name the kind does not
+have and for a variadic role, whose operands [`operands(ir, op, name)`](@ref operands)
+gives.
+"""
+function operand(ir::IR, op::Op, name::Symbol)
+    checkop(ir, op)
+    i, role = role_index(ir, op, name)
+    role.variadic &&
+        throw(ArgumentError("`$name` of $(ir.op_kind[op.id]) is variadic: ask `operands`"))
+    return operands(ir, op)[i]
+end
+
+"""
+    operands(ir, op, name::Symbol) -> AbstractVector
+
+The operands of `op` in its kind's variadic role `name`, which comes last: the initial
+values of a loop, `operands(ir, lp, :init)`. A view, possibly empty, like
+[`operands(ir, op)`](@ref operands). Throws for a name the kind does not have and for a
+role of one operand, which [`operand(ir, op, name)`](@ref operand) gives.
+"""
+function operands(ir::IR, op::Op, name::Symbol)
+    checkop(ir, op)
+    i, role = role_index(ir, op, name)
+    role.variadic ||
+        throw(ArgumentError("`$name` of $(ir.op_kind[op.id]) is one operand: ask `operand`"))
+    return OperandView(ir, ir.op_opnd[op.id] + Int32(i - 1), ir.op_nown[op.id] - Int32(i - 1))
+end
+
 """The results of `op`, in order."""
 function results(ir::IR, op::Op)
     checkop(ir, op)
@@ -86,6 +127,21 @@ function regions(ir::IR, op::Op)
     i == 0 && return ReadView(EMPTY_REGIONS, Int32(0), Int32(0))
     rs = ir.region_lists[i]
     return ReadView(rs, Int32(0), Int32(length(rs)))
+end
+
+"""
+    region(ir, op, name::Symbol) -> Region
+
+The region of `op` its kind names `name`: `region(ir, iff, :then)`,
+`region(ir, wh, :after)`. Throws for a name the kind does not have.
+"""
+function region(ir::IR, op::Op, name::Symbol)
+    checkop(ir, op)
+    names = kindinfo(ir.op_kind[op.id]).region_names
+    for i in eachindex(names)
+        @inbounds names[i] === name && return regions(ir, op)[i]
+    end
+    throw(ArgumentError("$(ir.op_kind[op.id]) has no region `$name`"))
 end
 
 """The region `op` sits in, or `NO_REGION` if it is not placed."""

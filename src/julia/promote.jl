@@ -263,7 +263,7 @@ function loop_tail(ir::IR, lp::Op)
     disp = prev_op(ir, t)
     disp !== nothing && ir.op_kind[disp.id] == K_IF && ir.op_nres[disp.id] == 0 ||
         return nothing
-    operands(ir, disp)[1] isa Value || return nothing
+    operand(ir, disp, :cond) isa Value || return nothing
     arms = collect(regions(ir, disp))
     kinds = [ir.op_kind[terminator(ir, r).id] for r in arms]
     k = findfirst(==(K_CONTINUE), kinds)
@@ -308,7 +308,7 @@ function unit_range_entry(ir::IR, lp::Op, @nospecialize(lower), @nospecialize(up
     all(y -> ir.op_kind[y.id] == K_YIELD, ys) || return nothing
     pos = respos(ir, lower)
     for (gif, arm) in enclosing_arms(ir, lp)
-        cond, inverted, _ = strip_not(ir, operands(ir, gif)[1])
+        cond, inverted, _ = strip_not(ir, operand(ir, gif, :cond))
         defining_op(ir, cond) == g || continue
         fpos = respos(ir, cond)
         flags = [operands(ir, y)[fpos] for y in ys]
@@ -320,7 +320,7 @@ function unit_range_entry(ir::IR, lp::Op, @nospecialize(lower), @nospecialize(up
         (arm == 1) ⊻ inverted && continue
         entered = fl[1] ? 2 : 1
         first = operands(ir, ys[entered])[pos]
-        gcond, ginv, _ = strip_not(ir, operands(ir, g)[1])
+        gcond, ginv, _ = strip_not(ir, operand(ir, g, :cond))
         cmp = defining_op(ir, gcond)
         less = T <: Signed ? Core.Intrinsics.slt_int : Core.Intrinsics.ult_int
         iscall(ir, cmp, less, 2) || return nothing
@@ -374,7 +374,7 @@ function for_from_loop!(ir::IR, lp::Op)
     brk = edge_args(ir, terminator(ir, leave))
 
     # the dispatch tests the done flag of the `if` just before it
-    flag, inverted, chain = strip_not(ir, operands(ir, disp)[1])
+    flag, inverted, chain = strip_not(ir, operand(ir, disp, :cond))
     g = defining_op(ir, flag)
     g !== nothing && ir.op_kind[g.id] == K_IF && ir.op_parent[g.id] == body || return false
     # nothing but the `not_int`s between them
@@ -385,7 +385,7 @@ function for_from_loop!(ir::IR, lp::Op)
     end
     cur == disp || return false
     fpos = respos(ir, flag)
-    then_r, else_r = regions(ir, g)
+    then_r, else_r = region(ir, g, :then), region(ir, g, :else)
     ty, ey = terminator(ir, then_r), terminator(ir, else_r)
     ir.op_kind[ty.id] == K_YIELD && ir.op_kind[ey.id] == K_YIELD || return false
     tf, ef = operands(ir, ty)[fpos], operands(ir, ey)[fpos]
@@ -394,7 +394,7 @@ function for_from_loop!(ir::IR, lp::Op)
     # the dispatch continues when the flag is false
     stay_first == inverted || return false
     # `if %iv === %upper`
-    c = defining_op(ir, operands(ir, g)[1])
+    c = defining_op(ir, operand(ir, g, :cond))
     iscall(ir, c, Core.:(===), 2) && ir.op_parent[c.id] == body || return false
     # the results of `g` are read by nothing but the dispatch and its transfers, those of
     # the `not_int`s by nothing but each other and the dispatch
@@ -562,12 +562,12 @@ function while_from_loop!(ir::IR, lp::Op)
     b = Builder(ir, before(lp); loc)
     wh = add!(b, K_SCF_WHILE, init...; types = ptypes, regions = 2,
               region_args = (Any[type(ir, a) for a in args], ptypes))
-    before_r, after_r = regions(ir, wh)
+    before_r, after_r = region(ir, wh, :before), region(ir, wh, :after)
     swap_bindings!(ir, entry(body), eachindex(args), entry(before_r), eachindex(args))
     swap_bindings!(ir, completion(lp), eachindex(lres), completion(wh), pos)
     bb = Builder(ir, at_end(before_r); loc)
     move_ops!(ir, first_op(ir, body), disp, bb)
-    add!(bb, K_SCF_CONDITION, operands(ir, disp)[1], payload...; loc = ir.op_loc[disp.id])
+    add!(bb, K_SCF_CONDITION, operand(ir, disp, :cond), payload...; loc = ir.op_loc[disp.id])
     ab = Builder(ir, at_end(after_r); loc)
     move_body!(ir, stay, ab)
     t = terminator(ir, stay)
@@ -633,16 +633,16 @@ const WHILE_TESTS = (Core.Intrinsics.slt_int, Core.Intrinsics.sle_int,
                      Core.Intrinsics.ult_int, Core.Intrinsics.ule_int)
 
 function for_from_while!(ir::IR, wh::Op)
-    before_r, after_r = regions(ir, wh)
+    before_r, after_r = region(ir, wh, :before), region(ir, wh, :after)
     A = collect(arguments(ir, before_r))
     B = collect(arguments(ir, after_r))
     init = collect(operands(ir, wh))
     cnd = terminator(ir, before_r)
-    P = collect(operands(ir, cnd))[2:end]
+    P = collect(operands(ir, cnd, :payload))
     y = terminator(ir, after_r)
     Y = collect(operands(ir, y))
     # `if %iv < %upper` (or `<=`), `%iv` an argument
-    cmp = defining_op(ir, operands(ir, cnd)[1])
+    cmp = defining_op(ir, operand(ir, cnd, :cond))
     cmp !== nothing && ir.op_parent[cmp.id] == before_r || return false
     f = nothing
     for g in WHILE_TESTS

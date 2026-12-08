@@ -76,17 +76,17 @@ function check_scf_for(ir::IR, op::Op)
     args = arguments(ir, body)
     isempty(args) && return ["its body has no induction variable"]
     append!(problems, region_ends(ir, body, K_YIELD, "its body"))
-    for (name, o) in zip((:lower, :upper, :step), operands(ir, op))
-        o isa Absent && push!(problems, "`$name` is absent")
+    for name in (:lower, :upper, :step)
+        operand(ir, op, name) isa Absent && push!(problems, "`$name` is absent")
     end
-    st = operands(ir, op)[3]
+    st = operand(ir, op, :step)
     if st isa Literal
         s = st.value
         s isa Integer && s <= 0 && push!(problems, "the step $s is not positive")
     end
     # constant bounds the range cannot have: an inclusive end off the step grid, an
     # exclusive range whose last increment wraps
-    lits = operands(ir, op)[1:3]
+    lits = (operand(ir, op, :lower), operand(ir, op, :upper), st)
     if all(o -> o isa Literal, lits)
         lo, up, s = (o.value for o in lits)
         if lo isa Base.BitInteger && typeof(up) == typeof(s) == typeof(lo) && s > 0
@@ -124,7 +124,7 @@ const SCF_WHILE_OWNER = RegionOwner(
     grow_entry = (ir, op, t, o) -> push!(collect(operands(ir, op)), o))
 
 function check_scf_while(ir::IR, op::Op)
-    before, after = regions(ir, op)
+    before, after = region(ir, op, :before), region(ir, op, :after)
     problems = region_ends(ir, before, K_SCF_CONDITION, "its before region")
     append!(problems, region_ends(ir, after, K_YIELD, "its after region"))
     for t in leaves(ir, op)
@@ -145,7 +145,7 @@ const K_SCF_CONDITION = register_kind!(:scf, :condition;
     operands = [:cond, Symbol("payload...")], terminator = OWNER_DIRECTED, forwarded = 2,
     check = check_scf_condition, summary = STRUCTURAL)
 const K_SCF_WHILE = register_kind!(:scf, :while; operands = [Symbol("init...")],
-    results = -1, regions = 2, owner = SCF_WHILE_OWNER, check = check_scf_while,
+    results = -1, regions = [:before, :after], owner = SCF_WHILE_OWNER, check = check_scf_while,
     summary = STRUCTURAL)
 
 
