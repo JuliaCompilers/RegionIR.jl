@@ -215,9 +215,7 @@ function take_handlers!(ir::IR, cfg::Op)
     pops = removals(ir, cfg)
     handler_stacks(ir, cfg, pops)       # (puts `pops` innermost first)
     for r in keys(pops), op in collect(ops(ir, r))
-        removes_handlers(ir.ext, ir, op) === nothing && continue
-        unlink!(ir, op)
-        kill!(ir, op)
+        removes_handlers(ir.ext, ir, op) === nothing || discard!(ir, op)
     end
     enters = handler_terminators(ir, cfg)
     tokens = Dict{Op, Vector{Tuple{Op, Int}}}(t => Tuple{Op, Int}[] for t in enters)
@@ -242,7 +240,8 @@ end
 # Make the tokens naming handler-installing terminator `from` name `to`.
 function retoken!(ir::IR, H::Handlers, from::Op, to::Op)
     for (op, i) in get(H.tokens, from, Tuple{Op, Int}[])
-        setword!(ir, op, i, Operand(TAG_TOKEN, to.id))
+        # (a user after a `cfg` that does not complete went with it)
+        isalive(ir, op) && write_word!(ir, Use(op, i), Operand(TAG_TOKEN, to.id))
     end
 end
 
@@ -467,15 +466,12 @@ function split_removals!(ir::IR, cfg::Op, H::Handlers)
         length(hs) == 1 && t === first_op(ir, r) && !(r in handler_blocks) && continue
         delete!(H.pops, r)
         loc = ir.op_loc[t.id]
-        prev = r
-        unlink!(ir, t)
-        for h in hs
-            n = add_block!(ir, cfg)
+        chain = Region[add_block!(ir, cfg) for _ in hs]
+        move_ops!(ir, t, nothing, Builder(ir, at_end(chain[end])))
+        for (prev, n, h) in zip([r; chain], chain, hs)
             add!(Builder(ir, at_end(prev); loc), K_BR; edges = ((entry(n), ()),))
             H.pops[n] = [h]
-            prev = n
         end
-        link!(ir, t, at_end(prev))
     end
 end
 
@@ -506,8 +502,7 @@ function normalize_trys!(ir::IR, cfg::Op, H::Handlers; once::Bool = false)
                 X = g.blocks[sort!(collect(ti.H))[ret]]
                 t = terminator(ir, X)
                 n = add_block!(ir, cfg)
-                unlink!(ir, t)
-                link!(ir, t, at_end(n))
+                move_ops!(ir, t, nothing, Builder(ir, at_end(n)))
                 add!(Builder(ir, at_end(X); loc = ir.op_loc[t.id]), K_BR; edges = ((entry(n), ()),))
                 continue
             end
@@ -535,7 +530,7 @@ function normalize_trys!(ir::IR, cfg::Op, H::Handlers; once::Bool = false)
             add!(Builder(ir, at_end(K); loc = ir.op_loc[exits[1].op.id]), K_BR;
                  edges = ((entry(T), collect(arguments(ir, K))),))
             for e in exits
-                set_edge!(ir, e, entry(K), Any[unpack(ir, o) for o in arguments(ir, e)])
+                redirect!(ir, e, entry(K), Any[unpack(ir, o) for o in arguments(ir, e)])
             end
         else
             m = single_entry_mux!(ir, cfg, exits)
@@ -598,7 +593,7 @@ function reduce_try!(ir::IR, cfg::Op, H::Handlers, enter::Op)
             o = word(ir, op, i)
             isvalue(o) && value(o) == v || continue
             w = rematerialize!(ir.ext, Builder(ir, before(op); loc = ir.op_loc[op.id]), v)
-            setword!(ir, op, i, Operand(w))
+            write_word!(ir, Use(op, i), Operand(w))
         end
     end
     if any(v -> !carriable(ir.ext, ir, v), escaping)
@@ -611,16 +606,17 @@ function reduce_try!(ir::IR, cfg::Op, H::Handlers, enter::Op)
     kr = g.blocks[K]
     newarg = Dict{Value, Value}()
     for v in escaping
-        newarg[v] = add_region_arg!(ir, kr, type(ir, v))
+        newarg[v] = add_slot!(ir, entry(kr), type(ir, v))
         for ((src, _), args) in zip(into, newargs)
             push!(args, dominates(g, defs[v], src) ? v : Absent())
         end
     end
     for ((_, e), args) in zip(into, newargs)
-        set_edge!(ir, e, entry(kr), args)
+        redirect!(ir, e, entry(kr), args)
     end
     for y in past, (op, i) in block_words(ir, g.blocks[y])
         o = word(ir, op, i)
-        isvalue(o) && haskey(newarg, value(o)) && setword!(ir, op, i, Operand(newarg[value(o)]))
+        isvalue(o) && haskey(newarg, value(o)) &&
+            write_word!(ir, Use(op, i), Operand(newarg[value(o)]))
     end
 end

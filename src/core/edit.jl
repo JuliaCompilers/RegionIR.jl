@@ -163,7 +163,10 @@ end
 edge_lens(ir::IR, op::Op) =
     Int[ir.edge_len[ir.op_edges[op.id] + k] for k in 1:ir.op_nedges[op.id]]
 
+# Write operand `u` (keeping the use index, not what layers derived from the operation:
+# for a lift that makes an operand name the same value through another definition).
 function write_word!(ir::IR, u::Use, o::Operand)
+    isalive(ir, u.op) && 1 <= u.index <= ir.op_nopnd[u.op.id] || error("$u does not exist")
     p = Int32(ir.op_opnd[u.op.id] + u.index)
     idx = ir.useindex
     if idx !== nothing
@@ -258,7 +261,8 @@ function kill!(ir::IR, op::Op)
     return op
 end
 
-# Remove `op` with everything in it, unchecked: nothing outside it may use it.
+# Remove `op` with everything in it, unchecked: nothing outside it may use it, or the
+# pass that calls this repairs those uses (a substitution) before its `batch!` ends.
 function discard!(ir::IR, op::Op)
     unindex_op!(ir, op)
     ir.op_parent[op.id] == NO_REGION || unlink!(ir, op)
@@ -575,17 +579,7 @@ function add_input!(ir::IR, t::Target, @nospecialize(T); value)
         end
     end
     # commit
-    if isentry(t)
-        v = add_region_arg!(ir, Region(t.id), T)
-    else
-        op = Op(t.id)
-        old = collect(results(ir, op))
-        ir.op_res[op.id] = Int32(length(ir.results))
-        append!(ir.results, old)
-        v = new_value!(ir, T, op.id, length(old) + 1)
-        push!(ir.results, v)
-        ir.op_nres[op.id] += Int32(1)
-    end
+    v = add_slot!(ir, t, T)
     for (op, s) in st
         set_words!(ir, op, s.words, s.lens)
     end
@@ -829,9 +823,11 @@ function redirect!(ir::IR, e::Edge, t::Target, args)
     newargs = Operand[encode!(ir, x) for x in args]
     any(istoken, newargs) && edit_error("an edge argument cannot be a token")
     check_alive(ir, newargs)
-    words = collect(all_operands(ir, op))
+    old = all_operands(ir, op)
+    slots = edge_slots(ir, e)
+    words = sizehint!(Operand[], length(old) - length(slots) + length(newargs))
+    append!(words, view(old, 1:first(slots)-1), newargs, view(old, last(slots)+1:length(old)))
     lens = edge_lens(ir, op)
-    splice!(words, edge_slots(ir, e), newargs)
     lens[e.k] = length(newargs)
     set_words!(ir, op, words, lens)
     ir.edge_target[edge_row(ir, e)] = t
@@ -887,8 +883,12 @@ end
 #
 # A lift builds structured operations next to the `cfg` it replaces and moves into them
 # what it keeps of the `cfg`: operations, the values its blocks and results bind, the
-# exits that complete it. These writers keep the storage consistent and every
-# signature and edge row in agreement at each step, inside the lift's `batch!`.
+# exits that complete it. These writers keep the storage and the use index consistent
+# and check only what protects them. Unlike the primitives, the ones that grow or empty
+# a signature (`add_slot!`, `move_arguments!`) leave the rows into it as they were, for
+# the pass to rewrite before its `batch!` ends: the multiplexer moves block arguments
+# to itself before the edges go to it, normalization adds arguments to a latch whose
+# edges it then rewrites once each.
 
 # Exchange the values that slots `ka` of target `a` and slots `kb` of target `b` bind:
 # the value of slot `ka[i]` becomes that of slot `kb[i]` and the other way round. No
@@ -897,8 +897,8 @@ end
 # types and moves existing values (with their ids, and what layers keep about them)
 # into them; the placeholders go with what they are moved to.
 function swap_bindings!(ir::IR, a::Target, ka, b::Target, kb)
-    length(ka) == length(kb) && allunique(ka) && allunique(kb) ||
-        error("the slots exchanged must be distinct and as many on both sides")
+    a != b && length(ka) == length(kb) && allunique(ka) && allunique(kb) ||
+        error("the slots exchanged must be distinct, of two targets, and as many on both sides")
     va = Value[binding(ir, Slot(a, k)) for k in ka]
     vb = Value[binding(ir, Slot(b, k)) for k in kb]
     for i in eachindex(va)
@@ -918,6 +918,60 @@ function bind!(ir::IR, t::Target, k::Int, v::Value)
     ir.val_index[v.id] = Int32(k)
 end
 
+# Append a slot of type `T` to the signature of target `t` (an entry or a completion),
+# binding a new value, which is returned. Nothing feeds it yet: the caller makes the
+# transfers into `t` carry it.
+function add_slot!(ir::IR, t::Target, @nospecialize(T))
+    isentry(t) && return add_region_arg!(ir, Region(t.id), T)
+    op = Op(t.id)
+    base, n = ir.op_res[op.id], ir.op_nres[op.id]
+    if base + n != length(ir.results)       # not last in the pool: move them there
+        ir.op_res[op.id] = Int32(length(ir.results))
+        append!(ir.results, ir.results[base+1:base+n])
+    end
+    v = new_value!(ir, T, op.id, n + 1)
+    push!(ir.results, v)
+    ir.op_nres[op.id] += Int32(1)
+    return v
+end
+
+# Move the arguments of region `from` to the end of those of `to`, keeping their ids;
+# `from` is left without arguments. The transfers into `from` still carry them: the
+# caller sends those elsewhere.
+function move_arguments!(ir::IR, from::Region, to::Region)
+    from != to || error("cannot move the arguments of $from to itself")
+    args = ir.reg_args[to.id]
+    for v in ir.reg_args[from.id]
+        push!(args, v)
+        ir.val_def[v.id] = -to.id
+        ir.val_index[v.id] = Int32(length(args))
+    end
+    empty!(ir.reg_args[from.id])
+end
+
+# Append operand `o` to the own operands of `op` (before the arguments of its edges).
+function push_operand!(ir::IR, op::Op, o::Operand)
+    words = collect(all_operands(ir, op))
+    insert!(words, ir.op_nown[op.id] + 1, o)
+    set_words!(ir, op, words, edge_lens(ir, op))
+end
+
+# Remove `slots` from their targets' signatures with the operands that feed them on every
+# transfer, as `erase!(ir, Op[]; slots)` does, without asking whether something else
+# still uses the values they bind: the caller knows nothing does. `incoming`, if given,
+# must be every transfer into the targets as the IR is now.
+remove_slots!(ir::IR, slots, incoming = nothing) =
+    apply_removal!(ir, plan_removal(ir, slots, NO_OPS, incoming))
+const NO_OPS = Set{Op}()
+
+# A new block at the end of the blocks of `cfg`, with arguments of these types.
+function add_block!(ir::IR, cfg::Op, types = ())
+    r = new_region!(ir, cfg)
+    push!(ir.region_lists[ir.op_regions[cfg.id]], r)
+    foreach(T -> add_region_arg!(ir, r, T), types)
+    return r
+end
+
 # Send explicit edge `e`, with its arguments, to `t`, which takes as many. (A lift may
 # retarget an edge before it is where its target encloses it.)
 function retarget!(ir::IR, e::Edge, t::Target)
@@ -927,17 +981,32 @@ function retarget!(ir::IR, e::Edge, t::Target)
     ir.edge_target[edge_row(ir, e)] = t
 end
 
-# Move the operations of region `r` before its terminator to `b`, in order, keeping their
-# ids; `b` must not be inside one of them, nor after a terminator.
-function move_body!(ir::IR, r::Region, b::Builder)
-    dest, _, next = resolve(ir, b.pos)
-    dest != r && encloses(ir, r, dest) && error("cannot move the body of $r into itself")
-    next == 0 && terminator(ir, dest) !== nothing &&
-        error("nothing can follow the terminator of region $dest")
-    t = terminator(ir, r)
-    stop = t === nothing ? Int32(0) : t.id
-    cur = ir.reg_first[r.id]
-    while cur != stop
+# Move the operations of a region from `first` up to `stop` (`nothing`: to the end,
+# its terminator included) to `b`, in order, keeping their ids. `b` must not be next to
+# or inside one of them; a terminator moves only to the end of a region that has none.
+function move_ops!(ir::IR, first::Union{Op, Nothing}, stop::Union{Op, Nothing}, b::Builder)
+    last = stop === nothing ? Int32(0) : stop.id
+    (first === nothing || first.id == last) && return
+    src = ir.op_parent[first.id]
+    stop === nothing || ir.op_parent[stop.id] == src && order(ir, first) < order(ir, stop) ||
+        error("$stop does not follow $first in its region")
+    inrun(id) = in_run(ir, first.id, last, id)
+    # (a terminator is last in its region: in the run only if it runs to the end)
+    k = ir.op_kind[stop === nothing ? ir.reg_last[src.id] : first.id]
+    # `b` is not inside or next to the run: of the operations around it, only those in
+    # the run's region can be in the run
+    dest, _, _ = resolve(ir, b.pos)
+    (b.pos.tag == POS_BEFORE || b.pos.tag == POS_AFTER) && dest == src && inrun(b.pos.id) &&
+        error("cannot move operations next to themselves")
+    q = dest
+    while q != ROOT && q != NO_REGION
+        o = ir.reg_owner[q.id]
+        q = ir.op_parent[o.id]
+        q == src && inrun(o.id) && error("cannot move $o into itself")
+    end
+    check_placement(ir, k, b.pos)
+    cur = first.id
+    while cur != last
         op = Op(cur)
         cur = ir.op_next[cur]
         unlink!(ir, op)
@@ -946,19 +1015,25 @@ function move_body!(ir::IR, r::Region, b::Builder)
     end
 end
 
-# Move terminator `t` to `b`, which is at the end of a region that has none yet.
-function move_terminator!(ir::IR, t::Op, b::Builder)
-    check_placement(ir, ir.op_kind[t.id], b.pos)
-    unlink!(ir, t)
-    link!(ir, t, b.pos)
-    advance!(b, t)
+# Whether operation `id` is one of those from `first` up to `last` (0: the end).
+function in_run(ir::IR, first::Int32, last::Int32, id::Int32)
+    while first != last
+        first == id && return true
+        first = ir.op_next[first]
+    end
+    return false
 end
 
-# For the bulk rewrites of whole passes (the lifts, loop expansion): make every operand
-# that names a key of `subst` name what it maps to instead, following chains (`a => b`,
-# `b => c`). One sweep of the operand words of every live operation; the use index, if
-# there is one, follows.
-function substitute_values!(ir::IR, subst::Dict{Value, Operand})
+# Move the operations of region `r` before its terminator to `b`.
+move_body!(ir::IR, r::Region, b::Builder) =
+    move_ops!(ir, first_op(ir, r), terminator(ir, r), b)
+
+# For the bulk rewrites of whole passes (the lifts, loop expansion, promotion): make every
+# operand that names a key of `subst` name what it maps to instead, following chains
+# (`a => b`, `b => c`). One sweep of the operand words of every live operation, or of
+# those nested in region `r`; the use index, if there is one, follows. What layers
+# derived about the operations stays: the operands they read are the same values.
+function substitute_values!(ir::IR, subst::Dict{Value, Operand}, r::Union{Nothing, Region} = nothing)
     isempty(subst) && return
     idx = ir.useindex
     idx === nothing || grow!(idx, ir)
@@ -970,8 +1045,7 @@ function substitute_values!(ir::IR, subst::Dict{Value, Operand})
         end
         return o
     end
-    for id in 1:nops(ir)
-        ir.op_kind[id] == NO_KIND && continue
+    function substitute_op!(id::Int32)
         base = ir.op_opnd[id]
         for i in 1:ir.op_nopnd[id]
             p = Int32(base + i)
@@ -980,7 +1054,14 @@ function substitute_values!(ir::IR, subst::Dict{Value, Operand})
             indexed = idx !== nothing && idx.owner[p] != 0
             indexed && unlink_word!(idx, ir, p)
             ir.operands[p] = resolve_operand(o)
-            indexed && link_word!(idx, ir, p, Int32(id))
+            indexed && link_word!(idx, ir, p, id)
         end
+    end
+    if r === nothing
+        for id in Int32(1):Int32(nops(ir))
+            ir.op_kind[id] == NO_KIND || substitute_op!(id)
+        end
+    else
+        walk(op -> substitute_op!(op.id), ir, r)
     end
 end

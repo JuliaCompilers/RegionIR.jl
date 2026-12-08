@@ -128,7 +128,7 @@ function rematerialize!(info::JuliaInfo, b::Builder, v::Value)
             continue
         end
         os[i] = Operand(x)
-        ir.operands[ir.op_opnd[d] + i] = os[i]
+        write_word!(ir, Use(def, i), os[i])
     end
     return value!(b, K_JL_GC_PRESERVE_BEGIN, os...; type = type(ir, v),
                   flags = ir.op_flags[d], loc = ir.op_loc[d])

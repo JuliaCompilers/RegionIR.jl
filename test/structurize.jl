@@ -312,6 +312,60 @@ end
     @test oc(true) == rt_lower(code)(true) && oc(false) == rt_lower(code)(false)
 end
 
+function kept_index_sum(xs::Vector{Int}, n::Int)
+    s = 0
+    for x in xs
+        try
+            s += div(x, n)
+        catch
+            s -= 1
+        end
+        x > 100 && break
+    end
+    return s
+end
+function kept_index_max(xs::Vector{Int}, n::Int)
+    m = 0
+    for x in xs
+        x > n && break
+        x > m && (m = x)
+    end
+    return m == 0 ? n : m
+end
+
+# A use index built before a lift is kept through it and the passes after it, and does not
+# change what they make.
+@testset "the lifts keep a use index" begin
+    for (f, profile, after!) in ((kept_index_max, :exits, RegionIR.form_ifelse!),
+                                 (kept_index_sum, :single_exit, RegionIR.expand_loops!))
+        code = only(Base.code_ircode(f, (Vector{Int}, Int)))[1]
+        cold, warm = IR(code), IR(code)
+        RegionIR.useindex!(warm)
+        for ir in (cold, warm)
+            RegionIR.lift!(ir; profile)
+            after!(ir)
+        end
+        @test sprint(show, MIME"text/plain"(), cold) == sprint(show, MIME"text/plain"(), warm)
+        @test (RegionIR.nops(cold), RegionIR.nvalues(cold), RegionIR.nregions(cold)) ==
+              (RegionIR.nops(warm), RegionIR.nvalues(warm), RegionIR.nregions(warm))
+        @test !RegionIR.has_useindex(cold) && RegionIR.has_useindex(warm)
+        @test isempty(RegionIR.check_useindex(warm))
+    end
+    # what follows a `cfg` that does not complete goes before the handlers it names are
+    # renamed for their `try`s
+    ir = IR(only(Base.code_ircode(kept_index_sum, (Vector{Int}, Int)))[1])
+    cfg = first(ops(ir, ROOT))
+    enter = only(op for r in regions(ir, cfg) for op in ops(ir, r)
+                 if kind(ir, op) == RegionIR.K_JL_ENTER)
+    insert!(ir, RegionIR.before(RegionIR.terminator(ir, ROOT)), RegionIR.K_TEST_REF, RegionIR.Token(enter))
+    RegionIR.useindex!(ir)
+    RegionIR.batch!(ir) do
+        RegionIR.prepare_handlers!(ir, cfg)
+        RegionIR.lift_single!(ir, cfg)
+    end
+    @test RegionIR.has_useindex(ir) && isempty(RegionIR.check_useindex(ir))
+end
+
 # A cycle with two entries inside a loop with one: the outer cycle is reducible, the
 # inner is not.
 @testset "irreducible inside a loop" begin

@@ -70,7 +70,6 @@ src/julia/exceptions.jl). Throws a `LiftError` for what that form cannot express
 function prepare_handlers!(ir::IR, cfg::Op)
     check_handlers(ir, cfg)
     phics, upsilons, named = phics_and_upsilons(ir, cfg)
-    drop_useindex!(ir)
     hoist_pops_over_leaves!(ir, cfg)
     phics_to_cells!(ir, cfg, phics, upsilons, named)
 end
@@ -110,27 +109,22 @@ function phics_to_cells!(ir::IR, cfg::Op, phics, upsilons, named)
         # the phic's value is read from the cell, keeping its id
         # (a cell's accesses claim nothing: the phic's and upsilons' flags say what
         # Julia's optimizer may do with them, which is not what holds for a cell)
-        g = new_op!(ir, K_CELL_GET, Any[cells[p]], NO_EDGES, Any[T], (;), 0,
-                    ir.op_loc[p.id], nothing)
-        link!(ir, g, before(p))
-        adopt_results!(ir, g, [v])
+        g = emit!(Builder(ir, before(p); loc = ir.op_loc[p.id]), K_CELL_GET, Any[cells[p]],
+                  Any[T])
+        swap_bindings!(ir, completion(p), (1,), completion(g), (1,))
         info.unused[g] = info.unused[p]
-        ir.op_nres[p.id] = 0
-        unlink!(ir, p)
-        kill!(ir, p)
+        discard!(ir, p)
     end
     for u in upsilons
         v = only(results(ir, u))
         p = get(named, u, nothing)
         if p !== nothing
-            s = new_op!(ir, K_CELL_SET, Any[cells[p], operands(ir, u)...], NO_EDGES,
-                        NO_ANYS, (;), 0, ir.op_loc[u.id], nothing)
-            link!(ir, s, before(u))
+            s = emit!(Builder(ir, before(u); loc = ir.op_loc[u.id]), K_CELL_SET,
+                      Any[cells[p], operands(ir, u)...])
             info.stmt_type[s] = value_type_of(info, ir, v)
         end
         # an upsilon no phic names stores what nothing reads
-        unlink!(ir, u)
-        kill!(ir, u)
+        discard!(ir, u)
     end
 end
 
@@ -189,13 +183,12 @@ function hoist_pops_over_leaves!(ir::IR, cfg::Op)
                 leave = prev_op(ir, terminator(ir, src))
                 for p in pops
                     if j == 1
-                        unlink!(ir, p)
-                        link!(ir, p, before(leave))
+                        move!(ir, p, before(leave))
                     else
-                        q = new_op!(ir, K_JL_POP_EXCEPTION, Any[only(operands(ir, p))],
-                                    NO_EDGES, Any[type(ir, v) for v in results(ir, p)], (;),
-                                    0, ir.op_loc[p.id], ir.op_flags[p.id])
-                        link!(ir, q, before(leave))
+                        q = emit!(Builder(ir, before(leave); loc = ir.op_loc[p.id]),
+                                  K_JL_POP_EXCEPTION, Any[only(operands(ir, p))],
+                                  Any[type(ir, v) for v in results(ir, p)];
+                                  flags = ir.op_flags[p.id])
                         info = julia_info(ir)
                         info.unused[q] = info.unused[p]
                         foreach((a, b) -> (info.lattice[b] = info.lattice[a]), results(ir, p), results(ir, q))

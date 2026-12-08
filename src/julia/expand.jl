@@ -49,7 +49,7 @@ const ARITH_FLAGS = UInt32((isdefined(CC, :IR_FLAGS_REMOVABLE) ? CC.IR_FLAGS_REM
 
 Replace every `scf.for` and `scf.while` in `ir` by the `core` control flow that does
 exactly the same (see the top of `src/julia/expand.jl`). Export to Julia IR
-([`IRCode`](@ref)) requires it. The use index is dropped. Refused for IR that has left
+([`IRCode`](@ref)) requires it. Refused for IR that has left
 Julia's semantics (see [`setlayer!`](@ref)).
 """
 function expand_loops!(ir::IR)
@@ -103,7 +103,6 @@ function expand!(ir::IR, loops::Vector{Op})
         counted_type(T) ||
             throw(ArgumentError("cannot expand $op: its induction variable's type $T is not a fixed-width integer"))
     end
-    drop_useindex!(ir)
     subst = Dict{Value, Operand}()
     batch!(ir) do
         # innermost first, while the operands of each are still its own
@@ -119,30 +118,17 @@ function jl_call!(b::Builder, @nospecialize(f), args...; type)
     return value!(b, K_JL_CALL, Literal(f), args...; type, flags = ARITH_FLAGS)
 end
 
-# Remove loop `op`, whose results and region arguments its replacement took over or that
-# were substituted; the rest of what it held goes with it.
-function retire!(ir::IR, op::Op)
-    for v in results(ir, op)
-        ir.val_def[v.id] == op.id && (ir.val_def[v.id] = 0)
-    end
-    ir.op_nres[op.id] = 0
-    for r in regions(ir, op)
-        filter!(v -> ir.val_def[v.id] == -r.id, ir.reg_args[r.id])
-    end
-    unlink!(ir, op)
-    kill!(ir, op)
-end
-
 function expand_while!(ir::IR, wh::Op, subst::Dict{Value, Operand})
     test_r, after = regions(ir, wh)
     loc = ir.op_loc[wh.id]
     b = Builder(ir, before(wh); loc)
     args = collect(arguments(ir, test_r))
+    nres = length(results(ir, wh))
     lp = add!(b, K_LOOP, operands(ir, wh)...; types = Any[type(ir, v) for v in results(ir, wh)],
               regions = 1, region_args = (Any[type(ir, v) for v in args],))
-    adopt_results!(ir, lp, collect(results(ir, wh)))
+    swap_bindings!(ir, completion(wh), 1:nres, completion(lp), 1:nres)
     body = only(regions(ir, lp))
-    adopt_arguments!(ir, body, args)
+    swap_bindings!(ir, entry(test_r), eachindex(args), entry(body), eachindex(args))
     bb = Builder(ir, at_end(body); loc)
     move_body!(ir, test_r, bb)
     cond = terminator(ir, test_r)
@@ -162,13 +148,13 @@ function expand_while!(ir::IR, wh::Op, subst::Dict{Value, Operand})
         blk = add!(bb, K_BLOCK; types = Any[type(ir, bargs[k]) for k in kept], regions = 1,
                    loc = cloc)
         add!(Builder(ir, at_end(only(regions(ir, blk)))), K_YIELD, payload[kept]...; loc = cloc)
-        adopt_results!(ir, blk, bargs[kept])
+        swap_bindings!(ir, entry(after), kept, completion(blk), eachindex(kept))
     end
     move_body!(ir, after, bb)
     y = terminator(ir, after)
     add!(bb, K_CONTINUE; edges = ((entry(body), collect(operands(ir, y))),),
          loc = ir.op_loc[y.id])
-    retire!(ir, wh)
+    discard!(ir, wh)
 end
 
 function expand_for!(ir::IR, fo::Op)
@@ -191,7 +177,7 @@ function expand_for!(ir::IR, fo::Op)
         lp = add!(b, K_LOOP, lower, init...; types, regions = 1,
                   region_args = (Any[type(ir, v) for v in args],))
         lbody = only(regions(ir, lp))
-        adopt_arguments!(ir, lbody, args)
+        swap_bindings!(ir, entry(body), eachindex(args), entry(lbody), eachindex(args))
         bb = Builder(ir, at_end(lbody); loc)
         # the tests are the loop's (its location), the increment is the yield's
         function exit_if!(c, on_true, vals)
@@ -220,10 +206,10 @@ function expand_for!(ir::IR, fo::Op)
         eb = Builder(ir, at_end(else_r); loc)
         lp = counted_loop!(eb, restypes, false)
         add!(eb, K_YIELD, results(ir, lp)...)
-        adopt_results!(ir, iff, collect(results(ir, fo)))
+        swap_bindings!(ir, completion(fo), eachindex(restypes), completion(iff), eachindex(restypes))
     else
         lp = counted_loop!(b, restypes, true)
-        adopt_results!(ir, lp, collect(results(ir, fo)))
+        swap_bindings!(ir, completion(fo), eachindex(restypes), completion(lp), eachindex(restypes))
     end
-    retire!(ir, fo)
+    discard!(ir, fo)
 end

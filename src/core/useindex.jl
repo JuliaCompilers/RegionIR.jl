@@ -87,7 +87,7 @@ function useindex!(ir::IR)
     idx = UseIndex()
     ir.useindex = idx
     grow!(idx, ir)
-    # every live operation, linked or not (a lift detaches what it rebuilds)
+    # every live operation, linked or not
     for id in Int32(1):Int32(nops(ir))
         ir.op_kind[id] == NO_KIND && continue
         base = ir.op_opnd[id]

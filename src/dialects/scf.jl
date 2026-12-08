@@ -165,21 +165,6 @@ function slot_operand(ir::IR, @nospecialize(x))
     return o
 end
 
-function set_own_operands!(ir::IR, op::Op, own::Vector{Operand})
-    words = collect(all_operands(ir, op))
-    set_words!(ir, op, [own; words[ir.op_nown[op.id]+1:end]], edge_lens(ir, op))
-end
-
-function push_result!(ir::IR, op::Op, @nospecialize(T))
-    old = collect(results(ir, op))
-    ir.op_res[op.id] = Int32(length(ir.results))
-    append!(ir.results, old)
-    v = new_value!(ir, T, op.id, length(old) + 1)
-    push!(ir.results, v)
-    ir.op_nres[op.id] += Int32(1)
-    return v
-end
-
 function check_loop(ir::IR, op::Op, k::Kind)
     checkop(ir, op)
     ir.op_kind[op.id] == k || edit_error("$op is a $(ir.op_kind[op.id]), not a $k")
@@ -200,10 +185,10 @@ function add_carry!(ir::IR, fo::Op, @nospecialize(T); init, next = nothing)
     y === nothing && edit_error("the body of $fo has no terminator")
     o = slot_operand(ir, init)
     n = next === nothing ? nothing : slot_operand(ir, next)
-    arg = add_region_arg!(ir, body, T)
-    res = push_result!(ir, fo, T)
-    set_own_operands!(ir, fo, [collect(operands(ir, fo)); o])
-    set_own_operands!(ir, y, [collect(operands(ir, y)); something(n, Operand(arg))])
+    arg = add_slot!(ir, entry(body), T)
+    res = add_slot!(ir, completion(fo), T)
+    push_operand!(ir, fo, o)
+    push_operand!(ir, y, something(n, Operand(arg)))
     edited!(ir)
     return arg, res
 end
@@ -236,9 +221,9 @@ function add_payload!(ir::IR, wh::Op, @nospecialize(T); value)
     c = terminator(ir, before_r)
     c === nothing && edit_error("the before region of $wh has no terminator")
     o = slot_operand(ir, value)
-    arg = add_region_arg!(ir, after_r, T)
-    res = push_result!(ir, wh, T)
-    set_own_operands!(ir, c, [collect(operands(ir, c)); o])
+    arg = add_slot!(ir, entry(after_r), T)
+    res = add_slot!(ir, completion(wh), T)
+    push_operand!(ir, c, o)
     edited!(ir)
     return arg, res
 end

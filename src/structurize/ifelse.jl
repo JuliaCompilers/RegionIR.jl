@@ -78,8 +78,7 @@ Returns the number of `break`s replaced by `yield`s; 0 means `ir` is unchanged. 
 the `:exits` profile, which it keeps; IR in `:single_exit` form has no `break` it could
 replace. A function holding an operation whose placement rules it does not know (a kind
 with a `check`, a region owner other than `if`, `block` and `loop`, a terminator other
-than `yield`, `break`, `continue`, `return` and `unreachable`) is left as it is. The use
-index is dropped if anything changed.
+than `yield`, `break`, `continue`, `return` and `unreachable`) is left as it is.
 """
 function form_ifelse!(ir::IR)
     blocks = Op[]
@@ -98,7 +97,7 @@ function form_ifelse!(ir::IR)
         end
     end
     (foreign || isempty(breaks)) && return 0
-    F = IfElse(ir, breaks, token_named(ir), Dict{Op, Region}(), 0, false)
+    F = IfElse(ir, breaks, token_targets(ir), Dict{Op, Region}(), 0)
     batch!(ir) do
         # innermost first: a block comes after everything it encloses in preorder
         for blk in Iterators.reverse(blocks)
@@ -109,20 +108,6 @@ function form_ifelse!(ir::IR)
     return F.converted
 end
 
-# The operations that a token operand names.
-function token_named(ir::IR)
-    named = Set{Op}()
-    for id in 1:nops(ir)
-        ir.op_kind[id] == NO_KIND && continue
-        base = ir.op_opnd[id]
-        for i in 1:ir.op_nopnd[id]
-            o = ir.operands[base + i]
-            istoken(o) && push!(named, token(o))
-        end
-    end
-    return named
-end
-
 mutable struct IfElse
     ir::IR
     breaks::Dict{Op, Vector{Op}}
@@ -130,14 +115,6 @@ mutable struct IfElse
     open::Dict{Op, Region}          # the open arm of each `if` seen, `NO_REGION` if no guard
                                     # (an `if` this pass rewrites is looked at again)
     converted::Int
-    changed::Bool
-end
-
-function begin_change!(F::IfElse)
-    F.changed && return
-    ir = F.ir
-    drop_useindex!(ir)
-    F.changed = true
 end
 
 # The open arm of `op` if it is a guard, else `NO_REGION`.
@@ -217,7 +194,6 @@ function form_region!(F::IfElse, r::Region, x::Op, bs::Vector{Op},
     while cur !== nothing
         prev = prev_op(ir, cur)
         if cur in guards
-            begin_change!(F)
             inner = rewrite_guard!(F, r, x, cur)
             mine = Op[]
             for (b, ok) in get(under, cur, Pair{Op, Bool}[])
@@ -252,31 +228,17 @@ function rewrite_guard!(F::IfElse, r::Region, x::Op, g::Op)
     ir = F.ir
     open = open_arm(F, g)
     other = the_other(ir, g, open)
-    base = Int32(length(ir.results))
-    for (k, v) in enumerate(results(ir, x))
-        push!(ir.results, new_value!(ir, ir.val_type[v.id], g.id, k))
-    end
-    ir.op_res[g.id] = base
-    ir.op_nres[g.id] = length(ir.results) - base
+    foreach(v -> add_slot!(ir, completion(g), type(ir, v)), results(ir, x))
     delete!(F.open, g)
-    y = Op(ir.reg_first[other.id])
-    unlink!(ir, y)
-    kill!(ir, y)
-    cur = next_op(ir, g)
-    while cur !== nothing
-        nx = next_op(ir, cur)
-        unlink!(ir, cur)
-        link!(ir, cur, at_end(other))
-        cur = nx
-    end
+    discard!(ir, Op(ir.reg_first[other.id]))
+    move_ops!(ir, next_op(ir, g), nothing, Builder(ir, at_end(other)))
     emit!(Builder(ir, at_end(r)), K_YIELD, Any[v for v in results(ir, g)];
           loc = ir.op_loc[g.id])
     return open
 end
 
 function retarget!(F::IfElse, b::Op, to::Op)
-    ir = F.ir
-    ir.edge_target[edge_row(ir, Edge(b, 1))] = completion(to)
+    retarget!(F.ir, Edge(b, 1), completion(to))
     push!(get!(Vector{Op}, F.breaks, to), b)
 end
 
@@ -286,8 +248,7 @@ function to_yield!(F::IfElse, b::Op)
     args = Any[o for o in arguments(ir, Edge(b, 1))]
     r = ir.op_parent[b.id]
     loc, flags = ir.op_loc[b.id], ir.op_flags[b.id]
-    unlink!(ir, b)
-    kill!(ir, b)
+    discard!(ir, b)
     emit!(Builder(ir, at_end(r)), K_YIELD, args; loc, flags)
     F.converted += 1
 end
@@ -297,18 +258,9 @@ end
 function dissolve!(F::IfElse, blk::Op, outer::Op)
     ir = F.ir
     r = only(regions(ir, blk))
-    y = terminator(ir, r)
-    adopt_results!(ir, outer, collect(results(ir, blk)))
-    ir.op_nres[blk.id] = 0
-    unlink!(ir, y)
-    kill!(ir, y)
-    cur = ir.reg_first[r.id]
-    while cur != 0
-        op = Op(cur)
-        cur = ir.op_next[cur]
-        unlink!(ir, op)
-        link!(ir, op, before(blk))
-    end
-    unlink!(ir, blk)
-    kill!(ir, blk)
+    n = length(results(ir, blk))
+    swap_bindings!(ir, completion(blk), 1:n, completion(outer), 1:n)
+    discard!(ir, terminator(ir, r))
+    move_ops!(ir, first_op(ir, r), nothing, Builder(ir, before(blk)))
+    discard!(ir, blk)
 end

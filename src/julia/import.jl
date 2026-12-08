@@ -214,12 +214,8 @@ function IR(code::CC.IRCode)
     for blk in rpo
         import_block!(st, blk, rs[region_of[blk]], rs, region_of, phis[blk], live_stmt, phics)
     end
-    for (op, ids) in phics
-        base = ir.op_opnd[op.id]
-        for (k, id) in enumerate(ids)
-            ups = st.ssa[id]
-            ir.operands[base + k] = Operand(TAG_TOKEN, def(ir, ups).op.id)
-        end
+    for (op, ids) in phics, (k, id) in enumerate(ids)
+        write_word!(ir, Use(op, k), Operand(TAG_TOKEN, def(ir, st.ssa[id]).op.id))
     end
     # the statement numbers are those of the compacted copy, which the caller does not have
     compacted && (info.origins = nothing)
@@ -378,8 +374,7 @@ function import_block!(st::Importer, blk::Int, r::Region, rs, region_of, phis, l
         res = only(results(ir, op))
         st.ssa[term] = res
         for (k, j) in selfrefs
-            row = ir.op_edges[op.id] + k
-            ir.operands[ir.op_opnd[op.id] + ir.edge_off[row] + j] = Operand(res)
+            write_word!(ir, Use(op, edge_slots(ir, Edge(op, k))[j]), Operand(res))
         end
         op
     end

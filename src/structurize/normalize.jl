@@ -168,7 +168,6 @@ function block_words(ir::IR, r::Region)
 end
 
 word(ir::IR, op::Op, i::Int) = ir.operands[ir.op_opnd[op.id] + i]
-setword!(ir::IR, op::Op, i::Int, o::Operand) = (ir.operands[ir.op_opnd[op.id] + i] = o)
 
 # Reduce form (the latch half of MLIR's `transformToReduceLoop`): every value defined in
 # the loop `body` and used outside it becomes an argument of `latch`, and the uses
@@ -216,7 +215,7 @@ function reduce_loop!(ir::IR, g0::BlockGraph, body::Set{Int}, latch::Region,
     newargs = [Any[unpack(ir, o) for o in arguments(ir, e)] for (_, e) in into]
     newarg = Dict{Value, Value}()
     for v in escaping
-        newarg[v] = add_region_arg!(ir, latch, type(ir, v))
+        newarg[v] = add_slot!(ir, entry(latch), type(ir, v))
         for ((src, e), args) in zip(into, newargs)
             t = get(exit_targets, e, 0)
             feed = t != 0 && dominates(g, defs[v], src) && !isdisjoint(reach[t], used_at[v])
@@ -224,13 +223,14 @@ function reduce_loop!(ir::IR, g0::BlockGraph, body::Set{Int}, latch::Region,
         end
     end
     for ((_, e), args) in zip(into, newargs)
-        set_edge!(ir, e, entry(latch), args)
+        redirect!(ir, e, entry(latch), args)
     end
     for b in 1:length(g.blocks)
         b in loop && continue
         for (op, i) in block_words(ir, g.blocks[b])
             o = word(ir, op, i)
-            isvalue(o) && haskey(newarg, value(o)) && setword!(ir, op, i, Operand(newarg[value(o)]))
+            isvalue(o) && haskey(newarg, value(o)) &&
+                write_word!(ir, Use(op, i), Operand(newarg[value(o)]))
         end
     end
 end
@@ -284,7 +284,7 @@ function localize_uncarriable!(ir::IR, cfg::Op)
                 isvalue(o) && value(o) == v || continue
                 b = Builder(ir, before(op); loc = ir.op_loc[op.id])
                 w = rematerialize!(ir.ext, b, v)
-                w === nothing || setword!(ir, op, i, Operand(w))
+                w === nothing || write_word!(ir, Use(op, i), Operand(w))
             end
         end
     end
@@ -388,24 +388,16 @@ function drop_absent_args!(ir::IR, cfg::Op)
         o = word(ir, op, i)
         isvalue(o) && push!(used, value(o))
     end
+    dead = Slot[]
     for (b, r) in enumerate(g.blocks)
-        args = collect(arguments(ir, r))
+        args = arguments(ir, r)
         isempty(args) && continue
         into = Edge[e for p in unique(g.preds[b]) for e in edges_between(g, p, b)]
-        inputs = [collect(arguments(ir, e)) for e in into]
-        b == 1 && push!(inputs, collect(operands(ir, cfg)))
-        keep = [k for k in eachindex(args) if args[k] in used || any(xs -> !isabsent(xs[k]), inputs)]
-        length(keep) == length(args) && continue
-        for e in into
-            set_edge!(ir, e, entry(r), Any[unpack(ir, o) for o in arguments(ir, e)][keep])
-        end
-        b == 1 && set_words!(ir, cfg, collect(operands(ir, cfg))[keep], Int[])
-        for k in setdiff(eachindex(args), keep)
-            ir.val_def[args[k].id] = 0
-        end
-        ir.reg_args[r.id] = args[keep]
-        for (k, v) in enumerate(ir.reg_args[r.id])
-            ir.val_index[v.id] = k
+        inputs = [arguments(ir, e) for e in into]
+        b == 1 && push!(inputs, operands(ir, cfg))
+        for k in eachindex(args)
+            args[k] in used || any(xs -> !isabsent(xs[k]), inputs) || push!(dead, Slot(entry(r), k))
         end
     end
+    remove_slots!(ir, dead)
 end

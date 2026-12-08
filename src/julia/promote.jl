@@ -57,8 +57,7 @@ end
 
 Promote the `core.loop`s of single-exit IR to `scf.while` and `scf.for` where they are
 proved to do the same (see the top of `src/julia/promote.jl`), innermost first, and
-return how many became each. A loop that is not proved stays as it is. The use index is
-dropped.
+return how many became each. A loop that is not proved stays as it is.
 """
 function promote_loops!(ir::IR)
     loops = Op[]
@@ -66,7 +65,6 @@ function promote_loops!(ir::IR)
     isempty(loops) && return (; whiles = 0, fors = 0)
     # the rewrites erase some of the operations in a loop, which nothing may name
     named = token_targets(ir)
-    drop_useindex!(ir)
     return batch!(ir) do
         whiles = fors = 0
         for lp in Iterators.reverse(loops)      # preorder reversed: inner loops first
@@ -261,35 +259,6 @@ function reads_any(ir::IR, r::Region, vals, skip = ())
         end
     end
     return found
-end
-
-# Replace operands in every operation of region `r`, nested ones included.
-function substitute_in!(ir::IR, r::Region, subst::Dict{Value, Operand})
-    isempty(subst) && return
-    walk(ir, r) do op
-        base = ir.op_opnd[op.id]
-        for i in 1:ir.op_nopnd[op.id]
-            o = ir.operands[base + i]
-            isvalue(o) && haskey(subst, value(o)) && (ir.operands[base + i] = subst[value(o)])
-        end
-    end
-end
-
-# Erase `op` (and what it owns), which nothing reads any more.
-function drop!(ir::IR, op::Op)
-    unlink!(ir, op)
-    kill!(ir, op)
-end
-
-# Give `op` the existing values `vals[k]` as its results at positions `pos[k]`.
-function adopt_results_at!(ir::IR, op::Op, pos, vals)
-    base = ir.op_res[op.id]
-    for (k, v) in zip(pos, vals)
-        ir.val_def[ir.results[base + k].id] = 0
-        ir.results[base + k] = v
-        ir.val_def[v.id] = op.id
-        ir.val_index[v.id] = k
-    end
 end
 
 # The end of loop `lp`'s body when it is `if %c {...; continue} {...; break}; unreachable`
@@ -527,7 +496,7 @@ function for_from_loop!(ir::IR, lp::Op)
 
     # rewrite
     loc = ir.op_loc[lp.id]
-    hoist === nothing || (unlink!(ir, hoist); link!(ir, hoist, before(lp)))
+    hoist === nothing || move!(ir, hoist, before(lp))
     b = Builder(ir, before(lp); loc)
     types = Any[type(ir, args[j]) for j in carried]
     # the loop is where the exit test was, its yield where the increment was: expansion
@@ -536,32 +505,26 @@ function for_from_loop!(ir::IR, lp::Op)
               region_args = (Any[T; types],), attributes = (; inclusive = true),
               loc = ir.op_loc[c.id])
     fbody = only(regions(ir, fo))
-    adopt_arguments!(ir, fbody, [iv; args[carried]])
+    swap_bindings!(ir, entry(body), [k; carried], entry(fbody), 1:length(carried)+1)
     for (j, r) in adopted
-        adopt_results_at!(ir, fo, (j,), (r,))
+        swap_bindings!(ir, completion(lp), (def(ir, r).k,), completion(fo), (j,))
     end
     fb = Builder(ir, at_end(fbody); loc)
     # the body: what precedes the exit test, then the next arm, then the yield
-    stop = g
-    cur = first_op(ir, body)
-    while cur != stop
-        op = cur
-        cur = next_op(ir, op)
-        unlink!(ir, op)
-        link!(ir, op, fb.pos)
-        advance!(fb, op)
-    end
+    move_ops!(ir, first_op(ir, body), g, fb)
     move_body!(ir, else_r, fb)
     add!(fb, K_YIELD, cont[carried]...; loc = ir.op_loc[inc.id])
     shadow_subst = Dict{Value, Operand}(args[j] => Operand(iv) for j in shadows)
-    substitute_in!(ir, fbody, shadow_subst)
+    # (here and below, what a value is replaced by is never replaced itself: an outer
+    # value, the upper bound, or a result or argument that stays)
+    substitute_values!(ir, shadow_subst, fbody)
     # the increment and the equality, if nothing reads them now
-    reads_any(ir, fbody, results(ir, inc)) || drop!(ir, inc)
-    retire!(ir, lp)
+    reads_any(ir, fbody, results(ir, inc)) || discard!(ir, inc)
+    discard!(ir, lp)
     if !reads_any(ir, fbody, results(ir, c), (c,)) && ir.op_parent[c.id] == fbody
-        drop!(ir, c)
+        discard!(ir, c)
     end
-    substitute_in!(ir, ir.op_parent[fo.id], subst)
+    substitute_values!(ir, subst, ir.op_parent[fo.id])
     return true
 end
 
@@ -608,25 +571,19 @@ function while_from_loop!(ir::IR, lp::Op)
     wh = add!(b, K_SCF_WHILE, init...; types = ptypes, regions = 2,
               region_args = (Any[type(ir, a) for a in args], ptypes))
     before_r, after_r = regions(ir, wh)
-    adopt_arguments!(ir, before_r, args)
-    adopt_results_at!(ir, wh, pos, lres)
+    swap_bindings!(ir, entry(body), eachindex(args), entry(before_r), eachindex(args))
+    swap_bindings!(ir, completion(lp), eachindex(lres), completion(wh), pos)
     bb = Builder(ir, at_end(before_r); loc)
-    cur = first_op(ir, body)
-    while cur != disp
-        op = cur
-        cur = next_op(ir, op)
-        unlink!(ir, op)
-        link!(ir, op, bb.pos)
-        advance!(bb, op)
-    end
+    move_ops!(ir, first_op(ir, body), disp, bb)
     add!(bb, K_SCF_CONDITION, operands(ir, disp)[1], payload...; loc = ir.op_loc[disp.id])
     ab = Builder(ir, at_end(after_r); loc)
     move_body!(ir, stay, ab)
     t = terminator(ir, stay)
     add!(ab, K_YIELD, edge_args(ir, t)...; loc = ir.op_loc[t.id])
     bargs = collect(arguments(ir, after_r))
-    substitute_in!(ir, after_r, Dict{Value, Operand}(a => Operand(x) for (a, x) in zip(args, bargs)))
-    retire!(ir, lp)
+    substitute_values!(ir, Dict{Value, Operand}(a => Operand(x) for (a, x) in zip(args, bargs)),
+                       after_r)
+    discard!(ir, lp)
     return wh
 end
 
@@ -795,9 +752,7 @@ function for_from_while!(ir::IR, wh::Op)
 
     # rewrite
     for op in collect(ops(ir, before_r))
-        op in hoist || continue
-        unlink!(ir, op)
-        link!(ir, op, before(wh))
+        op in hoist && move!(ir, op, before(wh))
     end
     loc = ir.op_loc[wh.id]
     b = Builder(ir, before(wh); loc)
@@ -807,22 +762,21 @@ function for_from_while!(ir::IR, wh::Op)
               types, regions = 1, region_args = (Any[T; types],), attributes = (; inclusive = le),
               loc = ir.op_loc[cmp.id])
     for (s, r) in adopted
-        adopt_results_at!(ir, fo, (s,), (r,))
+        swap_bindings!(ir, completion(wh), (def(ir, r).k,), completion(fo), (s,))
     end
     fbody = only(regions(ir, fo))
-    fargs = collect(arguments(ir, fbody))
-    fargs[1] = B[q]
+    from, to = [q], [1]
     for (s, i) in enumerate(carried)
-        haskey(bargs, i) && (fargs[s + 1] = bargs[i])
+        haskey(bargs, i) && (push!(from, findfirst(==(bargs[i]), B)); push!(to, s + 1))
     end
-    adopt_arguments!(ir, fbody, fargs)
+    swap_bindings!(ir, entry(after_r), from, entry(fbody), to)
     fb = Builder(ir, at_end(fbody); loc)
     move_body!(ir, after_r, fb)
     add!(fb, K_YIELD, Y[carried]..., (ivc ? (Operand(result(ir, inc)),) : ())...;
          loc = ir.op_loc[inc.id])
-    substitute_in!(ir, fbody, bsubst)
-    reads_any(ir, fbody, results(ir, inc)) || drop!(ir, inc)
-    retire!(ir, wh)
-    substitute_in!(ir, parent, subst)
+    substitute_values!(ir, bsubst, fbody)
+    reads_any(ir, fbody, results(ir, inc)) || discard!(ir, inc)
+    discard!(ir, wh)
+    substitute_values!(ir, subst, parent)
     return true
 end
