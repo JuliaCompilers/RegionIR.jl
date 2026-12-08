@@ -18,7 +18,7 @@
 # (`exceptions.jl`); the rounds then treat a loop around a try as holding all of it, and
 # an edge out of a protected body as a `break` to its try rather than a continuation.
 # Afterwards, block arguments that every incoming edge leaves absent and nothing uses
-# are dropped (a multiplexer leaves them).
+# are dropped (an imported phi that no edge gives a value).
 
 # The edges from block `src` to block `dst`.
 edges_between(g::BlockGraph, src::Int, dst::Int) =
@@ -85,11 +85,11 @@ end
 
 # A multiplexer for the edges `es`, absorbing nothing, and its dispatch.
 function single_entry_mux!(ir::IR, cfg::Op, es::Vector{Edge})
-    m = create_mux!(ir, cfg, [entry_region(target(ir, e)) for e in es])
+    m = create_mux!(ir, cfg, [entry_region(target(ir, e)) for e in es], es)
     for e in es
         redirect_edge!(ir, m, e)
     end
-    dispatch!(ir, m; live = live_positions(ir, es))
+    dispatch!(ir, m)
     return m
 end
 
@@ -119,24 +119,23 @@ function single_exiting_latch!(ir::IR, g::BlockGraph, h::Int, back::Vector{Edge}
         t = entry_region(target(ir, e))
         t in targets || push!(targets, t)
     end
-    m = create_mux!(ir, cfg, targets; extra_types = (Int,))
+    m = create_mux!(ir, cfg, targets, [back; exits]; extra_types = (Int,))
     for e in back
         redirect_edge!(ir, m, e; extra = (Literal(1),))
     end
     for e in exits
         redirect_edge!(ir, m, e; extra = (Literal(0),))
     end
-    live = live_positions(ir, [back; exits])
     b = Builder(ir, at_end(m.block))
     repeat = arguments(ir, m.block)[only(m.extra)]
     c = discriminator_test!(ir.ext, b, repeat, 1)
     exitblk = add_block!(ir, cfg)
-    add!(b, K_CONDBR, c; edges = ((entry(g.blocks[h]), slice(ir, m, g.blocks[h], live)),
+    add!(b, K_CONDBR, c; edges = ((entry(g.blocks[h]), slice(ir, m, g.blocks[h])),
                                   (entry(exitblk), ())))
     if length(targets) == 1
         unreachable!(Builder(ir, at_end(exitblk)))      # an infinite loop
     else
-        dispatch!(ir, m; excluded = (g.blocks[h],), live, from = exitblk)
+        dispatch!(ir, m; excluded = (g.blocks[h],), from = exitblk)
     end
     return m.block
 end

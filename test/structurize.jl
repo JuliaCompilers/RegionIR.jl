@@ -343,6 +343,7 @@ end
         RegionIR.useindex!(warm)
         for ir in (cold, warm)
             RegionIR.lift!(ir; profile)
+            @test packed(ir) && RegionIR.has_useindex(ir) == (ir === warm)
             after!(ir)
         end
         @test sprint(show, MIME"text/plain"(), cold) == sprint(show, MIME"text/plain"(), warm)

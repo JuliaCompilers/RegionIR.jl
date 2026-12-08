@@ -130,23 +130,29 @@ end
 
 ## operand words
 
+# Room for `m` entries in place of the range of `n` entries after index `base` of
+# `pool`: the range itself if it is long enough or last in the pool (which then grows),
+# otherwise a fresh range at the end, leaving the old one unused. Returns the base of
+# the range.
+function reserve!(pool::Vector, base::Int32, n::Int32, m::Integer)
+    m <= n && return base
+    if base + n == length(pool)
+        resize!(pool, base + m)
+        return base
+    end
+    new = Int32(length(pool))
+    resize!(pool, new + m)
+    return new
+end
+
 # Replace `op`'s operand words: `words` holds its own operands followed by each edge's
-# arguments, `lens` the number of arguments of each explicit edge. The words are written
-# in place when they fit, and otherwise to a fresh range at the end of the pool; the old
-# range is left unused.
+# arguments, `lens` the number of arguments of each explicit edge.
 function set_words!(ir::IR, op::Op, words::Vector{Operand}, lens::Vector{Int})
     length(lens) == ir.op_nedges[op.id] || error("edge count cannot change")
     unindex_op!(ir, op)
     n = length(words)
-    if n > ir.op_nopnd[op.id]
-        ir.op_opnd[op.id] = Int32(length(ir.operands))
-        append!(ir.operands, words)
-    else
-        base = ir.op_opnd[op.id]
-        for (k, w) in enumerate(words)
-            ir.operands[base + k] = w
-        end
-    end
+    base = ir.op_opnd[op.id] = reserve!(ir.operands, ir.op_opnd[op.id], ir.op_nopnd[op.id], n)
+    copyto!(ir.operands, base + 1, words, 1, n)
     ir.op_nopnd[op.id] = Int32(n)
     off = n - sum(lens; init = 0)
     ir.op_nown[op.id] = Int32(off)
@@ -386,9 +392,8 @@ struct Removal
     rows::Dict{Op, Vector{Int}}
 end
 
-# `incoming`, if given, is every transfer into the targets (which a lift that has just
-# built them knows); otherwise they are found by a walk of each target's operation.
-function plan_removal(ir::IR, slots, dead::Set{Op}, incoming = nothing)
+# The transfers into the targets are found by one walk of each target's operation.
+function plan_removal(ir::IR, slots, dead::Set{Op})
     bytarget = Dict{Target, Vector{Int}}()
     order = Target[]
     t, n, ks = function_exit, 0, nothing     # the target of the slot before, its slots
@@ -427,17 +432,14 @@ function plan_removal(ir::IR, slots, dead::Set{Op}, incoming = nothing)
             ki.nresults < 0 ||
                 edit_error("$(ki.kind) $(Op(t.id)) has $(ki.nresults) results, always")
         end
-        incoming === nothing || continue
         o = target_owner(ir, t)
         i = findfirst(p -> p.first == o, owners)
         i === nothing ? push!(owners, o => Set((t,))) : push!(owners[i].second, t)
     end
     rows = Dict{Op, Vector{Int}}()
-    if incoming === nothing
-        incoming = Transfer[]
-        for (o, ts) in owners
-            collect_incoming!(incoming, ir, o, in(ts), true)
-        end
+    incoming = Transfer[]
+    for (o, ts) in owners
+        collect_incoming!(incoming, ir, o, in(ts), true)
     end
     for inc in incoming
         src = inc.source
@@ -467,18 +469,23 @@ function plan_removal(ir::IR, slots, dead::Set{Op}, incoming = nothing)
     return Removal(targets, rows)
 end
 
+# Remove the operand words at positions `ps` of `op`, its own operands or edge arguments.
+function drop_words!(ir::IR, op::Op, ps)
+    words = collect(all_operands(ir, op))
+    gone = falses(length(words))
+    gone[ps] .= true
+    lens = edge_lens(ir, op)
+    row = ir.op_edges[op.id]
+    for e in eachindex(lens)
+        off = ir.edge_off[row + e]
+        lens[e] -= count(view(gone, off+1:off+lens[e]))
+    end
+    set_words!(ir, op, words[.!gone], lens)
+end
+
 function apply_removal!(ir::IR, plan::Removal)
     for (op, ps) in plan.rows
-        words = collect(all_operands(ir, op))
-        gone = falses(length(words))
-        gone[ps] .= true
-        lens = edge_lens(ir, op)
-        row = ir.op_edges[op.id]
-        for e in eachindex(lens)
-            off = ir.edge_off[row + e]
-            lens[e] -= count(view(gone, off+1:off+lens[e]))
-        end
-        set_words!(ir, op, words[.!gone], lens)
+        drop_words!(ir, op, ps)
     end
     for (t, ks) in plan.targets
         vals = isentry(t) ? ir.reg_args[t.id] : collect(results(ir, Op(t.id)))
@@ -885,17 +892,18 @@ end
 # what it keeps of the `cfg`: operations, the values its blocks and results bind, the
 # exits that complete it. These writers keep the storage and the use index consistent
 # and check only what protects them. Unlike the primitives, the ones that grow or empty
-# a signature (`add_slot!`, `move_arguments!`) leave the rows into it as they were, for
+# a signature (`add_slot!`, `move_bindings!`) leave the rows into it as they were, for
 # the pass to rewrite before its `batch!` ends: the multiplexer moves block arguments
 # to itself before the edges go to it, normalization adds arguments to a latch whose
-# edges it then rewrites once each.
+# edges it then rewrites once each, the single-exit lift builds the arms of an `if`
+# before it gives the `if` the results they yield.
 
 # Exchange the values that slots `ka` of target `a` and slots `kb` of target `b` bind:
 # the value of slot `ka[i]` becomes that of slot `kb[i]` and the other way round. No
 # operand changes and both signatures keep their length, so the transfers into either
-# still fit. For a lift that creates an operation with placeholder slots of the right
-# types and moves existing values (with their ids, and what layers keep about them)
-# into them; the placeholders go with what they are moved to.
+# still fit. For a pass that creates an operation with slots of its own and gives some
+# of them existing values (with their ids, and what layers keep about them); the values
+# they had go with what those are taken from.
 function swap_bindings!(ir::IR, a::Target, ka, b::Target, kb)
     a != b && length(ka) == length(kb) && allunique(ka) && allunique(kb) ||
         error("the slots exchanged must be distinct, of two targets, and as many on both sides")
@@ -923,30 +931,54 @@ end
 # transfers into `t` carry it.
 function add_slot!(ir::IR, t::Target, @nospecialize(T))
     isentry(t) && return add_region_arg!(ir, Region(t.id), T)
-    op = Op(t.id)
-    base, n = ir.op_res[op.id], ir.op_nres[op.id]
-    if base + n != length(ir.results)       # not last in the pool: move them there
-        ir.op_res[op.id] = Int32(length(ir.results))
-        append!(ir.results, ir.results[base+1:base+n])
-    end
-    v = new_value!(ir, T, op.id, n + 1)
-    push!(ir.results, v)
-    ir.op_nres[op.id] += Int32(1)
+    v = new_value!(ir, T, t.id, ir.op_nres[t.id] + 1)
+    append_slots!(ir, t, (v,))
     return v
 end
 
-# Move the arguments of region `from` to the end of those of `to`, keeping their ids;
-# `from` is left without arguments. The transfers into `from` still carry them: the
-# caller sends those elsewhere.
-function move_arguments!(ir::IR, from::Region, to::Region)
-    from != to || error("cannot move the arguments of $from to itself")
-    args = ir.reg_args[to.id]
-    for v in ir.reg_args[from.id]
-        push!(args, v)
-        ir.val_def[v.id] = -to.id
-        ir.val_index[v.id] = Int32(length(args))
+# Bind `vals` to new slots at the end of `t`'s signature.
+function append_slots!(ir::IR, t::Target, vals)
+    if isentry(t)
+        args = ir.reg_args[t.id]
+        for v in vals
+            push!(args, v)
+            bind!(ir, t, length(args), v)
+        end
+    else
+        op = Op(t.id)
+        n = ir.op_nres[op.id]
+        base = ir.op_res[op.id]
+        ir.op_res[op.id] = reserve!(ir.results, base, n, n + length(vals))
+        ir.op_res[op.id] == base || copyto!(ir.results, ir.op_res[op.id] + 1, ir.results, base + 1, n)
+        for v in vals
+            n += Int32(1)
+            ir.op_nres[op.id] = n
+            bind!(ir, t, Int(n), v)
+        end
     end
-    empty!(ir.reg_args[from.id])
+end
+
+# Move the values that slots `ks` of target `from` bind to new slots at the end of the
+# signature of `to`, in that order, keeping their ids; `from` keeps its other slots. For
+# a lift that creates an operation without those slots and gives it the values of a
+# block's arguments or of an operation's results. The transfers into `from` still carry
+# them: the caller sends those elsewhere, or discards `from`.
+function move_bindings!(ir::IR, from::Target, ks, to::Target)
+    for t in (from, to)
+        check_target(ir, t)
+        isexit(t) && error("the function exit has no slots")
+    end
+    from != to && allunique(ks) || error("cannot move slots $ks of $from to $to")
+    vals = Value[binding(ir, Slot(from, k)) for k in ks]
+    keep = Value[binding(ir, Slot(from, k)) for k in 1:nslots(ir, from) if !(k in ks)]
+    if isentry(from)
+        ir.reg_args[from.id] = keep
+    else
+        copyto!(ir.results, ir.op_res[from.id] + 1, keep, 1, length(keep))
+        ir.op_nres[from.id] = Int32(length(keep))
+    end
+    renumber!(ir, keep)
+    append_slots!(ir, to, vals)
 end
 
 # Append operand `o` to the own operands of `op` (before the arguments of its edges).
@@ -958,10 +990,8 @@ end
 
 # Remove `slots` from their targets' signatures with the operands that feed them on every
 # transfer, as `erase!(ir, Op[]; slots)` does, without asking whether something else
-# still uses the values they bind: the caller knows nothing does. `incoming`, if given,
-# must be every transfer into the targets as the IR is now.
-remove_slots!(ir::IR, slots, incoming = nothing) =
-    apply_removal!(ir, plan_removal(ir, slots, NO_OPS, incoming))
+# still uses the values they bind: the caller knows nothing does.
+remove_slots!(ir::IR, slots) = apply_removal!(ir, plan_removal(ir, slots, NO_OPS))
 const NO_OPS = Set{Op}()
 
 # A new block at the end of the blocks of `cfg`, with arguments of these types.

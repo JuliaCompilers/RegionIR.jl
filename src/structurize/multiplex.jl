@@ -32,8 +32,8 @@ end
 struct Mux
     block::Region
     entries::Vector{Region}
-    offset::Dict{Region, Int}
-    nargs::Dict{Region, Int}
+    pos::Dict{Region, Vector{Int}}  # per entry, where each of its arguments is among the
+                                    # multiplexer's, 0 where no edge gives it a value
     disc::Int                   # position of the discriminator among the arguments, or 0
     extra::Vector{Int}          # positions of the extra arguments
     absorb::Bool
@@ -42,24 +42,30 @@ end
 entry_index(m::Mux, e::Region) = findfirst(==(e), m.entries) - 1
 
 """
-    create_mux!(ir, cfg, entries; absorb=false, extra_types=()) -> Mux
+    create_mux!(ir, cfg, entries, edges; absorb=false, extra_types=()) -> Mux
 
-A multiplexer block for the distinct blocks `entries` (see the top of this file); the
-edges are redirected and the dispatch made separately.
+A multiplexer block for the distinct blocks `entries` (see the top of this file), for
+`edges` to them; the edges are redirected and the dispatch made separately. Without
+`absorb`, an argument of an entry that every edge to it leaves absent gets no argument
+of the multiplexer: the dispatch leaves it absent.
 """
-function create_mux!(ir::IR, cfg::Op, entry_list; absorb::Bool = false, extra_types = ())
+function create_mux!(ir::IR, cfg::Op, entry_list, es::Vector{Edge}; absorb::Bool = false,
+                     extra_types = ())
     entries = unique(entry_list)
     m = add_block!(ir, cfg)
-    offset = Dict{Region, Int}()
-    nargs = Dict{Region, Int}()
+    live = Set{Tuple{Region, Int}}()
+    absorb || for e in es, (k, o) in enumerate(arguments(ir, e))
+        isabsent(o) || push!(live, (entry_region(target(ir, e)), k))
+    end
+    pos = Dict{Region, Vector{Int}}()
     for e in entries
-        offset[e] = length(arguments(ir, m))
-        ea = collect(arguments(ir, e))
-        nargs[e] = length(ea)
+        n = length(arguments(ir, m))
         if absorb
-            move_arguments!(ir, e, m)
+            pos[e] = collect(n .+ eachindex(arguments(ir, e)))
+            move_bindings!(ir, entry(e), eachindex(arguments(ir, e)), entry(m))
         else
-            foreach(v -> add_slot!(ir, entry(m), type(ir, v)), ea)
+            pos[e] = Int[(e, k) in live ? (add_slot!(ir, entry(m), type(ir, v)); length(arguments(ir, m))) : 0
+                         for (k, v) in enumerate(arguments(ir, e))]
         end
     end
     disc = 0
@@ -72,14 +78,14 @@ function create_mux!(ir::IR, cfg::Op, entry_list; absorb::Bool = false, extra_ty
         add_slot!(ir, entry(m), T)
         push!(extra, length(arguments(ir, m)))
     end
-    return Mux(m, entries, offset, nargs, disc, extra, absorb)
+    return Mux(m, entries, pos, disc, extra, absorb)
 end
 
 # The arguments an edge to entry `e` with `args` (and `extra`) carries to the multiplexer.
 function mux_args(ir::IR, m::Mux, e::Region, args, extra = ())
     out = Any[Absent() for _ in arguments(ir, m.block)]
-    for k in 1:m.nargs[e]
-        out[m.offset[e] + k] = unpack(ir, args[k])
+    for (k, p) in enumerate(m.pos[e])
+        p == 0 || (out[p] = unpack(ir, args[k]))
     end
     m.disc == 0 || (out[m.disc] = Literal(entry_index(m, e)))
     for (j, x) in zip(m.extra, extra)
@@ -94,23 +100,21 @@ function redirect_edge!(ir::IR, m::Mux, e::Edge; extra = ())
     redirect!(ir, e, entry(m.block), mux_args(ir, m, t, collect(arguments(ir, e)), extra))
 end
 
-# What the dispatch passes to entry `e`: its slice, except where `live` says no edge
-# into the multiplexer carries a value (absent then); nothing if the entry absorbed
-# its arguments.
-function slice(ir::IR, m::Mux, e::Region, live)
+# What the dispatch passes to entry `e`: its arguments from the multiplexer's, absent
+# where it has none; nothing if the entry absorbed its arguments.
+function slice(ir::IR, m::Mux, e::Region)
     m.absorb && return Any[]
     args = arguments(ir, m.block)
-    return Any[live === nothing || (m.offset[e] + k) in live ? args[m.offset[e] + k] : Absent()
-               for k in 1:m.nargs[e]]
+    return Any[p == 0 ? Absent() : args[p] for p in m.pos[e]]
 end
 
 """
-    dispatch!(ir, m; excluded=(), live=nothing, from=m.block)
+    dispatch!(ir, m; excluded=(), from=m.block)
 
 End block `from` (the multiplexer's, by default) in the dispatch to the entries of `m`
 not in `excluded`: a chain of discriminator tests, the last entry the default.
 """
-function dispatch!(ir::IR, m::Mux; excluded = (), live = nothing, from::Region = m.block)
+function dispatch!(ir::IR, m::Mux; excluded = (), from::Region = m.block)
     cfg = owner(ir, m.block)
     targets = [e for e in m.entries if !(e in excluded)]
     isempty(targets) && error("a dispatch needs a target")
@@ -118,32 +122,21 @@ function dispatch!(ir::IR, m::Mux; excluded = (), live = nothing, from::Region =
     for (i, e) in enumerate(targets)
         b = Builder(ir, at_end(cur))
         if i == length(targets)
-            br!(b, e, slice(ir, m, e, live)...)
+            br!(b, e, slice(ir, m, e)...)
         else
             c = discriminator_test!(ir.ext, b, arguments(ir, m.block)[m.disc], entry_index(m, e))
             if i == length(targets) - 1
                 last_e = targets[end]
-                add!(b, K_CONDBR, c; edges = ((entry(e), slice(ir, m, e, live)),
-                                              (entry(last_e), slice(ir, m, last_e, live))))
+                add!(b, K_CONDBR, c; edges = ((entry(e), slice(ir, m, e)),
+                                              (entry(last_e), slice(ir, m, last_e))))
                 return
             end
             nxt = add_block!(ir, cfg)
-            add!(b, K_CONDBR, c; edges = ((entry(e), slice(ir, m, e, live)), (entry(nxt), ())))
+            add!(b, K_CONDBR, c; edges = ((entry(e), slice(ir, m, e)), (entry(nxt), ())))
             cur = nxt
         end
     end
 end
-
-# The positions among a multiplexer's arguments that one of the edges `es` gives a
-# value, when `es` are all the edges into it.
-function live_positions(ir::IR, es::Vector{Edge})
-    live = Set{Int}()
-    for e in es, (i, o) in enumerate(arguments(ir, e))
-        isabsent(o) || push!(live, i)
-    end
-    return live
-end
-
 
 ## irreducible control flow
 
@@ -235,7 +228,7 @@ function make_reducible!(ir::IR, cfg::Op)
         n += 1
         n > budget && error("make_reducible! does not converge")
         targets = rs[entries]
-        m = create_mux!(ir, cfg, targets; absorb = true)
+        m = create_mux!(ir, cfg, targets, Edge[]; absorb = true)
         # every edge into an entry, from outside the cycle and inside, in block order
         for r in rs
             t = terminator(ir, r)

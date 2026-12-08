@@ -57,12 +57,13 @@ function lift!(ir::IR; profile::Symbol = :exits, islands::Symbol = :forbid,
             err isa LiftError && err.reason === :exceptions && islands === :allow || rethrow()
             return nothing
         end
+        compact!(work)
         # (the copy has no use index: one the caller had is built again)
         has_useindex(ir) && useindex!(work)
         transplant!(ir, work)
         return st
     end
-    return batch!(ir) do
+    st = batch!(ir) do
         if profile === :single_exit
             st = lift_single!(ir, cfg)
             promote && ((st.whiles, st.fors) = promote_loops!(ir))
@@ -74,6 +75,8 @@ function lift!(ir::IR; profile::Symbol = :exits, islands::Symbol = :forbid,
         st.muxes = muxes
         st
     end
+    compact!(ir)
+    return st
 end
 
 """
