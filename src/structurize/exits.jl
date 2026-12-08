@@ -166,13 +166,12 @@ function lift_exits!(ir::IR, cfg::Op)
 
     batch!(ir) do
         # a `cfg` that completes is replaced by a `block` its blocks break to, which takes
-        # its results; one that does not is replaced by what ends its region, and what
-        # follows it is dead: both leave the region first
+        # its results; one that does not by what ends its region, built after it once
+        # what follows it, which is dead, is gone
         completes = !isempty(results(ir, cfg)) || !isempty(breaks) ||
                     any(x -> ir.op_kind[terminator(ir, a.blocks[x]).id] == K_YIELD, a.order)
         loc = ir.op_loc[cfg.id]
         if completes
-            tail = Op[]
             b = Builder(ir, before(cfg); loc)
             nres = length(results(ir, cfg))
             L.wrap = add!(b, K_BLOCK; types = Any[type(ir, v) for v in results(ir, cfg)],
@@ -180,11 +179,8 @@ function lift_exits!(ir::IR, cfg::Op)
             swap_bindings!(ir, completion(cfg), 1:nres, completion(L.wrap), 1:nres)
             b = Builder(ir, at_end(only(regions(ir, L.wrap))); loc)
         else
-            tail = collect_after(ir, cfg)
-            r = ir.op_parent[cfg.id]
-            foreach(op -> unlink!(ir, op), tail)
-            unlink!(ir, cfg)
-            b = Builder(ir, at_end(r); loc)
+            foreach(op -> discard!(ir, op), collect_after(ir, cfg))
+            b = Builder(ir, at_end(ir.op_parent[cfg.id]); loc)
         end
         init = Operand[o for o in operands(ir, cfg)]
         if L.header[1]
@@ -198,7 +194,6 @@ function lift_exits!(ir::IR, cfg::Op)
         # what is left of the blocks (their branches, the arguments not moved out, the
         # blocks no path reaches) goes with the `cfg`
         discard!(ir, cfg)
-        foreach(op -> discard!(ir, op), tail)
     end
     return L.stats
 end
@@ -239,28 +234,6 @@ function check_terminators(ir::IR, a::CFGBlocks; handlers::Bool = false)
         ki.terminator == EXPLICIT && EDGE_BLOCK in ki.edges &&
             throw(LiftError(ir, :unsupported, "cannot structure the edges of $k", t))
     end
-end
-
-# Make `vals` the results of `op`, in place of those it was created with (which are
-# dropped), keeping their ids.
-function adopt_results!(ir::IR, op::Op, vals::Vector{Value})
-    base = ir.op_res[op.id]
-    for (k, v) in enumerate(vals)
-        ir.val_def[ir.results[base + k].id] = 0
-        ir.results[base + k] = v
-        ir.val_def[v.id] = op.id
-        ir.val_index[v.id] = k
-    end
-end
-
-# The same for the arguments of region `r`.
-function adopt_arguments!(ir::IR, r::Region, vals::Vector{Value})
-    for (k, v) in enumerate(vals)
-        ir.val_def[ir.reg_args[r.id][k].id] = 0
-        ir.val_def[v.id] = -r.id
-        ir.val_index[v.id] = k
-    end
-    ir.reg_args[r.id] = vals
 end
 
 
@@ -306,48 +279,48 @@ function tree!(L::Lift, x::Int, b::Builder, init::Union{Nothing, Vector{Operand}
         L.stats.loops += 1
         push!(L.frames, Frame(FRAME_LOOP, x, lp))
         bb = Builder(ir, at_end(body); loc)
-        move_ops!(L, x, bb)
+        move_body!(ir, a.blocks[x], bb)
         run!(L, Step(STEP_WITHIN, x, 1, bb, nothing, NO_EDGE_))
         pop!(L.frames)
         emit!(b, K_UNREACHABLE; loc)
         return nothing
     end
-    init === nothing || bind_one_input!(L, a.blocks[x], args, init, edge, b)
-    move_ops!(L, x, b)
+    if init !== nothing
+        loc = edge == NO_EDGE_ ? b.loc : ir.op_loc[edge.op.id]
+        bind_inputs!(ir, L.subst, L.stats, a.blocks[x], args, init, loc, b)
+    end
+    move_body!(ir, a.blocks[x], b)
     return Step(STEP_WITHIN, x, 1, b, nothing, NO_EDGE_)
 end
 
-# The arguments of a block with one forward predecessor and no back edge, entered with
-# `init`: replaced by their inputs, or defined by a `block` that yields them.
-function bind_one_input!(L::Lift, r::Region, args::Vector{Value}, init::Vector{Operand},
-                         edge::Edge, b::Builder)
-    ir = L.ir
+# The arguments `args` of block `r`, which has one forward predecessor and no back edge,
+# entered with `init`: replaced by their inputs (`subst`), or defined by a `block` at `b`
+# that yields them. Both lifts' (`stats` is theirs).
+function bind_inputs!(ir::IR, subst::Dict{Value, Operand}, stats::LiftStats, r::Region,
+                      args::Vector{Value}, init::Vector{Operand}, loc::Loc, b::Builder)
     kept = Int[]
     for (k, (v, o)) in enumerate(zip(args, init))
         if !isabsent(o) && aliasable(ir.ext, ir, v, o)
-            L.subst[v] = o
-            L.stats.aliased += 1
+            subst[v] = o
+            stats.aliased += 1
         else
             push!(kept, k)
         end
     end
     isempty(kept) && return
-    loc = edge == NO_EDGE_ ? b.loc : ir.op_loc[edge.op.id]
     blk = emit!(b, K_BLOCK, NO_ANYS, Any[type(ir, args[k]) for k in kept]; regions = 1,
                 loc)
     emit!(Builder(ir, at_end(only(regions(ir, blk)))), K_YIELD, Vector{Any}(init[kept]);
           loc)
     swap_bindings!(ir, entry(r), kept, completion(blk), eachindex(kept))
-    L.stats.retaining += 1
-    L.stats.retained += length(kept)
-    L.stats.absent += count(isabsent, init[kept])
+    stats.retaining += 1
+    stats.retained += length(kept)
+    stats.absent += count(isabsent, init[kept])
 end
 
 loc_of_block(ir::IR, r::Region, default::Loc) =
     (f = ir.reg_first[r.id]; f == 0 ? default : ir.op_loc[f])
 
-# Move the straight-line operations of block `x` to `b`.
-move_ops!(L::Lift, x::Int, b::Builder) = move_body!(L.ir, L.a.blocks[x], b)
 
 
 # Open the `block`s for the merge children of `x` from the `k`-th on, and translate its
@@ -399,7 +372,7 @@ function terminator!(L::Lift, x::Int, b::Builder)
                   owner = L.wrap)
     else
         # an exit: it stays as it is
-        move_terminator!(ir, t, b)
+        move_ops!(ir, t, nothing, b)
     end
     return nothing
 end

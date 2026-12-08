@@ -154,9 +154,17 @@ function roundtrip(::CFGBackend, ir::CC.IRCode; kwargs...)
     RegionIR.verify(r)
     return CC.IRCode(r)
 end
-# `ir` imported and lifted to `:exits`, and how the lift went.
-function lift_exits(ir::CC.IRCode)
+# The use index of `r`, which was built before the lifts and passes ran, agrees with a
+# fresh scan.
+function check_kept_index(r)
+    RegionIR.has_useindex(r) || error("the use index was dropped")
+    isempty(RegionIR.check_useindex(r)) || error("the use index differs from a scan")
+end
+# `ir` imported and lifted to `:exits`, and how the lift went; with `warm`, the use index
+# is built before the lift.
+function lift_exits(ir::CC.IRCode; warm::Bool = false)
     r = RegionIR.IR(ir)
+    warm && RegionIR.useindex!(r)
     outcome = try
         st = RegionIR.lift!(r)
         st.muxes == 0 ? :accepted : :muxed
@@ -174,13 +182,15 @@ function roundtrip(::ExitsBackend, ir::CC.IRCode; kwargs...)
     return CC.IRCode(r)
 end
 function roundtrip(::IfElseBackend, ir::CC.IRCode; kwargs...)
-    r, outcome = lift_exits(ir)
+    r, outcome = lift_exits(ir; warm = true)
     IFELSE_CONVERTED[] += RegionIR.form_ifelse!(r)
+    check_kept_index(r)
     RegionIR.verify(r; profile = :exits, islands = outcome in (:accepted, :muxed) ? :forbid : :allow)
     return CC.IRCode(r)
 end
 function roundtrip(::SingleBackend, ir::CC.IRCode; kwargs...)
     r = RegionIR.IR(ir)
+    RegionIR.useindex!(r)
     outcome = try
         st = RegionIR.lift!(r; profile = :single_exit)
         SINGLE_PROMOTED[:fors] += st.fors
@@ -196,6 +206,7 @@ function roundtrip(::SingleBackend, ir::CC.IRCode; kwargs...)
     RegionIR.verify(r; profile = :single_exit,
                     islands = outcome in (:accepted, :muxed) ? :forbid : :allow)
     RegionIR.expand_loops!(r)
+    check_kept_index(r)
     return CC.IRCode(r)
 end
 

@@ -57,6 +57,7 @@ mutable struct SingleLift
     wrap::Op
     frames::Vector{LoopFrame}       # the loops being built, outermost first
     trys::Vector{TryFrame}          # the trys being built, outermost first
+    bound::Set{Int}                 # blocks whose arguments a `try` took as its results
     stats::LiftStats
 end
 
@@ -86,38 +87,32 @@ function lift_single!(ir::IR, cfg::Op)
             any(e -> target(ir, e) == completion(cfg), edges(ir, op)) &&
             throw(LiftError(ir, :unsupported, "a block breaks out of the cfg", op))
     end
-    drop_useindex!(ir)
     stats = LiftStats()
     batch!(ir) do
         H = take_handlers!(ir, cfg)
         stats.muxes = normalize_single_exit!(ir, cfg, H)
         g = BlockGraph(ir, cfg, H)
-        S = SingleLift(ir, g, Dict{Value, Operand}(), NO_OP, LoopFrame[], TryFrame[], stats)
+        S = SingleLift(ir, g, Dict{Value, Operand}(), NO_OP, LoopFrame[], TryFrame[],
+                       Set{Int}(), stats)
         completes = !isempty(results(ir, cfg)) ||
                     any(r -> ir.op_kind[terminator(ir, r).id] == K_YIELD, g.blocks)
         b = Builder(ir, before(cfg); loc = ir.op_loc[cfg.id])
         if completes
+            nres = length(results(ir, cfg))
             S.wrap = add!(b, K_BLOCK; types = Any[type(ir, v) for v in results(ir, cfg)],
                           regions = 1)
-            adopt_results!(ir, S.wrap, collect(results(ir, cfg)))
-            ir.op_nres[cfg.id] = 0
+            swap_bindings!(ir, completion(cfg), 1:nres, completion(S.wrap), 1:nres)
             b = Builder(ir, at_end(only(regions(ir, S.wrap))); loc = b.loc)
+        else
+            # what follows is dead; the lift ends the region after the `cfg`, which goes
+            foreach(op -> discard!(ir, op), collect_after(ir, cfg))
+            b = Builder(ir, at_end(ir.op_parent[cfg.id]); loc = b.loc)
         end
         region!(S, 1, Set(1:length(g.blocks)), b, nothing, nothing)
         r_end = resolve(ir, b.pos)[1]
-        completes && end_region!(ir, r_end, b)
         substitute_values!(ir, S.subst)
-        for r in regions(ir, cfg)
-            filter!(v -> ir.val_def[v.id] == -r.id, ir.reg_args[r.id])
-        end
-        tail = completes ? Op[] : collect_after(ir, cfg)
-        unlink!(ir, cfg)
-        kill!(ir, cfg)
-        for op in tail
-            unlink!(ir, op)
-            kill!(ir, op)
-        end
-        completes || end_region!(ir, r_end, Builder(ir, at_end(r_end); loc = b.loc))
+        discard!(ir, cfg)
+        end_region!(ir, r_end, b)
     end
     return stats
 end
@@ -174,9 +169,7 @@ function region!(S::SingleLift, entry::Int, blocks::Set{Int}, b::Builder,
                  loc = ir.op_loc[t.id])
             return last
         else
-            unlink!(ir, t)
-            link!(ir, t, b.pos)
-            advance!(b, t)
+            move_ops!(ir, t, nothing, b)
             return last
         end
     end
@@ -226,33 +219,18 @@ function bind_one_pred!(S::SingleLift, x::Int, b::Builder)
     ir, g = S.ir, S.g
     r = g.blocks[x]
     args = collect(arguments(ir, r))
-    isempty(args) && return
+    (isempty(args) || x in S.bound) && return
     if x == 1
         isempty(g.preds[x]) || return
         init = collect(operands(ir, owner(ir, r)))
-        edge = NO_EDGE_
+        loc = b.loc
     else
         length(g.preds[x]) == 1 || return
         edge = only(edges_between(g, only(g.preds[x]), x))
         init = collect(arguments(ir, edge))
+        loc = ir.op_loc[edge.op.id]
     end
-    kept = Int[]
-    for (k, (v, o)) in enumerate(zip(args, init))
-        if !isabsent(o) && aliasable(ir.ext, ir, v, o)
-            S.subst[v] = o
-            S.stats.aliased += 1
-        else
-            push!(kept, k)
-        end
-    end
-    isempty(kept) && return
-    loc = edge == NO_EDGE_ ? b.loc : ir.op_loc[edge.op.id]
-    blk = add!(b, K_BLOCK; types = Any[type(ir, args[k]) for k in kept], regions = 1, loc)
-    add!(Builder(ir, at_end(only(regions(ir, blk)))), K_YIELD, init[kept]...; loc)
-    adopt_results!(ir, blk, args[kept])
-    S.stats.retaining += 1
-    S.stats.retained += length(kept)
-    S.stats.absent += count(isabsent, init[kept])
+    bind_inputs!(ir, S.subst, S.stats, r, args, init, loc, b)
 end
 
 ## loops
@@ -301,7 +279,7 @@ function emit_loop!(S::SingleLift, h::Int, b::Builder)
               region_args = (Any[type(ir, v) for v in args],), loc)
     S.stats.loops += 1
     body = only(regions(ir, lp))
-    adopt_arguments!(ir, body, args)
+    swap_bindings!(ir, entry(g.blocks[h]), eachindex(args), entry(body), eachindex(args))
     # after the loop, its results stand for the escaping values
     res = Dict(zip(escapes, results(ir, lp)))
     if !isempty(res)
@@ -309,12 +287,13 @@ function emit_loop!(S::SingleLift, h::Int, b::Builder)
             y in body_blocks && continue
             for (op, i) in block_words(ir, g.blocks[y])
                 o = word(ir, op, i)
-                isvalue(o) && haskey(res, value(o)) && setword!(ir, op, i, Operand(res[value(o)]))
+                isvalue(o) && haskey(res, value(o)) &&
+                    write_word!(ir, Use(op, i), Operand(res[value(o)]))
             end
         end
         if !isempty(exits)
             e = only(exits)
-            set_edge!(ir, e, target(ir, e),
+            redirect!(ir, e, target(ir, e),
                       Any[isvalue(o) && haskey(res, value(o)) ? res[value(o)] : unpack(ir, o)
                           for o in arguments(ir, e)])
         end
@@ -356,7 +335,8 @@ function emit_branch!(S::SingleLift, x::Int, blocks::Set{Int},
     arm!(S, then_r, s1, e1, x, then_b, sub, loop)
     arm!(S, else_r, s2, e2, x, else_b, sub, loop)
     if inside && info !== nothing
-        adopt_results!(ir, iff, info.args)
+        n = length(info.args)
+        swap_bindings!(ir, entry(g.blocks[merge]), 1:n, completion(iff), 1:n)
         return merge
     elseif inside
         return merge
@@ -368,10 +348,11 @@ function emit_branch!(S::SingleLift, x::Int, blocks::Set{Int},
         live = [any(y -> !isabsent(operands(ir, y)[k]), ys) for k in eachindex(types)]
         keep = findall(live)
         if length(keep) < length(types)
-            for y in ys
-                set_words!(ir, y, collect(operands(ir, y))[keep], Int[])
-            end
-            drop_results!(ir, iff, keep)
+            # (nothing breaks to the `if`: its yields are all that complete it)
+            done = completion(iff)
+            incs = Transfer[]
+            foreach(y -> push_edge_transfers!(incs, ir, y, ==(done), true), ys)
+            remove_slots!(ir, Slot[Slot(done, k) for k in findall(!, live)], incs)
         end
         res = results(ir, iff)
         vals = Any[live[k] ? res[count(live[1:k])] : Absent() for k in eachindex(types)]
@@ -379,20 +360,6 @@ function emit_branch!(S::SingleLift, x::Int, blocks::Set{Int},
         count_args!(S, vals)
     end
     return nothing
-end
-
-# Keep only the results `keep` of `op`, which nothing uses.
-function drop_results!(ir::IR, op::Op, keep::Vector{Int})
-    rs = collect(results(ir, op))
-    base = ir.op_res[op.id]
-    for (j, k) in enumerate(keep)
-        ir.results[base + j] = rs[k]
-        ir.val_index[rs[k].id] = j
-    end
-    for k in setdiff(eachindex(rs), keep)
-        ir.val_def[rs[k].id] = 0
-    end
-    ir.op_nres[op.id] = length(keep)
 end
 
 # Fill arm region `r` of the branch from `x`, whose edge `e` goes to `dst`, with the
@@ -489,7 +456,7 @@ function emit_try!(S::SingleLift, x::Int, b::Builder)
     end
     K == 0 && return nothing
     # the try's results stand for K's arguments, which every edge into K bound
-    adopt_results!(ir, op, kargs)
-    ir.reg_args[g.blocks[K].id] = Value[]
+    swap_bindings!(ir, entry(g.blocks[K]), eachindex(kargs), completion(op), eachindex(kargs))
+    push!(S.bound, K)
     return K
 end

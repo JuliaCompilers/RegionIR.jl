@@ -97,8 +97,6 @@ function arguments(ir::IR, e::Edge)
     return ReadView(ir.operands, ir.op_opnd[e.op.id] + Int32(first(s) - 1), Int32(length(s)))
 end
 
-"""The uses that `e`'s arguments are."""
-edge_uses(ir::IR, e::Edge) = [Use(e.op, i) for i in edge_slots(ir, e)]
 
 """
     signature(ir, target) -> Vector{Slot}
@@ -160,13 +158,22 @@ Base.:(==)(a::Transfer, b::Transfer) =
     a.source == b.source && a.target == b.target && a.inputs == b.inputs
 Base.hash(a::Transfer, h::UInt) = hash(a.inputs, hash(a.target, hash(a.source, h)))
 
-# Map the forwarded uses onto `t`'s slots, skipping the ones `o` produces. Returns
-# `nothing` when the counts do not match, which the verifier reports.
-function forward(ir::IR, o::Union{Op, Nothing}, t::Target, uses::Vector{Use})
-    n = length(signature(ir, t))
-    prod = o === nothing ? Int[] : produced(ir, o, t)
+# Map operands `idx` of `src`, which are forwarded, onto `t`'s slots, skipping the ones
+# `o` produces. Returns `nothing` when the counts do not match, which the verifier reports.
+function forward(ir::IR, o::Union{Op, Nothing}, t::Target, src::Op, idx)
+    n = nslots(ir, t)
+    if o === nothing
+        n == length(idx) || return nothing
+        inputs = Vector{Union{Use, Nothing}}(undef, n)
+        for (k, i) in enumerate(idx)
+            inputs[k] = Use(src, i)
+        end
+        return inputs
+    end
+    idx isa AbstractVector || (idx = collect(Int, idx))
+    prod = produced(ir, o, t)
     allunique(prod) && all(k -> 1 <= k <= n, prod) || return nothing
-    n - length(prod) == length(uses) || return nothing
+    n - length(prod) == length(idx) || return nothing
     inputs = Vector{Union{Use, Nothing}}(undef, n)
     j = 0
     for k in 1:n
@@ -174,7 +181,7 @@ function forward(ir::IR, o::Union{Op, Nothing}, t::Target, uses::Vector{Use})
             inputs[k] = nothing
         else
             j += 1
-            inputs[k] = uses[j]
+            inputs[k] = Use(src, idx[j])
         end
     end
     return inputs
@@ -189,26 +196,26 @@ number of arguments does not fit the target.
 function transfer_inputs(ir::IR, e::Edge)
     t = target(ir, e)
     o = isexplicit(ir, e.op) ? nothing : owner(ir, ir.op_parent[e.op.id])
-    return forward(ir, o, t, edge_uses(ir, e))
+    return forward(ir, o, t, e.op, edge_slots(ir, e))
 end
 
 """What `op` binds to the slots of entry successor `t`, or `nothing` on a mismatch."""
 function entry_inputs(ir::IR, op::Op, t::Target)
-    uses = [Use(op, i) for i in entry_operands(ir, op, t)]
-    return forward(ir, op, t, uses)
+    return forward(ir, op, t, op, entry_operands(ir, op, t))
 end
 
 # Push to `out` the transfers terminator `term` makes into targets `want` accepts. One per
 # edge: an owner-directed terminator forwards the same operands to each of its owner's
 # successors. A transfer whose arguments do not fit its target is left out, or with
 # `strict` refused (see `strict_incoming`).
-function push_edge_transfers!(out::Vector{Transfer}, ir::IR, term::Op, want, strict::Bool = false)
+function push_edge_transfers!(out::Vector{Transfer}, ir::IR, term::Op, want::F,
+                              strict::Bool = false) where {F}
     if isexplicit(ir, term)
         for k in 1:ir.op_nedges[term.id]
             e = Edge(term, k)
             t = ir.edge_target[edge_row(ir, e)]
             want(t) || continue
-            inputs = forward(ir, nothing, t, edge_uses(ir, e))
+            inputs = forward(ir, nothing, t, term, edge_slots(ir, e))
             inputs === nothing ? malformed(strict, e, t) : push!(out, Transfer(e, t, inputs))
         end
     else
@@ -219,7 +226,7 @@ function push_edge_transfers!(out::Vector{Transfer}, ir::IR, term::Op, want, str
         for (k, t) in enumerate(region_successors(ir, o, r))
             want(t) || continue
             e = Edge(term, k)
-            inputs = forward(ir, o, t, edge_uses(ir, e))
+            inputs = forward(ir, o, t, term, edge_slots(ir, e))
             inputs === nothing ? malformed(strict, e, t) : push!(out, Transfer(e, t, inputs))
         end
     end
@@ -228,12 +235,13 @@ end
 
 # Push the transfers `op`, which owns regions, makes when it is reached: one per distinct
 # entry successor (`entry_operands` names one set of operands per target).
-function push_entry_transfers!(out::Vector{Transfer}, ir::IR, op::Op, want, strict::Bool = false)
+function push_entry_transfers!(out::Vector{Transfer}, ir::IR, op::Op, want::F,
+                               strict::Bool = false) where {F}
     for t in unique!(entry_successors(ir, op))
         want(t) || continue
         idx = entry_operands(ir, op, t)
         own = all(i -> 1 <= i <= ir.op_nown[op.id] && !istoken(operands(ir, op)[i]), idx)
-        inputs = own ? forward(ir, op, t, [Use(op, i) for i in idx]) : nothing
+        inputs = own ? forward(ir, op, t, op, idx) : nothing
         inputs === nothing ? malformed(strict, op, t) : push!(out, Transfer(op, t, inputs))
     end
     return out
@@ -284,20 +292,19 @@ function incoming(ir::IR, t::Target)
 end
 
 function collect_incoming!(result::Vector{Transfer}, ir::IR, t::Target, strict::Bool)
-    scope = if isentry(t)
-        o = owner(ir, Region(t.id))
-        o === nothing && return result      # the root is entered by the caller
-        o
-    elseif iscompletion(t)
-        Op(t.id)
-    else
-        nothing
-    end
-    is_t = ==(t)
+    # (the root is entered by the caller)
+    isentry(t) && owner(ir, Region(t.id)) === nothing && return result
+    return collect_incoming!(result, ir, target_owner(ir, t), ==(t), strict)
+end
+
+# The transfers into the targets `want` accepts, all of which belong to `scope` (or to
+# nothing: the function exit), in one walk of what it holds.
+function collect_incoming!(result::Vector{Transfer}, ir::IR, scope::Union{Op, Nothing}, want::F,
+                           strict::Bool) where {F}
     scope === nothing || !ownsregions(ir.op_kind[scope.id]) ||
-        push_entry_transfers!(result, ir, scope, is_t, strict)
+        push_entry_transfers!(result, ir, scope, want, strict)
     visit = function (op)
-        isterminator(ir.op_kind[op.id]) && push_edge_transfers!(result, ir, op, is_t, strict)
+        isterminator(ir.op_kind[op.id]) && push_edge_transfers!(result, ir, op, want, strict)
     end
     if scope === nothing
         walk(visit, ir)

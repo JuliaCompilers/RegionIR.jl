@@ -12,8 +12,8 @@
 # multiplexer's (keeping their ids) and the entries are left without arguments: an entry
 # reached only through the multiplexer then reads them directly.
 #
-# These are bulk edits for the lifts: they write storage directly, with the use index
-# dropped, and are not checked one by one.
+# These are bulk edits for the lifts, inside their `batch!`: the signatures and edge rows
+# agree again once the edges are redirected and the dispatch made.
 
 """
     discriminator_test!(ext, b::Builder, d::Value, k::Int) -> Value
@@ -25,33 +25,6 @@ Add, through `b`, an operation testing whether the `Int` value `d` is `k`, with 
 function discriminator_test!(@nospecialize(ext), b::Builder, d::Value, k::Int)
     ext === nothing || error("the multiplexer needs `discriminator_test!` for $(typeof(ext))")
     return value!(b, K_TEST_EQ, d, Literal(k); type = Bool)
-end
-
-## blocks
-
-# A new block of `cfg`, after its others, with arguments of these types.
-function add_block!(ir::IR, cfg::Op, types = ())
-    r = new_region!(ir, cfg)
-    push!(ir.region_lists[ir.op_regions[cfg.id]], r)
-    for T in types
-        add_region_arg!(ir, r, T)
-    end
-    return r
-end
-
-# Point edge `e` at `t` with arguments `args`.
-function set_edge!(ir::IR, e::Edge, t::Target, args::AbstractVector)
-    op = e.op
-    words = Operand[]
-    append!(words, operands(ir, op))
-    lens = Int[]
-    for k in 1:ir.op_nedges[op.id]
-        a = k == e.k ? Operand[encode!(ir, x) for x in args] : collect(arguments(ir, Edge(op, k)))
-        append!(words, a)
-        push!(lens, length(a))
-    end
-    set_words!(ir, op, words, lens)
-    ir.edge_target[edge_row(ir, e)] = t
 end
 
 ## the multiplexer
@@ -80,31 +53,24 @@ function create_mux!(ir::IR, cfg::Op, entry_list; absorb::Bool = false, extra_ty
     offset = Dict{Region, Int}()
     nargs = Dict{Region, Int}()
     for e in entries
-        offset[e] = length(ir.reg_args[m.id])
+        offset[e] = length(arguments(ir, m))
         ea = collect(arguments(ir, e))
         nargs[e] = length(ea)
         if absorb
-            for v in ea
-                push!(ir.reg_args[m.id], v)
-                ir.val_def[v.id] = -m.id
-                ir.val_index[v.id] = length(ir.reg_args[m.id])
-            end
-            empty!(ir.reg_args[e.id])
+            move_arguments!(ir, e, m)
         else
-            for v in ea
-                add_region_arg!(ir, m, type(ir, v))
-            end
+            foreach(v -> add_slot!(ir, entry(m), type(ir, v)), ea)
         end
     end
     disc = 0
     if length(entries) > 1
-        add_region_arg!(ir, m, Int)
-        disc = length(ir.reg_args[m.id])
+        add_slot!(ir, entry(m), Int)
+        disc = length(arguments(ir, m))
     end
     extra = Int[]
     for T in extra_types
-        add_region_arg!(ir, m, T)
-        push!(extra, length(ir.reg_args[m.id]))
+        add_slot!(ir, entry(m), T)
+        push!(extra, length(arguments(ir, m)))
     end
     return Mux(m, entries, offset, nargs, disc, extra, absorb)
 end
@@ -125,7 +91,7 @@ end
 """Route edge `e`, whose target is an entry of `m`, through `m`."""
 function redirect_edge!(ir::IR, m::Mux, e::Edge; extra = ())
     t = entry_region(target(ir, e))
-    set_edge!(ir, e, entry(m.block), mux_args(ir, m, t, collect(arguments(ir, e)), extra))
+    redirect!(ir, e, entry(m.block), mux_args(ir, m, t, collect(arguments(ir, e)), extra))
 end
 
 # What the dispatch passes to entry `e`: its slice, except where `live` says no edge

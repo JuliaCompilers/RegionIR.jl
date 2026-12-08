@@ -57,6 +57,8 @@ function lift!(ir::IR; profile::Symbol = :exits, islands::Symbol = :forbid,
             err isa LiftError && err.reason === :exceptions && islands === :allow || rethrow()
             return nothing
         end
+        # (the copy has no use index: one the caller had is built again)
+        has_useindex(ir) && useindex!(work)
         transplant!(ir, work)
         return st
     end
@@ -67,10 +69,7 @@ function lift!(ir::IR; profile::Symbol = :exits, islands::Symbol = :forbid,
             return st
         end
         muxes = 0
-        if !reducible
-            drop_useindex!(ir)
-            muxes = make_reducible!(ir, cfg)
-        end
+        reducible || (muxes = make_reducible!(ir, cfg))
         st = lift_exits!(ir, cfg)
         st.muxes = muxes
         st

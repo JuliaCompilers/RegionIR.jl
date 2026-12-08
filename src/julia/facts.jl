@@ -12,12 +12,6 @@
 # never copies it from an operation's flags.
 const UNUSED_FLAG = isdefined(CC, :IR_FLAG_UNUSED) ? UInt32(CC.IR_FLAG_UNUSED) : UInt32(0)
 
-function take_unused!(info::JuliaInfo, ir::IR, op::Op)
-    ir.op_flags[op.id] & UNUSED_FLAG == 0 && return
-    info.unused[op] = true
-    ir.op_flags[op.id] &= ~UNUSED_FLAG
-end
-
 # What the layer knows an operand to be, as a lattice element; `nothing` for absent. An
 # unquoted expression that Julia evaluates in place of an argument stands for its value
 # (`Compiler.argextype`); any other expression is syntax, compared as such.
@@ -128,7 +122,7 @@ function rematerialize!(info::JuliaInfo, b::Builder, v::Value)
             continue
         end
         os[i] = Operand(x)
-        ir.operands[ir.op_opnd[d] + i] = os[i]
+        write_word!(ir, Use(def, i), os[i])
     end
     return value!(b, K_JL_GC_PRESERVE_BEGIN, os...; type = type(ir, v),
                   flags = ir.op_flags[d], loc = ir.op_loc[d])
