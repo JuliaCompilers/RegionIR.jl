@@ -126,11 +126,26 @@ end
 The distinct operations that use `v`.
 """
 function users(ir::IR, v::Value)
+    idx = useindex!(ir)
+    grow!(idx, ir)
     out = Op[]
-    for u in uses(ir, v)
-        u.op in out || push!(out, u.op)
+    p = idx.head[v.id]
+    while p != 0
+        push!(out, Op(idx.owner[p]))
+        p = idx.next[p]
     end
-    return out
+    # (the first occurrence of each: a scan for a few, a set for many)
+    return length(out) <= 16 ? unique_small!(out) : unique!(out)
+end
+
+function unique_small!(xs::Vector)
+    n = 0
+    for i in eachindex(xs)
+        x = xs[i]
+        any(j -> xs[j] == x, 1:n) && continue
+        xs[n += 1] = x
+    end
+    return resize!(xs, n)
 end
 
 """The number of uses of `v`."""

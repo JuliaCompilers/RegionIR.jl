@@ -277,6 +277,18 @@ end
     @test operands(ir, mul) == [s.x, s.x]
     ir.useindex = nothing
     @test ir.useindex === nothing && nuses(ir, s.x) == 5 && index_ok(ir)
+    # many users, each once, in the order of the index, also for many pairs at once
+    ir = IR([Int])
+    x, = arguments(ir, ROOT)
+    b = Builder(ir)
+    adds = [RegionIR.def(ir, value!(b, K_TEST_ADD, x, x; type = Int)).op for _ in 1:40]
+    return!(b, x)
+    us = users(ir, x)
+    @test sort(us; by = op -> op.id) == [adds; terminator(ir, ROOT)]
+    @test us == unique([u.op for u in uses(ir, x)])
+    vs = [only(results(ir, op)) for op in adds]
+    @test refused(() -> replace_uses!(ir, (v => x for v in vs)..., vs[7] => x), ir)
+    @test replace_uses!(ir, (v => x for v in vs)...) == 0 && index_ok(ir)
 end
 
 @testset "erasing" begin

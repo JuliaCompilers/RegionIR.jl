@@ -445,7 +445,7 @@ function plan_removal(ir::IR, slots, dead::Set{Op})
         ks === nothing || push!(ks, s.k)
     end
     targets = Pair{Target, Vector{Int}}[]
-    owners = Pair{Op, Set{Target}}[]        # the targets of each operation, which one walk
+    owners = Dict{Op, Set{Target}}()        # the targets of each operation, which one walk
     for t in order                          # of it finds the transfers into
         sel = sort!(bytarget[t])
         for i in 2:length(sel)
@@ -457,9 +457,7 @@ function plan_removal(ir::IR, slots, dead::Set{Op})
             ki.nresults < 0 ||
                 edit_error("$(ki.kind) $(Op(t.id)) has $(ki.nresults) results, always")
         end
-        o = target_owner(ir, t)
-        i = findfirst(p -> p.first == o, owners)
-        i === nothing ? push!(owners, o => Set((t,))) : push!(owners[i].second, t)
+        push!(get!(Set{Target}, owners, target_owner(ir, t)), t)
     end
     rows = Dict{Op, Vector{Int}}()
     incoming = Transfer[]
@@ -742,16 +740,16 @@ end
 
 Make every use of each `v` use `x` instead; returns the number of uses replaced. The
 pairs apply at once (`a => b, b => a` swaps), and every use is checked before any is
-changed. Costs time proportional to the number of uses.
+changed. Costs time proportional to the number of pairs and uses.
 """
 function replace_uses!(ir::IR, pairs::Pair...)
     vs = Value[]
     for (v, _) in pairs
         v isa Value || edit_error("replace_uses! takes value => replacement pairs")
-        v in vs && edit_error("$v is replaced twice")
         isalive(ir, v) || edit_error("$v does not exist or was erased")
         push!(vs, v)
     end
+    allunique(vs) || edit_error("a value is replaced twice")
     todo = Tuple{Use, Operand}[(u, operand_for(ir, u, x)) for (v, x) in pairs for u in uses(ir, v)]
     write_operands!(ir, todo)
     edited!(ir)
