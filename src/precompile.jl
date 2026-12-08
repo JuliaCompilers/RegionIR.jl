@@ -1,5 +1,6 @@
 # A workload run while the package image is generated, so that structurizing a first
-# function compiles little of the importer, the lifts and the verifier (bench/latency.jl).
+# function and editing it compile little of the importer, the lifts, the verifier and the
+# edit primitives (bench/latency.jl).
 
 function workload_example(xs::Vector{Int}, n::Int)
     s = 0
@@ -20,12 +21,35 @@ function workload_example(xs::Vector{Int}, n::Int)
     return s
 end
 
+# The edits a pass makes first, which compile for 0.1-0.7 s each otherwise (a profile of
+# first calls after `structurize`, 2026-12-08): an insertion, an operand, a replacement in
+# place and by values, uses, a move, an erasure, dead code.
+function workload_edits!(ir::IR)
+    t = terminator(ir, ROOT)
+    n = arguments(ir, ROOT)[3]
+    add = GlobalRef(Core.Intrinsics, :add_int)
+    x = insert!(ir, before(t), K_JL_CALL, add, n, Literal(1); types = (Int,))
+    y = insert!(ir, before(t), K_JL_CALL, add, result(ir, x), Literal(1); types = (Int,))
+    setoperand!(ir, Use(y, 3), n)
+    replace_uses!(ir, result(ir, x) => n)
+    replace!(ir, y, K_JL_CALL, add, n, n)
+    users(ir, n)
+    move!(ir, y, before(x))
+    w = insert!(ir, before(t), K_JL_CALL, add, result(ir, y), Literal(1); types = (Int,))
+    replace!(ir, y => (n,))
+    erase!(ir, w)
+    erase!(ir, x)
+    dce!(ir)
+    verify(ir)
+end
+
 if ccall(:jl_generating_output, Cint, ()) == 1
     let code = first(only(Base.code_ircode(workload_example, (Vector{Int}, Int))))
         for profile in (:exits, :single_exit)
             ir = structurize(code; profile)
             sprint(show, MIME"text/plain"(), ir)
             transfers(ir)           # an emitter's first question (what each owner answers)
+            workload_edits!(ir)
         end
     end
 end

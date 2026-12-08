@@ -1009,6 +1009,22 @@ end
     @test m[Op(200)] == 4
 end
 
+@testset "an expired view stays in bounds" begin
+    ir = IR([Int])
+    x, = arguments(ir, ROOT)
+    b = Builder(ir)
+    adds = [only(results(ir, add!(b, K_TEST_ADD, x, Literal(i); types = (Int,)))) for i in 1:50]
+    return!(b, x)
+    last_add = def(ir, adds[end]).op
+    os = operands(ir, last_add)
+    ws = RegionIR.all_words(ir, last_add)
+    foreach(v -> RegionIR.erase!(ir, def(ir, v).op), adds)
+    RegionIR.compact!(ir)           # the pools shrink to what is live
+    @test_throws BoundsError os[1]
+    @test_throws BoundsError collect(os)   # (which indexes the view `@inbounds`)
+    @test ws[1] isa RegionIR.Operand       # the old pool, as it was
+end
+
 @testset "a terminator's edges may carry its own results" begin unchecked() do
     # `ext.fork %x -> ^a, ^b`: a terminator with a result that both successors receive
     k = register_kind!(:ext, :fork; operands = [:x], results = 1, terminator = EXPLICIT,

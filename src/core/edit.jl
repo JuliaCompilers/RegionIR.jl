@@ -42,15 +42,16 @@ end
 edited!(ir::IR) = (ir.debug && ir.depth == 0 && verify(ir); nothing)
 
 """
-    drop_facts!(ext, ir, op::Op)
+    drop_facts!(ext, ir, op::Op, fits::Bool)
     drop_facts!(ext, ir, v::Value, fits::Bool)
 
 Told by an edit, of the layer whose data `ir.ext` is, what it derived that the edit made
-stale: about `op`, whose own operands changed (`setoperand!`, `replace_uses!`); about
-`v`, which `replace!` redefined (`fits = false`: all of it) or `settype!` gave a type
-(`fits = true`: what does not fit the type). The core keeps nothing of the kind.
+stale: about `op`, which `replace!` redefined (`fits = false`: all of it) or whose own
+operands changed (`setoperand!`, `replace_uses!`; `fits = true`: what rests on them);
+about `v`, which `replace!` redefined (`fits = false`) or `settype!` gave a type (`fits =
+true`: what does not fit the type). The core keeps nothing of the kind.
 """
-drop_facts!(@nospecialize(ext), ir::IR, @nospecialize(x), fits::Bool = false) = nothing
+drop_facts!(@nospecialize(ext), ir::IR, @nospecialize(x), fits::Bool) = nothing
 
 
 ## checks
@@ -146,9 +147,11 @@ function reserve!(pool::Vector, base::Int32, n::Int32, m::Integer)
 end
 
 # Replace `op`'s operand words: `words` holds its own operands followed by each edge's
-# arguments, `lens` the number of arguments of each explicit edge.
-function set_words!(ir::IR, op::Op, words::Vector{Operand}, lens::Vector{Int})
-    length(lens) == ir.op_nedges[op.id] || error("edge count cannot change")
+# arguments, `lens` the number of arguments of each explicit edge, and `targets`, when
+# the edges themselves change, where each goes.
+function set_words!(ir::IR, op::Op, words::Vector{Operand}, lens::Vector{Int},
+                    targets::Union{Nothing, Vector{Target}} = nothing)
+    targets === nothing && length(lens) != ir.op_nedges[op.id] && error("edge count cannot change")
     unindex_op!(ir, op)
     n = length(words)
     base = ir.op_opnd[op.id] = reserve!(ir.operands, ir.op_opnd[op.id], ir.op_nopnd[op.id], n)
@@ -156,6 +159,15 @@ function set_words!(ir::IR, op::Op, words::Vector{Operand}, lens::Vector{Int})
     ir.op_nopnd[op.id] = Int32(n)
     off = n - sum(lens; init = 0)
     ir.op_nown[op.id] = Int32(off)
+    if targets !== nothing
+        row, m = ir.op_edges[op.id], ir.op_nedges[op.id]
+        for col in (ir.edge_off, ir.edge_len)       # (as long as `edge_target`)
+            reserve!(col, row, m, length(targets))
+        end
+        row = ir.op_edges[op.id] = reserve!(ir.edge_target, row, m, length(targets))
+        ir.op_nedges[op.id] = Int32(length(targets))
+        copyto!(ir.edge_target, row + 1, targets, 1, length(targets))
+    end
     row = ir.op_edges[op.id]
     for (k, len) in enumerate(lens)
         ir.edge_off[row + k] = Int32(off)
@@ -433,7 +445,7 @@ function plan_removal(ir::IR, slots, dead::Set{Op})
         ks === nothing || push!(ks, s.k)
     end
     targets = Pair{Target, Vector{Int}}[]
-    owners = Pair{Op, Set{Target}}[]        # the targets of each operation, which one walk
+    owners = Dict{Op, Set{Target}}()        # the targets of each operation, which one walk
     for t in order                          # of it finds the transfers into
         sel = sort!(bytarget[t])
         for i in 2:length(sel)
@@ -445,9 +457,7 @@ function plan_removal(ir::IR, slots, dead::Set{Op})
             ki.nresults < 0 ||
                 edit_error("$(ki.kind) $(Op(t.id)) has $(ki.nresults) results, always")
         end
-        o = target_owner(ir, t)
-        i = findfirst(p -> p.first == o, owners)
-        i === nothing ? push!(owners, o => Set((t,))) : push!(owners[i].second, t)
+        push!(get!(Set{Target}, owners, target_owner(ir, t)), t)
     end
     rows = Dict{Op, Vector{Int}}()
     incoming = Transfer[]
@@ -616,7 +626,16 @@ function move!(ir::IR, op::Op, pos::Position)
     any(own -> encloses(ir, own, r), regions(ir, op)) &&
         edit_error("cannot move $op into its own region")
     check_placement(ir, ir.op_kind[op.id], pos)
-    # the edges inside `op` to targets outside it must still be enclosed by them
+    check_edges_follow(ir, op, r)
+    unlink!(ir, op)
+    link!(ir, op, pos)
+    edited!(ir)
+    return op
+end
+
+# Refuse unless every explicit edge nested in `op` to a target outside it is still
+# enclosed by that target's operation once `op` is in region `dest`.
+function check_edges_follow(ir::IR, op::Op, dest::Region)
     for own in regions(ir, op)
         walk(ir, own) do t
             isexplicit_terminator(ir, t) || return
@@ -624,14 +643,55 @@ function move!(ir::IR, op::Op, pos::Position)
                 tg = target(ir, e)
                 o = target_owner(ir, tg)
                 o === nothing || o == op || any(x -> encloses(ir, x, ir.op_parent[o.id]), regions(ir, op)) ||
-                    encloses_edge(ir, tg, r) ||
+                    encloses_edge(ir, tg, dest) ||
                     edit_error("moving $op takes $(ir.op_kind[t.id]) $t away from $tg")
             end
         end
     end
-    unlink!(ir, op)
-    link!(ir, op, pos)
+end
+
+"""
+    move_body!(ir, r, pos)
+
+Move the operations of region `r`, all but its terminator, to `pos`, in order, keeping
+their ids and locations: the arm an `if` is known to take, say, moved before the `if`.
+`pos` cannot be in `r` or inside one of its operations, nor after a terminator, and an
+explicit edge nested in a moved operation must still be enclosed by the operation it
+targets; everything is checked before anything moves. What the moved operations use is
+the caller's to keep visible: `r`'s arguments, which stay with `r`, among others.
+"""
+function move_body!(ir::IR, r::Region, pos::Position)
+    isalive(ir, r) || edit_error("region $r does not exist or was erased")
+    t = terminator(ir, r)
+    t === nothing && edit_error("region $r has no terminator")
+    dest, _, next = resolve(ir, pos)
+    encloses(ir, r, dest) && edit_error("cannot move the body of region $r into itself")
+    next == 0 && terminator(ir, dest) !== nothing &&
+        edit_error("nothing can follow the terminator of region $dest")
+    first = ir.reg_first[r.id]
+    first == t.id && return nothing
+    cur = first
+    while cur != t.id
+        check_edges_follow(ir, Op(cur), dest)
+        cur = ir.op_next[cur]
+    end
+    move_run!(ir, first, t.id, pos)
     edited!(ir)
+    return nothing
+end
+
+# Link the operations of a region from `first` up to `last` (0: the end) at `pos`, in
+# order; returns the last one moved.
+function move_run!(ir::IR, first::Int32, last::Int32, pos::Position)
+    cur = first
+    op = NO_OP
+    while cur != last
+        op = Op(cur)
+        cur = ir.op_next[cur]
+        unlink!(ir, op)
+        link!(ir, op, pos)
+        (pos.tag == POS_AFTER || pos.tag == POS_START) && (pos = after(op))
+    end
     return op
 end
 
@@ -671,7 +731,7 @@ function write_operands!(ir::IR, todo::Vector{Tuple{Use, Operand}})
     for (u, o) in todo
         old = ir.operands[ir.op_opnd[u.op.id] + u.index]
         write_word!(ir, u, o)
-        o != old && u.index <= ir.op_nown[u.op.id] && drop_facts!(ir.ext, ir, u.op)
+        o != old && u.index <= ir.op_nown[u.op.id] && drop_facts!(ir.ext, ir, u.op, true)
     end
 end
 
@@ -680,16 +740,16 @@ end
 
 Make every use of each `v` use `x` instead; returns the number of uses replaced. The
 pairs apply at once (`a => b, b => a` swaps), and every use is checked before any is
-changed. Costs time proportional to the number of uses.
+changed. Costs time proportional to the number of pairs and uses.
 """
 function replace_uses!(ir::IR, pairs::Pair...)
     vs = Value[]
     for (v, _) in pairs
         v isa Value || edit_error("replace_uses! takes value => replacement pairs")
-        v in vs && edit_error("$v is replaced twice")
         isalive(ir, v) || edit_error("$v does not exist or was erased")
         push!(vs, v)
     end
+    allunique(vs) || edit_error("a value is replaced twice")
     todo = Tuple{Use, Operand}[(u, operand_for(ir, u, x)) for (v, x) in pairs for u in uses(ir, v)]
     write_operands!(ir, todo)
     edited!(ir)
@@ -701,103 +761,131 @@ end
 
 """
     replace!(ir, op, kind, operands...; types=<op's>, attributes=(;), edges=(),
-             regions=nothing, loc=<op's>, flags=nothing) -> Op
+             loc=<op's>, flags=nothing) -> op
 
-Replace `op` by a new operation. If the new one has as many results as `op`, they keep
-`op`'s result ids (with the new `types`), so uses follow, and what the layer derived about
-them is dropped; otherwise `op`'s results must be unused. `regions=:keep` moves `op`'s
-regions to the replacement (a `break` to `op` then completes the replacement); otherwise
-they are erased with `op`, and nothing outside may use what they define. A replacement
-with new regions is built with a [`Builder`](@ref) next to `op` instead.
+Make `op` an operation of `kind` with `operands` (and, for a terminator, `edges`), in
+place: it keeps its id, its position, its location unless `loc` is given, and its
+regions, as many as the new kind must have (changing which regions an operation owns is
+other surgery). If it has as many results as before, they keep their ids, with the new
+`types`, and their uses follow; otherwise the old results must be unused (but by `op`'s
+own old operands) and new ones are made, and the explicit edges inside `op` that complete
+it must pass as many values as it now has results. Nothing else of what `op` was stays:
+its attributes and flags are the new ones (`flags = nothing`: the kind's), and what the
+layer derived about it and its results goes. A terminator is replaced by a terminator.
+Refused while a token names `op`, and when the new operands use a result that goes or
+name `op` by token. Side tables and worklists keyed by `op` stay valid; a `Use` or `Edge`
+of it expires. As after every primitive, a failing `verify` of the debug switch leaves
+the edit made.
 """
 function replace!(ir::IR, op::Op, k::Kind, @nospecialize(operands...); types = nothing,
-                  attributes = (;), edges = (), regions = nothing,
-                  loc::Union{Nothing, Loc} = nothing, flags = nothing)
-    regions === nothing || regions === :keep ||
-        edit_error("$k: a replacement with new regions is built with a `Builder`")
-    new = replace_op!(ir, op, k, anyvec(operands),
-                      types === nothing ? nothing : anyvec(types), edgevec(k, edges),
-                      attrtuple(k, attributes), regions === :keep, loc, flagword(flags))
+                  attributes = (;), edges = (), loc::Union{Nothing, Loc} = nothing,
+                  flags = nothing)
+    replace_op!(ir, op, k, anyvec(operands), types === nothing ? nothing : anyvec(types),
+                edgevec(k, edges), attrtuple(k, attributes), loc, flagword(flags))
     edited!(ir)
-    return new
+    return op
 end
 
 Base.@nospecializeinfer function replace_op!(
         ir::IR, op::Op, k::Kind, operands::Vector{Any}, types::Union{Nothing, Vector{Any}},
-        edges::Vector{EdgeSpec}, @nospecialize(attributes::NamedTuple), keep_regions::Bool,
+        edges::Vector{EdgeSpec}, @nospecialize(attributes::NamedTuple),
         loc::Union{Nothing, Loc}, flags::Union{Nothing, UInt32})
     checkop(ir, op)
     oldk = ir.op_kind[op.id]
     isterminator(k) == isterminator(oldk) ||
         edit_error("replace a terminator by a terminator, and only that")
-    old_results = collect(results(ir, op))
-    types = types === nothing ? Any[ir.val_type[v.id] for v in old_results] : types
-    keep_results = length(types) == length(old_results)
-    # what goes: `op`, its results unless they carry over, and what is inside it unless
-    # its regions do
-    dead = Set{Op}((op,))
-    gone = Set{Value}()
-    keep_regions || doomed!(dead, gone, ir, op; own = false)
-    keep_results || union!(gone, old_results)
-    check_boundary(ir, dead, gone)
-    # the exits that complete `op` from inside the regions it keeps complete `new`
-    exits = Edge[]
-    if keep_regions
-        for r in RegionIR.regions(ir, op)
-            walk(ir, r) do o
+    nres = Int(ir.op_nres[op.id])
+    types = types === nothing ? Any[ir.val_type[v.id] for v in results(ir, op)] : types
+    keep = length(types) == nres
+    loc = loc === nothing ? ir.op_loc[op.id] : loc
+    words, nown, rows, flg = encode_op(ir, k, operands, edges, length(types), attributes,
+                                       length(regions(ir, op)), loc, flags)
+    # nothing names `op` by token, nor uses the results that go (but `op` itself, whose
+    # operands these words replace)
+    check_boundary(ir, Set((op,)), keep ? Set{Value}() : Set{Value}(results(ir, op)))
+    # (nor may it name itself by token, or use the results that go)
+    check_alive(ir, words, x -> x isa Op ? x == op : !keep && ir.val_def[x.id] == op.id)
+    r = ir.op_parent[op.id]
+    for (t, _, len) in rows
+        check_row(ir, k, r, t, len)
+    end
+    # an exit that completes `op` from one of its regions passes as many values as the
+    # replacement has results
+    if !keep
+        for reg in regions(ir, op)
+            walk(ir, reg) do o
                 isexplicit_terminator(ir, o) || return
                 for j in 1:ir.op_nedges[o.id]
-                    ir.edge_target[edge_row(ir, Edge(o, j))] == completion(op) &&
-                        push!(exits, Edge(o, j))
+                    e = Edge(o, j)
+                    ir.edge_target[edge_row(ir, e)] == completion(op) &&
+                        length(edge_slots(ir, e)) != length(types) &&
+                        edit_error("$o completes $op with $(length(edge_slots(ir, e))) values, not $(length(types))")
                 end
             end
         end
-        for e in exits
-            length(edge_slots(ir, e)) == length(types) ||
-                edit_error("$(e.op) completes $op with $(length(edge_slots(ir, e))) values, not $(length(types))")
-        end
-    end
-    for (t, args) in edges
-        check_row(ir, k, ir.op_parent[op.id], t, length(args))
-        o = isentry(t) ? owner(ir, Region(t.id)) : iscompletion(t) ? Op(t.id) : nothing
-        o === nothing || !(o in dead) || (keep_regions && o == op && isentry(t)) ||
-            edit_error("$k: $t is erased by this edit")
-    end
-    loc = loc === nothing ? ir.op_loc[op.id] : loc
-    nreg = keep_regions ? length(RegionIR.regions(ir, op)) : 0
-    new = new_op!(ir, k, operands, edges, types, attributes, nreg, loc, flags)
-    try
-        # the replacement may not use what the edit erases
-        check_alive(ir, all_words(ir, new), x -> x isa Op ? x in dead : x in gone)
-    catch
-        kill!(ir, new)
-        rethrow()
     end
 
-    # put `new` in `op`'s place: its regions (`op` takes `new`'s fresh ones, to die with
-    # them), its results, the exits that completed it, its position
-    if keep_regions
-        ir.op_regions[op.id], ir.op_regions[new.id] = ir.op_regions[new.id], ir.op_regions[op.id]
-        foreach(r -> ir.reg_owner[r.id] = op, RegionIR.regions(ir, op))
-        foreach(r -> ir.reg_owner[r.id] = new, RegionIR.regions(ir, new))
-    end
-    if keep_results
-        foreach(v -> ir.val_def[v.id] = 0, results(ir, new))    # `new`'s own, unused
-        ir.op_res[new.id] = ir.op_res[op.id]
-        ir.op_nres[op.id] = 0
-        for (i, v) in enumerate(old_results)
-            ir.val_def[v.id] = new.id
+    lens = Int[len for (_, _, len) in rows]
+    set_words!(ir, op, words, lens, Target[t for (t, _, _) in rows])
+    ir.op_kind[op.id] = k
+    ir.op_attrs[op.id] = attributes
+    ir.op_flags[op.id] = flg
+    ir.op_loc[op.id] = loc
+    if keep
+        for (i, v) in enumerate(results(ir, op))
             ir.val_type[v.id] = types[i]
         end
+    else
+        foreach(v -> ir.val_def[v.id] = 0, results(ir, op))
+        base = ir.op_res[op.id] = reserve!(ir.results, ir.op_res[op.id], Int32(nres), length(types))
+        for (i, T) in enumerate(types)
+            ir.results[base + i] = new_value!(ir, T, op.id, i)
+        end
+        ir.op_nres[op.id] = Int32(length(types))
     end
-    foreach(e -> retarget!(ir, e, completion(new)), exits)
-    link!(ir, new, before(op))
+    drop_facts!(ir.ext, ir, op, false)
+    keep && foreach(v -> drop_facts!(ir.ext, ir, v, false), results(ir, op))
+    return op
+end
+
+"""
+    replace!(ir, op => values)
+
+Make every use of each result of `op` use the operand in the same place of `values` (a
+tuple or vector, one per result) and erase `op` with everything nested in it, as one
+edit. Refused, leaving the IR as it was, if `op` is a terminator, if a value in `values`
+is erased with `op` (a result of `op`, or anything defined inside it), if something
+outside `op` uses a value defined inside it, if a token outside `op` names it or an
+operation inside it (one inside naming one inside goes with both), or if a use cannot
+take its replacement (a token where a value goes).
+"""
+function replace!(ir::IR, p::Pair{Op})
+    op, xs = p
+    checkop(ir, op)
+    k = ir.op_kind[op.id]
+    isterminator(k) &&
+        edit_error("a region needs its terminator: replace $op ($k) instead of erasing it")
+    xs isa Union{Tuple, AbstractVector} ||
+        edit_error("replace!(ir, op => values) takes a tuple or vector of values, one per result")
+    res = results(ir, op)
+    length(xs) == length(res) || edit_error("$op ($k) has $(length(res)) results, not $(length(xs))")
+    dead = Set{Op}()
+    gone = Set{Value}()             # what is defined inside `op`
+    doomed!(dead, gone, ir, op; own = false)
+    check_boundary(ir, dead, gone)
+    todo = Tuple{Use, Operand}[]
+    for (v, x) in zip(res, xs)
+        o = encode!(ir, x)
+        istoken(o) && edit_error("a result cannot be replaced by a token")
+        check_alive(ir, (o,), y -> y isa Op ? y in dead : y in gone || ir.val_def[y.id] == op.id)
+        for u in uses(ir, v)
+            u.op in dead || push!(todo, (u, operand_for(ir, u, x)))
+        end
+    end
+    write_operands!(ir, todo)
     discard!(ir, op)
-    index_op!(ir, new)
-    if keep_results
-        foreach(v -> drop_facts!(ir.ext, ir, v, false), old_results)
-    end
-    return new
+    edited!(ir)
+    return nothing
 end
 
 isexplicit_terminator(ir::IR, op::Op) =
@@ -1022,6 +1110,8 @@ end
 # Move the operations of a region from `first` up to `stop` (`nothing`: to the end,
 # its terminator included) to `b`, in order, keeping their ids. `b` must not be next to
 # or inside one of them; a terminator moves only to the end of a region that has none.
+# Unlike `move_body!`, for a lift that may move edges away from their targets for a
+# while.
 function move_ops!(ir::IR, first::Union{Op, Nothing}, stop::Union{Op, Nothing}, b::Builder)
     last = stop === nothing ? Int32(0) : stop.id
     (first === nothing || first.id == last) && return
@@ -1043,14 +1133,7 @@ function move_ops!(ir::IR, first::Union{Op, Nothing}, stop::Union{Op, Nothing}, 
         q == src && inrun(o.id) && error("cannot move $o into itself")
     end
     check_placement(ir, k, b.pos)
-    cur = first.id
-    while cur != last
-        op = Op(cur)
-        cur = ir.op_next[cur]
-        unlink!(ir, op)
-        link!(ir, op, b.pos)
-        advance!(b, op)
-    end
+    advance!(b, move_run!(ir, first.id, last, b.pos))
 end
 
 # Whether operation `id` is one of those from `first` up to `last` (0: the end).
@@ -1063,8 +1146,7 @@ function in_run(ir::IR, first::Int32, last::Int32, id::Int32)
 end
 
 # Move the operations of region `r` before its terminator to `b`.
-move_body!(ir::IR, r::Region, b::Builder) =
-    move_ops!(ir, first_op(ir, r), terminator(ir, r), b)
+move_ops!(ir::IR, r::Region, b::Builder) = move_ops!(ir, first_op(ir, r), terminator(ir, r), b)
 
 # For the bulk rewrites of whole passes (the lifts, loop expansion, promotion): make every
 # operand that names a key of `subst` name what it maps to instead, following chains

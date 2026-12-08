@@ -298,13 +298,12 @@ operation that became, the `br`, `condbr`, `return` or `unreachable` of a `GotoN
 1.11, both operations of an assignment of an expression to a global (the expression and
 the assignment) came from its statement, whose value is the assignment's. Function
 arguments, the `cfg` operation and the jumps import adds where a block falls through, and
-everything created after import (by a lift or an edit, including an operation that
-replaced one) came from no statement.
+everything created after import (by a lift or an edit) came from no statement.
 
 This is a record of the import, not kept up to date: since ids are never reused, the
 answer for `x` stays what it was for as long as `x` exists, and an operation that moved
-or a value whose uses were replaced still answers the statement it came from, though it
-may no longer compute what that statement did.
+or was replaced in place, or a value whose uses were replaced, still answers the
+statement it came from, though it may no longer compute what that statement did.
 
 Import compacts a copy of `IRCode` that holds new nodes not yet inserted, whose statement
 numbers the caller does not have: then the answer is always `nothing`. To use the

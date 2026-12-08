@@ -269,27 +269,21 @@ Base.@nospecializeinfer regionargvec(@nospecialize(region_args)) =
     region_args === () ? NO_REGION_ARGS :
                          Vector{Any}[anyvec(Ts) for Ts in anyvec(region_args)]
 
-"""
-    new_op!(ir, kind, operands, edges, types, attributes, regions, loc, flags) -> Op
-
-Create an unlinked operation. `operands` are its own operands; `edges` pairs each target
-with its arguments; `types` gives one type per result; `regions` is the number of regions
-to create; `flags` is `nothing` for the kind's default. Checks the kind's schema but not
-the context: that is the verifier's job.
-"""
-Base.@nospecializeinfer function new_op!(
-        ir::IR, k::Kind, operands::Vector{Any}, edges::Vector{EdgeSpec}, types::Vector{Any},
+# An operation's operand words and edge rows (target, offset of its arguments, their
+# number), and its flags, from what an edit or the builder gives: the kind's schema is
+# checked and every operand encoded before anything is written, so a failure leaves the
+# IR as it was (interning a literal is harmless).
+Base.@nospecializeinfer function encode_op(
+        ir::IR, k::Kind, operands::Vector{Any}, edges::Vector{EdgeSpec}, nres::Int,
         @nospecialize(attributes::NamedTuple), regions::Int, loc::Loc,
         flags::Union{Nothing, UInt32})
     ki = kindinfo(k)
     try
-        check_schema(ki, length(operands), length(edges), length(types), regions, attributes)
+        check_schema(ki, length(operands), length(edges), nres, regions, attributes)
     catch err
         err isa ArgumentError && loc != NO_LOC || rethrow()
         throw(ArgumentError("$(err.msg) (at $loc)"))
     end
-    # encode and check everything before touching the columns, so a failure leaves the
-    # IR as it was (interning a literal is harmless)
     flg = flags === nothing ? ki.effects : flags
     words = Operand[]
     for (i, x) in enumerate(operands)
@@ -317,7 +311,23 @@ Base.@nospecializeinfer function new_op!(
             push!(words, o)
         end
     end
+    return words, nown, edge_rows, flg
+end
 
+"""
+    new_op!(ir, kind, operands, edges, types, attributes, regions, loc, flags) -> Op
+
+Create an unlinked operation. `operands` are its own operands; `edges` pairs each target
+with its arguments; `types` gives one type per result; `regions` is the number of regions
+to create; `flags` is `nothing` for the kind's default. Checks the kind's schema but not
+the context: that is the verifier's job.
+"""
+Base.@nospecializeinfer function new_op!(
+        ir::IR, k::Kind, operands::Vector{Any}, edges::Vector{EdgeSpec}, types::Vector{Any},
+        @nospecialize(attributes::NamedTuple), regions::Int, loc::Loc,
+        flags::Union{Nothing, UInt32})
+    words, nown, edge_rows, flg = encode_op(ir, k, operands, edges, length(types),
+                                            attributes, regions, loc, flags)
     id = Int32(nops(ir) + 1)
     push!(ir.op_kind, k)
     push!(ir.op_parent, NO_REGION)

@@ -1,6 +1,10 @@
 # Reading. Views returned here are read-only and share storage with the `IR`: a view of
 # an operation's operands or results, or of a region's arguments, expires when that
-# operation or region is edited. Copy it (`collect`) to keep it across an edit.
+# operation or region is edited. Copy it (`collect`) to keep it across an edit. An
+# expired view stays memory-safe: it indexes its pool with a bounds check that an
+# `@inbounds` caller does not remove (only the view's own check goes), so it reads words
+# of the pool as it is now (or was, if the pool was replaced) or throws a `BoundsError`,
+# never memory outside the pool.
 
 """A read-only window onto one of the `IR`'s pools."""
 struct ReadView{T} <: AbstractVector{T}
@@ -9,9 +13,9 @@ struct ReadView{T} <: AbstractVector{T}
     len::Int32
 end
 Base.size(v::ReadView) = (Int(v.len),)
-Base.@propagate_inbounds function Base.getindex(v::ReadView, i::Int)
+@inline function Base.getindex(v::ReadView, i::Int)
     @boundscheck checkbounds(v, i)
-    return @inbounds v.parent[v.offset + i]
+    return v.parent[v.offset + i]
 end
 Base.IndexStyle(::Type{<:ReadView}) = IndexLinear()
 
@@ -49,9 +53,9 @@ struct OperandView <: AbstractVector{OperandSpec}
     len::Int32
 end
 Base.size(v::OperandView) = (Int(v.len),)
-Base.@propagate_inbounds function Base.getindex(v::OperandView, i::Int)
+@inline function Base.getindex(v::OperandView, i::Int)
     @boundscheck checkbounds(v, i)
-    return unpack(v.ir, @inbounds v.ir.operands[v.offset + i])
+    return unpack(v.ir, v.ir.operands[v.offset + i])
 end
 Base.IndexStyle(::Type{OperandView}) = IndexLinear()
 

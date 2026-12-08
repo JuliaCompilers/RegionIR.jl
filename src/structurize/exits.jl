@@ -277,7 +277,7 @@ function tree!(L::Lift, x::Int, b::Builder, init::Union{Nothing, Vector{Operand}
         L.stats.loops += 1
         push!(L.frames, Frame(FRAME_LOOP, x, lp))
         bb = Builder(ir, at_end(body); loc)
-        move_body!(ir, a.blocks[x], bb)
+        move_ops!(ir, a.blocks[x], bb)
         run!(L, Step(STEP_WITHIN, x, 1, bb, nothing, NO_EDGE_))
         pop!(L.frames)
         emit!(b, K_UNREACHABLE; loc)
@@ -287,7 +287,7 @@ function tree!(L::Lift, x::Int, b::Builder, init::Union{Nothing, Vector{Operand}
         loc = edge == NO_EDGE_ ? b.loc : ir.op_loc[edge.op.id]
         bind_inputs!(ir, L.subst, L.stats, a.blocks[x], args, init, loc, b)
     end
-    move_body!(ir, a.blocks[x], b)
+    move_ops!(ir, a.blocks[x], b)
     return Step(STEP_WITHIN, x, 1, b, nothing, NO_EDGE_)
 end
 
