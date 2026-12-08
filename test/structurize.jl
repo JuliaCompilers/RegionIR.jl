@@ -48,14 +48,14 @@ function cfg_slots(ir)
     return n
 end
 
-# The loop operands that are new values, results of the `block` just before the loop: a
-# label forwarding into a loop. (A block argument of the CFG, in `args`, is an edge's
+# The loop operands that are new values, results of the `block` (or `try`) just before
+# the loop: a label forwarding into a loop. (A block argument of the CFG, in `args`, is an edge's
 # slot wherever the lift put it.)
 function forwarded(ir, args)
     n = 0
     for lp in st_ops(ir, K_LOOP)
         prev = RegionIR.prev_op(ir, lp)
-        (prev === nothing || kind(ir, prev) != K_BLOCK) && continue
+        (prev === nothing || !(kind(ir, prev) in (K_BLOCK, RegionIR.K_TRY))) && continue
         rs = results(ir, prev)
         n += count(o -> o isa Value && o in rs && !(o in args),
                    operands(ir, lp))
@@ -77,8 +77,11 @@ function lift_checked(code)
     # (irreducible input gets a multiplexer first, which adds slots of its own)
     if st.muxes == 0
         aliased = count(a -> !RegionIR.isalive(ir, a), args)
-        @test carried(ir) == slots - aliased + forwarded(ir, args)
-        @test st.aliased == aliased && st.forwarded == forwarded(ir, args)
+        # (with trys, a try carry can feed a loop's operand too: the lift's count of
+        # forwarded values is the one that tells them apart)
+        fw = st.trys == 0 ? forwarded(ir, args) : st.forwarded
+        @test carried(ir) == slots - aliased + fw + st.try_carries
+        @test st.aliased == aliased && st.forwarded == fw
         @test st.branch_slots + st.init_slots + st.aliased + st.retained == slots
     end
     return ir, st
@@ -100,6 +103,20 @@ function same_execution(code, inputs)
     CC.verify_ir(back)
     a, b = rt_lower(code), rt_lower(back)
     return all(args -> isequal(a(args...), b(args...)), inputs), ir, st
+end
+
+# A try whose protected body leaves at once for a loop's header; its handler returns.
+function eh_loop_after_leave_ir()
+    code = build_ir([
+        (stmts = [(Core.EnterNode(5), Any)], succs = [2, 5]),
+        (stmts = [(Expr(:leave, SSAValue(1)), Any)], succs = [3]),
+        (stmts = [(PhiNode(Int32[2, 4], Any[0, SSAValue(3)]), Int),
+                  (GotoIfNot(Argument(2), 6), Any)], succs = [4, 6]),
+        (stmts = [(GotoNode(3), Any)], succs = [3]),
+        (stmts = [(ReturnNode(-1), Any)], succs = Int[]),
+        (stmts = [(ReturnNode(SSAValue(3)), Any)], succs = Int[]),
+    ], Any[Tuple{}, Bool])
+    return entry_preds!(code; handlers = [5])
 end
 
 @testset "structurize" begin
@@ -393,7 +410,7 @@ end
     @test ok && st.muxes == 1
 end
 
-@testset "exception handling stays an island" begin
+@testset "exception handling becomes a try" begin
     function h(x)
         try
             x > 0 && error("no")
@@ -403,12 +420,71 @@ end
         end
     end
     code, _ = only(Base.code_ircode(h, Tuple{Int}))
-    err = try structurize(code); nothing catch e; e end
-    @test err isa LiftError && err.reason === :exceptions
-    ir = structurize(code; islands = :allow)
-    @test kind(ir, first(ops(ir, ROOT))) == K_CFG
+    ir = structurize(code)
+    @test length(st_ops(ir, RegionIR.K_TRY)) == 1
     oc = rt_lower(CC.IRCode(ir))
     @test oc(1) == 2 && oc(0) == 1
+    # a value defined in the protected body and read after the try leaves through the
+    # try's results: the only operand carried beyond the CFG's slots
+    function k(x)
+        local y
+        try
+            y = x > 0 ? error("no") : x - 1
+        catch
+            return 0
+        end
+        return y * 2
+    end
+    code, _ = only(Base.code_ircode(k, Tuple{Int}))
+    ir, st = lift_checked(code)
+    @test st.trys == 1 && st.try_carries == 1
+    @test length(results(ir, only(st_ops(ir, RegionIR.K_TRY)))) == 1
+    oc = rt_lower(CC.IRCode(ir))
+    @test oc(1) == 0 && oc(-3) == -8
+    # a loop header right after the protected body: the try is its label and forwards
+    # into the loop, which carries nothing out of the body
+    code = eh_loop_after_leave_ir()
+    CC.verify_ir(code)
+    ir, st = lift_checked(code)
+    @test st.trys == 1 && st.forwarded == 1 && st.try_carries == 0
+    t = only(st_ops(ir, RegionIR.K_TRY))
+    @test kind(ir, RegionIR.next_op(ir, t)) == K_LOOP
+    # the same with a block between the leave and the header, and the header's initial
+    # value defined in the body: the loop is entered from that block, and its operand is
+    # the value, carried out of the try
+    code = build_ir([
+        (stmts = [(Core.EnterNode(6), Any)], succs = [2, 6]),
+        (stmts = [(Argument(3), Int), (Expr(:leave, SSAValue(1)), Any)], succs = [3]),
+        (stmts = [(GotoNode(4), Any)], succs = [4]),
+        (stmts = [(PhiNode(Int32[3, 5], Any[SSAValue(2), SSAValue(5)]), Int),
+                  (GotoIfNot(Argument(2), 7), Any)], succs = [5, 7]),
+        (stmts = [(GotoNode(4), Any)], succs = [4]),
+        (stmts = [(ReturnNode(-1), Any)], succs = Int[]),
+        (stmts = [(ReturnNode(SSAValue(5)), Any)], succs = Int[]),
+    ], Any[Tuple{}, Bool, Int])
+    entry_preds!(code; handlers = [6])
+    CC.verify_ir(code)
+    ir, st = lift_checked(code)
+    @test st.forwarded == 0 && st.init_slots == 1 && st.try_carries == 1
+    @test rt_lower(CC.IRCode(ir))(false, 42) == rt_lower(code)(false, 42) == 42
+end
+
+@testset "a cfg island inside a protected body stays one" begin
+    # (edited IR: Julia's has no nested cfg) a value used in another block of the island
+    # is visible there, and is not carried
+    ir = IR(eh_loop_after_leave_ir())
+    cfg = first(ops(ir, ROOT))
+    r = regions(ir, cfg)[2]
+    b = Builder(ir, RegionIR.before(first(ops(ir, r))))
+    RegionIR.cfg!(b, [Type[], Type[]]; types = (Int,)) do (c1, c2), inner
+        x = value!(c1, RegionIR.K_JL_VALUE, Literal(10); type = Int)
+        RegionIR.br!(c1, regions(ir, inner)[2])
+        yield!(c2, x)
+    end
+    verify(ir)
+    st = RegionIR.lift!(ir; islands = :allow)
+    @test st.try_carries == 0
+    verify(ir; profile = :exits, islands = :allow)
 end
 
 # Long chains translate without recursing per block, and stay flat.
@@ -598,6 +674,17 @@ end
 end
 
 
+# A cycle entered at two blocks: irreducible, so an island with `islands = :allow`.
+function two_entries(x)
+    x > 0 && @goto second
+    @label first_entry
+    x += 1
+    @label second
+    x += 2
+    x < 10 && @goto first_entry
+    return x
+end
+
 # `transfers` finds in one walk what `incoming` finds per target, in the same order, and
 # every transfer goes to a target of the IR.
 function transfers_match_incoming(ir)
@@ -628,7 +715,8 @@ end
         end
     end
     counted(n) = (s = 0; for i in 1:n; s += i; end; s)
-    cases = [corpus(); (header_value, Tuple{Int}); (counted, Tuple{Int})]
+    cases = [corpus(); (header_value, Tuple{Int}); (counted, Tuple{Int});
+             (two_entries, Tuple{Int})]
     for (f, tt) in cases, profile in (:exits, :single_exit)
         codes = try
             Base.code_ircode(f, tt)
@@ -643,8 +731,8 @@ end
         end
     end
     @test checked[:exits] > 100 && checked[:single_exit] > 100
-    # every kind of owner: the promoted loops, the trys of exception handling (lifted
-    # under :single_exit) and its islands (under :exits)
+    # every kind of owner: the promoted loops, the trys of exception handling and the
+    # island of irreducible control flow
     @test issubset([K_CFG, K_IF, K_LOOP, K_BLOCK, RegionIR.K_TRY, RegionIR.K_SCF_FOR,
                     RegionIR.K_SCF_WHILE], kinds)
 end

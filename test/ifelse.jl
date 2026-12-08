@@ -488,9 +488,9 @@ end
     before = ie_text(ir)
     @test form_ifelse!(ir) == 0
     @test ie_text(ir) == before
-    # an unstructured island
+    # a `try`, which the pass does not place
     f = x -> try; ie_maythrow(x) > 0 ? 1 : x < -1 ? 2 : 3; catch; 0; end
-    ir, _ = only(code_structured(f, Tuple{Int}; islands = :allow))
+    ir, _ = only(code_structured(f, Tuple{Int}))
     before = ie_text(ir)
     @test form_ifelse!(ir) == 0
     @test ie_text(ir) == before

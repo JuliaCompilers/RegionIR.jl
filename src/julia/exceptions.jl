@@ -11,7 +11,10 @@
 #   enclosing try and then pops when a catch exits past it (`try; try ... catch;
 #   return x; end ... end`: `leave %outer`, then `pop_exception %inner`); the pop would
 #   follow the outer try, where the inner one does not precede it. A leave removes a
-#   handler and a pop restores the exception stack, so the two commute.
+#   handler and a pop restores the exception stack, so the two commute. A pop that
+#   follows other operations after such a leave is not moved (they may read the
+#   exception stack, or throw past the outer handler): the lift refuses it, as it does a
+#   pop that a normal path reaches too (`check_pops`).
 
 # The enters that end blocks of `cfg`.
 function julia_enters(ir::IR, cfg::Op)

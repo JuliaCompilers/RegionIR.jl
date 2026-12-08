@@ -1,5 +1,6 @@
 # Exception handling for the lifts (PLAN §3.9), the structural part: what is known of a
-# `cfg`'s handlers, and what the single-exit lift needs to turn each into a `try`.
+# `cfg`'s handlers, what the single-exit lift needs to turn each into a `try`, and the
+# repair of scope after the exit-preserving lift (try carries, at the end).
 # Ported from IRStructurizer's `exceptions.jl`; the handler region is bounded by
 # dominance and handler stacks rather than by exception state, so that analysis and the
 # passes that moved `pop_exception`s to keep it consistent are gone.
@@ -131,8 +132,10 @@ end
     check_handlers(ir, cfg, enters, leaves) -> Bool
 
 Check, without changing anything, that the lifts can take the handlers of `cfg` that
-`enters` install and `leaves` remove (see the top of this file), and whether it has any: each operation that removes handlers ends its block (only the
-terminator follows) and its value is unused, the handlers are balanced, nothing uses the
+`enters` install and `leaves` remove (see the top of this file), and whether it has any:
+each operation that removes handlers ends its block (only a `br` follows: a
+terminator that does more, such as testing a condition, would run with the handlers
+removed only after it) and its value is unused, the handlers are balanced, nothing uses the
 value of a handler-installing terminator (the layer's references to it are tokens,
 which become references to its `try`), and a handler block is reached only by its
 handler edge. Throws a `LiftError` otherwise.
@@ -142,8 +145,9 @@ function check_handlers(ir::IR, cfg::Op, enters::Set{Op}, leaves::Vector{Pair{Op
     isempty(enters) && return false
     for (op, _) in leaves
         nx = next_op(ir, op)
-        nx !== nothing && isterminator(ir.op_kind[nx.id]) ||
-            eh_error(ir, "an operation that removes handlers does not end its block", op)
+        nx !== nothing && ir.op_kind[nx.id] == K_BR ||
+            eh_error(ir, "an operation that removes handlers is not followed by a branch " *
+                         "that ends its block", op)
         all(v -> !used_in(ir, cfg, v), results(ir, op)) ||
             eh_error(ir, "the result of an operation that removes handlers is used", op)
     end
@@ -589,4 +593,118 @@ function reduce_try!(ir::IR, cfg::Op, H::Handlers, enter::Op)
         isvalue(o) && haskey(newarg, value(o)) &&
             write_word!(ir, Use(op, i), Operand(newarg[value(o)]))
     end
+end
+
+
+## try carries, for the exit-preserving lift
+
+"""
+    carry_try_values!(ir) -> Int
+
+After the exit-preserving lift placed the code that follows a protected body after its
+`try`: make every read of a value it cannot see (one defined in a protected body, read
+after the `try`) read it through the results of the operations between the definition
+and the read, the `try` or labels (`block`s), innermost first (see the top of
+src/structurize/exits.jl). Each transfer into such an operation's completion passes the
+value itself, or what it was carried out of an inner one as: a *single-source* carry,
+which is asserted. A value that may not cross a transfer (`carriable`) is evaluated
+again where it is read instead (`rematerialize!`), or is a `LiftError`. Returns the
+number of operands added to transfers.
+"""
+function carry_try_values!(ir::IR)
+    late = Tuple{Op, Int, Value}[]          # the reads that do not see their value
+    walk(ir) do op
+        for (i, o) in enumerate(all_words(ir, op))
+            isvalue(o) && !sees(ir, value(o), op) && push!(late, (op, i, value(o)))
+        end
+    end
+    isempty(late) && return 0
+    # (in the order found: what a rematerialized token reads is read before it)
+    k = 1
+    while k <= length(late)
+        op, i, v = late[k]
+        if !carriable(ir.ext, ir, v)
+            rematerializable(ir.ext, ir, v) ||
+                eh_error(ir, "$v may not cross a transfer out of its try, and the layer " *
+                             "cannot evaluate it again", op)
+            w = rematerialize!(ir.ext, Builder(ir, before(op); loc = ir.op_loc[op.id]), v)
+            setoperand!(ir, Use(op, i), w)
+            d = Op(ir.val_def[w.id])
+            for (j, o) in enumerate(all_words(ir, d))
+                isvalue(o) && !sees(ir, value(o), d) && push!(late, (d, j, value(o)))
+            end
+        end
+        k += 1
+    end
+    carried = Dict{Tuple{Op, Value}, Value}()
+    n = 0
+    for (op, i, v) in late
+        carriable(ir.ext, ir, v) || continue
+        r, m = carry!(ir, carried, v, carrier(ir, v, op))
+        n += m
+        setoperand!(ir, Use(op, i), r)
+    end
+    return n
+end
+
+# Whether `v` is visible at `user`, which a lift places after its definition: inside the
+# region that defines it, or in another block of the same `cfg` (an island the input
+# had, whose blocks are ordered by dominance).
+function sees(ir::IR, v::Value, user::Op)
+    D = def_region(ir, v)
+    island = ir.reg_owner[D.id]
+    R = ir.op_parent[user.id]
+    while R != NO_REGION
+        R == D && return true
+        o = ir.reg_owner[R.id]
+        o == NO_OP && return false
+        o == island && ir.op_kind[o.id] == K_CFG && return true
+        R = ir.op_parent[o.id]
+    end
+    return false
+end
+
+# The operation that holds the definition of `v` but not `user`, in the innermost region
+# that holds both.
+function carrier(ir::IR, v::Value, user::Op)
+    D = def_region(ir, v)
+    R = ir.op_parent[user.id]
+    while !encloses(ir, R, D)
+        R = parent_region(ir, R)
+    end
+    r = D
+    while true
+        o = ir.reg_owner[r.id]
+        ir.op_parent[o.id] == R && return o
+        r = ir.op_parent[o.id]
+    end
+end
+
+# `v` as a result of `o`, which holds its definition: each transfer into `o`'s completion
+# passes `v`, or `v` as a result of an operation inside `o` (carried first). Also returns
+# the number of operands added.
+function carry!(ir::IR, carried::Dict{Tuple{Op, Value}, Value}, v::Value, o::Op)
+    r = get(carried, (o, v), nothing)
+    r === nothing || return r, 0
+    k = ir.op_kind[o.id]
+    k == K_BLOCK || k == K_TRY ||
+        error("internal error: $v is carried out of $k $o, which is not a `block` or `try`")
+    t = completion(o)
+    srcs = [tr.source for tr in incoming(ir, t)]
+    n = 0
+    for src in srcs
+        src isa Edge ||
+            error("internal error: $k $o completes itself, which carries no value out")
+        sees(ir, v, src.op) && continue
+        inner = carrier(ir, v, src.op)
+        # the definition precedes every transfer that completes `o`
+        inner == o &&
+            error("internal error: a carry of $v out of $o is not single-source: $(src.op) " *
+                  "completes it without passing its definition")
+        n += carry!(ir, carried, v, inner)[2]
+    end
+    r = add_input!(ir, t, type(ir, v);
+                   value = src -> sees(ir, v, src.op) ? v : carried[(carrier(ir, v, src.op), v)])
+    carried[(o, v)] = r
+    return r, n + length(srcs)
 end
