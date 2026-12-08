@@ -262,8 +262,9 @@ function make_reducible!(ir::IR, cfg::Op)
     n = 0
     budget = 4 * length(regions(ir, cfg)) + 16     # each multiplexer removes an entry
     while true
-        rs, _, succs, _ = cfg_blocks(ir, cfg)
-        found = irreducible_cycle(succs, Set(1:length(rs)), Set{Int}())
+        g = CFGBlocks(ir, cfg)
+        rs = g.blocks
+        found = irreducible_cycle(g.succs, Set(1:length(rs)), Set{Int}())
         found === nothing && return n
         comp, entries = found
         n += 1

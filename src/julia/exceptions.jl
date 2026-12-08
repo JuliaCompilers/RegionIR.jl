@@ -139,6 +139,7 @@ function hoist_pops_over_leaves!(ir::IR, cfg::Op)
     while changed
         changed = false
         stacks = handler_stacks(ir, cfg)
+        g = CFGBlocks(ir, cfg)
         enter_depth = Dict{Op, Int}()
         preds = Dict{Region, Vector{Region}}()
         handler_blocks = Set{Region}()
@@ -150,8 +151,8 @@ function hoist_pops_over_leaves!(ir::IR, cfg::Op)
                 es = edges(ir, t)
                 length(es) == 2 && push!(handler_blocks, entry_region(target(ir, es[2])))
             end
-            for e in block_edges(ir, cfg, r)
-                push!(get!(Vector{Region}, preds, entry_region(target(ir, e))), r)
+            for d in g.succs[g.index[r]]
+                push!(get!(Vector{Region}, preds, g.blocks[d]), r)
             end
         end
         for (P, s) in stacks

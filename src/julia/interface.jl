@@ -33,7 +33,7 @@ function lift!(ir::IR; profile::Symbol = :exits, islands::Symbol = :forbid,
     walk(ir, ROOT) do op
         eh === nothing && ir.op_kind[op.id] in EH_KINDS && (eh = op)
     end
-    a = BlockGraph(ir, cfg)
+    a = CFGBlocks(ir, cfg)
     check_terminators(ir, a; handlers = true)
     reducible = isreducible(a)
     !reducible && islands === :allow && return nothing

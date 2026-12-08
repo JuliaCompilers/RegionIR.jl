@@ -101,12 +101,12 @@ outermost first; `pops` says which each block removes at its end, and is put in
 innermost-first order. Throws a `LiftError` for unbalanced handlers.
 """
 function handler_stacks(ir::IR, cfg::Op, pops::Dict{Region, Vector{Op}} = removals(ir, cfg))
-    blocks, _, succs, _ = cfg_blocks(ir, cfg)
-    stacks, reached = block_handler_stacks(ir, cfg, blocks, succs, pops)
+    g = CFGBlocks(ir, cfg)
+    stacks, reached = block_handler_stacks(ir, cfg, g.blocks, g.succs, pops)
     # (in the order the blocks are reached, which decides the order of iteration)
     out = Dict{Region, Vector{Op}}()
     for b in reached
-        out[blocks[b]] = stacks[b]
+        out[g.blocks[b]] = stacks[b]
     end
     return out
 end
@@ -175,18 +175,16 @@ function check_handlers(ir::IR, cfg::Op)
     end
     stacks = handler_stacks(ir, cfg, pops)
     enters = handler_terminators(ir, cfg)
-    # a handler block is entered only by its handler edge
-    npreds = Dict{Region, Int}()
-    for r in keys(stacks), e in block_edges(ir, cfg, r)
-        d = entry_region(target(ir, e))
-        npreds[d] = get(npreds, d, 0) + 1
-    end
+    # a handler block is entered only by its handler edge, of the edges from the blocks
+    # the entry reaches
+    g = CFGBlocks(ir, cfg)
     for t in enters
         haskey(stacks, ir.op_parent[t.id]) || continue
         es = edges(ir, t)
         length(es) == 2 || continue
         h = entry_region(target(ir, es[2]))
-        h != entry_region(target(ir, es[1])) && npreds[h] == 1 && h != first(regions(ir, cfg)) ||
+        npreds = count(p -> haskey(stacks, g.blocks[p]), g.preds[g.index[h]])
+        h != entry_region(target(ir, es[1])) && npreds == 1 && h != first(regions(ir, cfg)) ||
             eh_error(ir, "the handler block of $t is also reached by other control flow", t)
     end
     for r in regions(ir, cfg), (op, i) in block_words(ir, r)

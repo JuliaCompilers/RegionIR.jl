@@ -110,7 +110,7 @@ end
 
 mutable struct Lift
     ir::IR
-    a::BlockGraph
+    a::CFGBlocks
     header::BitVector               # the target of an edge back in reverse postorder
     nforward::Vector{Int}           # forward edges in, the entry's from the `cfg` counted
     frames::Vector{Frame}
@@ -134,7 +134,7 @@ function lift_exits!(ir::IR, cfg::Op)
     checkop(ir, cfg)
     check_idle(ir)
     ir.op_kind[cfg.id] == K_CFG || throw(ArgumentError("$cfg is not a cfg operation"))
-    a = BlockGraph(ir, cfg)
+    a = CFGBlocks(ir, cfg)
     check_liftable(ir, a)
     # exits that complete the `cfg` itself, from anywhere in it
     breaks = Edge[]
@@ -222,7 +222,7 @@ function collect_after(ir::IR, op::Op)
     return out
 end
 
-function check_liftable(ir::IR, a::BlockGraph)
+function check_liftable(ir::IR, a::CFGBlocks)
     check_terminators(ir, a)
     for u in a.order, (v, e) in zip(a.succs[u], a.edges[u])
         isretreating(a, u, v) && !dominates(a, v, u) &&
@@ -234,7 +234,7 @@ end
 
 # The blocks must end in branches between them, `yield` or exits, or (with `handlers`)
 # install a handler.
-function check_terminators(ir::IR, a::BlockGraph; handlers::Bool = false)
+function check_terminators(ir::IR, a::CFGBlocks; handlers::Bool = false)
     for x in a.order
         r = a.blocks[x]
         t = terminator(ir, r)

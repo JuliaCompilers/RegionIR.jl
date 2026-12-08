@@ -1,26 +1,6 @@
-# The blocks of a `cfg` operation as a graph: the one analysis of block-level control
-# flow, which the verifier, the lifts and normalization share. Blocks are numbered by
-# their position in the cfg's region list, so the entry is 1. A block's successors are
-# the targets of its terminator's edges that are blocks of the same cfg, one per edge,
-# in edge order. Reverse postorder and immediate dominators cover the blocks the entry
-# reaches; the functions work on any graph given as successor lists.
-
-"""
-    block_edges(ir, cfg, r) -> Vector{Edge}
-
-The edges of block `r`'s terminator that branch to blocks of `cfg`, in order.
-"""
-function block_edges(ir::IR, cfg::Op, r::Region)
-    t = terminator(ir, r)
-    out = Edge[]
-    (t === nothing || !isexplicit(ir, t)) && return out
-    base = ir.op_edges[t.id]
-    for k in 1:ir.op_nedges[t.id]
-        tg = ir.edge_target[base + k]
-        isentry(tg) && valid_region(ir, tg.id) && ir.reg_owner[tg.id] == cfg && push!(out, Edge(t, k))
-    end
-    return out
-end
+# The blocks of a `cfg` operation as a graph (`CFGBlocks`): the one analysis of
+# block-level control flow, which the verifier, the lifts and normalization share. The
+# functions after it work on any graph given as successor lists.
 
 # The number of each block of a cfg, by region: `index[r]`, `get(index, r, 0)` and
 # `haskey(index, r)` as for a `Dict{Region, Int}`, without hashing.
@@ -47,42 +27,57 @@ Base.length(l::Lists) = length(l.start) - 1
 Base.eachindex(l::Lists) = Base.OneTo(length(l))
 Base.iterate(l::Lists, i::Int = 1) = i > length(l) ? nothing : (l[i], i + 1)
 
-# Lists of the nodes `1:n` such that node `i` is in the list of `key(i)` (none if 0), in
-# increasing order.
-function group_by(key, n::Int)
+# The lists of nodes `1:n` that the `(node, item)` pairs give, each in the order of
+# `pairs`, which is iterated twice.
+function Lists{T}(n::Int, pairs) where {T}
     start = zeros(Int, n + 2)
-    for i in 1:n
-        k = key(i)
-        k == 0 || (start[k + 2] += 1)
+    for (k, _) in pairs
+        start[k + 2] += 1
     end
     start[1] = 1
     for k in 2:n+1
         start[k] += start[k - 1]
     end
     # (start[k + 1] is now where list k's next entry goes)
-    data = Vector{Int}(undef, start[n + 1] - 1 + start[n + 2])
-    for i in 1:n
-        k = key(i)
-        k == 0 && continue
-        data[start[k + 1]] = i
+    data = Vector{T}(undef, start[n + 1] - 1 + start[n + 2])
+    for (k, x) in pairs
+        data[start[k + 1]] = x
         start[k + 1] += 1
     end
     return Lists(data, resize!(start, n + 1))
 end
 
 """
-    cfg_blocks(ir, cfg) -> (blocks, index, succs, edges)
+    CFGBlocks(ir, cfg)
 
-The blocks of `cfg` in region-list order, the number of each (`index`), and per block
-its successors and the edges to them (parallel lists, one entry per edge).
+The blocks of `cfg` as a graph. `blocks` are in region-list order and numbered by it
+(`index`), so the entry is 1. Per block, `succs` are the blocks of `cfg` its
+terminator's edges branch to and `edges` those edges (parallel lists, one entry per
+edge, in edge order), and `preds` the blocks that branch to it (one per edge, in block
+order). `order` holds the blocks the entry reaches in reverse postorder, `rank` the
+position of each block in it (0 if not reached), and `idom` the immediate dominator of
+each (the entry is its own, 0 if not reached).
 """
-function cfg_blocks(ir::IR, cfg::Op)
+struct CFGBlocks
+    cfg::Op
+    blocks::Vector{Region}
+    index::BlockIndex
+    succs::Lists{Int}
+    edges::Lists{Edge}
+    preds::Lists{Int}
+    order::Vector{Int}
+    rank::Vector{Int}
+    idom::Vector{Int}
+end
+
+function CFGBlocks(ir::IR, cfg::Op)
     blocks = collect(regions(ir, cfg))
     n = length(blocks)
     number = zeros(Int32, nregions(ir))
     for (i, r) in enumerate(blocks)
         number[r.id] = i
     end
+    index = BlockIndex(number)
     start = Vector{Int}(undef, n + 1)
     succs = Int[]
     edges_ = Edge[]
@@ -93,34 +88,25 @@ function cfg_blocks(ir::IR, cfg::Op)
         base = ir.op_edges[t.id]
         for k in 1:ir.op_nedges[t.id]
             tg = ir.edge_target[base + k]
-            # (a block of `cfg` has a number; an entry of any other region does not)
-            isentry(tg) && 1 <= tg.id <= length(number) && number[tg.id] != 0 || continue
-            push!(succs, number[tg.id])
+            isentry(tg) || continue
+            d = get(index, Region(tg.id), 0)
+            d == 0 && continue
+            push!(succs, d)
             push!(edges_, Edge(t, k))
         end
     end
     start[n + 1] = length(succs) + 1
-    return blocks, BlockIndex(number), Lists(succs, start), Lists(edges_, copy(start))
+    succs = Lists(succs, start)
+    preds = predecessors(succs)
+    order, rank = reverse_postorder(succs)
+    idom = immediate_dominators(preds, order, rank)
+    return CFGBlocks(cfg, blocks, index, succs, Lists(edges_, copy(start)), preds, order,
+                     rank, idom)
 end
 
 """The predecessors of each node of a graph given by its successor lists, one per edge."""
-function predecessors(succs)
-    n = length(succs)
-    start = zeros(Int, n + 2)
-    for ss in succs, j in ss
-        start[j + 2] += 1
-    end
-    start[1] = 1
-    for j in 2:n+1
-        start[j] += start[j - 1]
-    end
-    data = Vector{Int}(undef, start[n + 1] - 1 + start[n + 2])
-    for i in 1:n, j in succs[i]
-        data[start[j + 1]] = i
-        start[j + 1] += 1
-    end
-    return Lists(data, resize!(start, n + 1))
-end
+predecessors(succs) =
+    Lists{Int}(length(succs), ((j, i) for i in eachindex(succs) for j in succs[i]))
 
 """
     reverse_postorder(succs, root=1) -> (order, rank)
@@ -208,10 +194,8 @@ The immediate dominator of each block of `cfg` that its entry reaches; the entry
 own.
 """
 function cfg_dominators(ir::IR, cfg::Op)
-    blocks, _, succs, _ = cfg_blocks(ir, cfg)
-    order, rank = reverse_postorder(succs)
-    idom = immediate_dominators(predecessors(succs), order, rank)
-    return Dict{Region, Region}(blocks[b] => blocks[idom[b]] for b in order)
+    g = CFGBlocks(ir, cfg)
+    return Dict{Region, Region}(g.blocks[b] => g.blocks[g.idom[b]] for b in g.order)
 end
 
 """
