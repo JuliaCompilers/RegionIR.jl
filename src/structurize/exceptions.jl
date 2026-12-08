@@ -101,12 +101,28 @@ outermost first; `pops` says which each block removes at its end, and is put in
 innermost-first order. Throws a `LiftError` for unbalanced handlers.
 """
 function handler_stacks(ir::IR, cfg::Op, pops::Dict{Region, Vector{Op}} = removals(ir, cfg))
-    first_block = first(regions(ir, cfg))
-    stacks = Dict{Region, Vector{Op}}(first_block => Op[])
-    work = [first_block]
+    blocks, _, succs, _ = cfg_blocks(ir, cfg)
+    stacks, reached = block_handler_stacks(ir, cfg, blocks, succs, pops)
+    # (in the order the blocks are reached, which decides the order of iteration)
+    out = Dict{Region, Vector{Op}}()
+    for b in reached
+        out[blocks[b]] = stacks[b]
+    end
+    return out
+end
+
+# The same for the blocks of `cfg` by number (`nothing` for a block not reached), and the
+# blocks in the order they are reached.
+function block_handler_stacks(ir::IR, cfg::Op, blocks::Vector{Region}, succs,
+                              pops::Dict{Region, Vector{Op}})
+    stacks = Union{Nothing, Vector{Op}}[nothing for _ in blocks]
+    stacks[1] = Op[]
+    reached = [1]
+    work = [1]
     while !isempty(work)
-        r = pop!(work)
-        s = copy(stacks[r])
+        b = pop!(work)
+        r = blocks[b]
+        s = copy(stacks[b])
         hs = get(pops, r, nothing)
         if hs !== nothing
             k = length(hs)
@@ -119,20 +135,20 @@ function handler_stacks(ir::IR, cfg::Op, pops::Dict{Region, Vector{Op}} = remova
         t = terminator(ir, r)
         t === nothing && continue
         enter = installs_handler(ir.ext, ir, t)
-        for (j, e) in enumerate(block_edges(ir, cfg, r))
+        for (j, d) in enumerate(succs[b])
             s2 = enter && j == 1 ? push!(copy(s), t) : s
-            d = entry_region(target(ir, e))
-            cur = get(stacks, d, nothing)
+            cur = stacks[d]
             if cur === nothing
                 stacks[d] = s2
                 push!(work, d)
+                push!(reached, d)
             elseif cur != s2
-                eh_error(ir, "unbalanced handlers: block $d is entered with different " *
-                             "active handlers", t)
+                eh_error(ir, "unbalanced handlers: block $(blocks[d]) is entered with " *
+                             "different active handlers", t)
             end
         end
     end
-    return stacks
+    return stacks, reached
 end
 
 """
@@ -263,9 +279,7 @@ isprefix(a::Vector{Op}, b::Union{Nothing, Vector{Op}}) =
 function eh_graph(ir::IR, H::Handlers, blocks::Vector{Region}, index::BlockIndex,
                   succs, preds, children, idom, loops::Dict{Int, Set{Int}})
     n = length(blocks)
-    cfg = owner(ir, first(blocks))
-    st = handler_stacks(ir, cfg, H.pops)
-    stack = Union{Nothing, Vector{Op}}[get(st, r, nothing) for r in blocks]
+    stack, _ = block_handler_stacks(ir, owner(ir, first(blocks)), blocks, succs, H.pops)
     out = Union{Nothing, Vector{Op}}[stack[b] === nothing ? nothing :
                                      stack[b][1:end-length(get(H.pops, blocks[b], Op[]))]
                                      for b in 1:n]
