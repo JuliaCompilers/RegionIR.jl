@@ -31,8 +31,6 @@ mutable struct JuliaInfo
     arg_flags::ValueMap{UInt32}     # flags of the phi a value stands for (a block
                                     # argument, or a result of a `block` or `if`)
     arg_loc::ValueMap{Loc}          # location of that phi
-    unused::OpMap{Bool}             # imported with `IR_FLAG_UNUSED` (see facts.jl)
-    arg_unused::ValueMap{Bool}      # the same for a phi
     rules::Any                      # `nothing` (Julia's semantics), or the verifier rules of
                                     # the consumer that converted the IR (see `setlayer!`)
     constants::Vector{Any}          # per binding of the IR's pool: what `known_constant`
@@ -45,7 +43,7 @@ JuliaInfo(argtypes, sptypes, meta, debuginfo, valid_worlds) =
     JuliaInfo(argtypes, sptypes, meta, debuginfo, valid_worlds,
               ValueMap{Any}(nothing), OpMap{Any}(CC.NoCallInfo()), OpMap{Any}(Any),
               OpMap{Bool}(false), ValueMap{UInt32}(UInt32(0)), ValueMap{Loc}(NO_LOC),
-              OpMap{Bool}(false), ValueMap{Bool}(false), nothing, Any[], nothing)
+              nothing, Any[], nothing)
 
 """The Julia layer's data of `ir`."""
 function julia_info(ir::IR)
@@ -197,7 +195,7 @@ function IR(code::CC.IRCode)
         st.ssa[i] = v
         T = stmts.type[i]
         T === CC.widenconst(T) || (info.lattice[v] = T)
-        info.arg_flags[v] = stmts.flag[i]
+        info.arg_flags[v] = stmts.flag[i] & ~UNUSED_FLAG
         info.arg_loc[v] = stmt_loc(code, i)
     end
 
@@ -210,15 +208,6 @@ function IR(code::CC.IRCode)
     end
     for (op, ids) in phics, (k, id) in enumerate(ids)
         write_word!(ir, Use(op, k), Operand(TAG_TOKEN, def(ir, st.ssa[id]).op.id))
-    end
-    # `IR_FLAG_UNUSED` is recorded apart from the flags (see facts.jl)
-    walk(ir) do op
-        for r in regions(ir, op), a in arguments(ir, r)
-            if info.arg_flags[a] & UNUSED_FLAG != 0
-                info.arg_unused[a] = true
-                info.arg_flags[a] &= ~UNUSED_FLAG
-            end
-        end
     end
     return ir
 end
@@ -291,10 +280,6 @@ function import_block!(st::Importer, blk::Int, r::Region, rs, region_of, phis, l
             import_expr!(st, b, stmt, W, flags)
         else
             emit!(b, K_JL_VALUE, Any[import_operand(st, stmt)], Any[W]; flags)
-        end
-        if stmts.flag[i] & UNUSED_FLAG != 0
-            info.unused[op] = true
-            st.info_op == NO_OP || (info.unused[st.info_op] = true)
         end
         res = only(results(ir, op))
         st.ssa[i] = res
@@ -370,7 +355,6 @@ function import_block!(st::Importer, blk::Int, r::Region, rs, region_of, phis, l
         end
         op
     end
-    stmts.flag[term] & UNUSED_FLAG == 0 || (info.unused[op] = true)
     T = stmts.type[term]
     if ir.op_nres[op.id] == 0
         T === Any || (info.stmt_type[op] = T)

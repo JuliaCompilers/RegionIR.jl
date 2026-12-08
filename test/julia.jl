@@ -32,8 +32,8 @@ end
 
 """
 Whether exporting the import of `a` gives back `a`, statement by statement: statements,
-types, flags, call info, locations, the CFG, and the function's metadata. Returns the
-differences.
+types, flags (but `IR_FLAG_UNUSED`, which import strips), call info, locations, the CFG,
+and the function's metadata. Returns the differences.
 """
 function differences(a::CC.IRCode, b::CC.IRCode)
     d = String[]
@@ -45,7 +45,7 @@ function differences(a::CC.IRCode, b::CC.IRCode)
             push!(d, "%$i: $(a.stmts.stmt[i]) became $(b.stmts.stmt[i])")
         a.stmts.type[i] == b.stmts.type[i] ||
             push!(d, "%$i: type $(a.stmts.type[i]) became $(b.stmts.type[i])")
-        a.stmts.flag[i] == b.stmts.flag[i] ||
+        a.stmts.flag[i] & ~RegionIR.UNUSED_FLAG == b.stmts.flag[i] ||
             push!(d, "%$i: flags $(a.stmts.flag[i]) became $(b.stmts.flag[i])")
         a.stmts.info[i] === b.stmts.info[i] ||
             push!(d, "%$i: call info $(a.stmts.info[i]) became $(b.stmts.info[i])")

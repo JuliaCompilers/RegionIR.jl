@@ -87,7 +87,6 @@ mutable struct Exporter
     ssa::Dict{Value, Int}
     opssa::Dict{Op, Int}                # the statement of an operation without results
                                         # (`cell_set`), or the `EnterNode` of a `try`
-    used::BitVector                     # per value: whether anything uses it
     sets::Dict{Value, Vector{Op}}       # the `cell_set`s of each cell
 end
 
@@ -106,13 +105,8 @@ function Exporter(ir::IR, info::JuliaInfo)
     end
     return Exporter(ir, info, OutBlock[], Dict{Target, Int}(), ExportTransfer[], Set{Target}(),
                     Set{Region}(), Any[], Any[], UInt32[], Any[], Loc[], UnitRange{Int}[],
-                    Dict{Value, Int}(), Dict{Op, Int}(), used_values(ir), sets)
+                    Dict{Value, Int}(), Dict{Op, Int}(), sets)
 end
-
-# `IR_FLAG_UNUSED` where import found it and the statement's values are still unused (a
-# terminator has none to use)
-unused_flag(ex::Exporter, was::Bool, vs) =
-    was && !any(v -> ex.used[v.id], vs) ? UNUSED_FLAG : UInt32(0)
 
 const NO_TARGET = Target(0x00, 0)
 
@@ -354,10 +348,11 @@ function emits_goto(ex::Exporter, bi::Int)
     return isempty(b.phis) && isempty(b.ops)        # a block needs a statement
 end
 
+# (`IR_FLAG_UNUSED` is never exported: see facts.jl)
 function push_stmt!(ex::Exporter, @nospecialize(stmt), @nospecialize(T), flag, @nospecialize(inf), loc)
     push!(ex.stmt, stmt)
     push!(ex.type, T)
-    push!(ex.flag, flag)
+    push!(ex.flag, flag & ~UNUSED_FLAG)
     push!(ex.info_, inf)
     push!(ex.loc, loc)
     return length(ex.stmt)
@@ -413,16 +408,15 @@ end
 function emit_block!(ex::Exporter, bi::Int, b::OutBlock)
     ir, info = ex.ir, ex.info
     for v in b.phis
-        flag = info.arg_flags[v] & ~UNUSED_FLAG | unused_flag(ex, info.arg_unused[v], (v,))
-        i = push_stmt!(ex, nothing, value_type(ex, v), flag, CC.NoCallInfo(), info.arg_loc[v])
+        i = push_stmt!(ex, nothing, value_type(ex, v), info.arg_flags[v], CC.NoCallInfo(),
+                       info.arg_loc[v])
         @assert i == ex.ssa[v]
     end
     for op in b.ops
         res = results(ir, op)
         T = isempty(res) ? info.stmt_type[op] :
             ir.op_kind[op.id] == K_CELL ? Union{} : value_type(ex, only(res))
-        flag = ir.op_flags[op.id] & ~UNUSED_FLAG | unused_flag(ex, info.unused[op], res)
-        i = push_stmt!(ex, export_stmt(ex, op, ir.op_kind[op.id]), T, flag,
+        i = push_stmt!(ex, export_stmt(ex, op, ir.op_kind[op.id]), T, ir.op_flags[op.id],
                        info.info[op], ir.op_loc[op.id])
         @assert i == (isempty(res) ? ex.opssa[op] : ex.ssa[only(res)])
     end
@@ -433,8 +427,8 @@ function emit_block!(ex::Exporter, bi::Int, b::OutBlock)
         handler = length(rs) == 2 ? ex.start[entry(rs[2])] : 0
         stmt = isempty(sc) ? Core.EnterNode(handler) :
                              Core.EnterNode(handler, export_operand(ex, sc[1]))
-        i = push_stmt!(ex, stmt, info.stmt_type[op], ir.op_flags[op.id] & ~UNUSED_FLAG,
-                       info.info[op], ir.op_loc[op.id])
+        i = push_stmt!(ex, stmt, info.stmt_type[op], ir.op_flags[op.id], info.info[op],
+                       ir.op_loc[op.id])
         @assert i == ex.opssa[op]
     elseif b.ends == END_LEAVE
         push_stmt!(ex, Expr(:leave, Any[Core.SSAValue(ex.opssa[t]) for t in b.leave]...),
@@ -474,10 +468,10 @@ function push_term!(ex::Exporter, op::Op, @nospecialize(stmt))
     res = results(ir, op)
     if isterminator(ir.op_kind[op.id])
         T = isempty(res) ? info.stmt_type[op] : value_type(ex, only(res))
-        flag = ir.op_flags[op.id] & ~UNUSED_FLAG | unused_flag(ex, info.unused[op], res)
+        flag = ir.op_flags[op.id]
         inf = info.info[op]
     else
-        T, flag, inf = Any, ir.op_flags[op.id] & ~UNUSED_FLAG, CC.NoCallInfo()
+        T, flag, inf = Any, ir.op_flags[op.id], CC.NoCallInfo()
     end
     return push_stmt!(ex, stmt, T, flag, inf, ir.op_loc[op.id])
 end
