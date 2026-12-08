@@ -108,14 +108,8 @@ the lift does not structure yet, stays a `cfg` island (`:exceptions`).
 struct ExitsBackend <: Backend end
 
 """
-RegionIR: the `:exits` round trip with `extract_continuations!` after the lift.
-`EXTRACT_LOOPS` counts what happened to each loop.
-"""
-struct ExtractBackend <: Backend end
-
-"""
-RegionIR: the `:exits` round trip with `extract_continuations!` and `form_ifelse!` after
-the lift, as a C emitter would run them. `IFELSE_CONVERTED` counts the `break`s replaced.
+RegionIR: the `:exits` round trip with `form_ifelse!` after the lift, as a C emitter
+would run it. `IFELSE_CONVERTED` counts the `break`s replaced.
 """
 struct IfElseBackend <: Backend end
 
@@ -132,21 +126,18 @@ const LEGACY = LegacyBackend()
 const CFG = CFGBackend()
 const EXITS = ExitsBackend()
 const SINGLE = SingleBackend()
-const EXTRACT = ExtractBackend()
 const IFELSE = IfElseBackend()
-const BACKENDS = Backend[LEGACY, CFG, EXITS, SINGLE, EXTRACT, IFELSE]
+const BACKENDS = Backend[LEGACY, CFG, EXITS, SINGLE, IFELSE]
 
 Base.nameof(::LegacyBackend) = :legacy
 Base.nameof(::CFGBackend) = :cfg
 Base.nameof(::ExitsBackend) = :exits
 Base.nameof(::SingleBackend) = :single
-Base.nameof(::ExtractBackend) = :extract
 Base.nameof(::IfElseBackend) = :ifelse
 
 const EXITS_OUTCOMES = Dict{Symbol, Int}()
 const SINGLE_OUTCOMES = Dict{Symbol, Int}()
 const SINGLE_PROMOTED = Dict(:fors => 0, :whiles => 0)
-const EXTRACT_LOOPS = Dict{Symbol, Int}()
 const IFELSE_CONVERTED = Ref(0)
 const EXITS_LAST = Ref(:none)       # the outcome of the latest round trip (either lift)
 
@@ -182,17 +173,8 @@ function roundtrip(::ExitsBackend, ir::CC.IRCode; kwargs...)
     RegionIR.verify(r; profile = :exits, islands = outcome in (:accepted, :muxed) ? :forbid : :allow)
     return CC.IRCode(r)
 end
-function roundtrip(::ExtractBackend, ir::CC.IRCode; kwargs...)
-    r, outcome = lift_exits(ir)
-    for (_, o) in RegionIR.extract_continuations!(r)
-        EXTRACT_LOOPS[o] = get(EXTRACT_LOOPS, o, 0) + 1
-    end
-    RegionIR.verify(r; profile = :exits, islands = outcome in (:accepted, :muxed) ? :forbid : :allow)
-    return CC.IRCode(r)
-end
 function roundtrip(::IfElseBackend, ir::CC.IRCode; kwargs...)
     r, outcome = lift_exits(ir)
-    RegionIR.extract_continuations!(r)
     IFELSE_CONVERTED[] += RegionIR.form_ifelse!(r)
     RegionIR.verify(r; profile = :exits, islands = outcome in (:accepted, :muxed) ? :forbid : :allow)
     return CC.IRCode(r)

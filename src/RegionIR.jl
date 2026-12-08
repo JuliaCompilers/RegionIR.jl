@@ -28,8 +28,7 @@ public IR, Op, Value, Region, Use, Edge, Target, Slot, Kind, Operand,
        known_constant, callee, source_location, SourceLocation, imported_statement,
        statement,
        LiftError, natural_loop, expand_loops!, expand_loop!, promote_loops!,
-       add_carry!, remove_carry!, add_payload!, remove_payload!, extract_continuations!,
-       form_ifelse!
+       add_carry!, remove_carry!, add_payload!, remove_payload!, form_ifelse!
 
 # the core: no dependency on the Julia compiler
 include("core/ids.jl")
@@ -59,7 +58,6 @@ include("structurize/normalize.jl")
 include("structurize/single.jl")
 include("structurize/profiles.jl")
 include("structurize/loops.jl")
-include("structurize/extract.jl")
 include("structurize/ifelse.jl")
 
 # the Julia layer: the `julia` dialect, import from and export to `IRCode`

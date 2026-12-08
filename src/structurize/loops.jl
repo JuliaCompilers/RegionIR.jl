@@ -19,11 +19,7 @@ An operation that neither names regions for `continue` nor hands control from it
 regions back around to one of them is not a loop; a loop none of whose latches control
 reaches has an empty natural loop.
 """
-natural_loop(ir::IR, loop::Op) = last(loop_reach(ir, loop))
-
-# The operations inside `loop` that control reaches from its entry, and those of them in
-# its natural loop.
-function loop_reach(ir::IR, loop::Op)
+function natural_loop(ir::IR, loop::Op)
     checkop(ir, loop)
     isloop(ir, loop) || throw(ArgumentError("$loop ($(ir.op_kind[loop.id])) is not a loop"))
     own = regions(ir, loop)
@@ -111,7 +107,7 @@ function loop_reach(ir::IR, loop::Op)
         end
         union!(result, inloop)
     end
-    return seen, result
+    return result
 end
 
 # Whether control can come back into a region of `loop` from inside it, judged from its

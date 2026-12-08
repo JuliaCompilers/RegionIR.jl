@@ -3,7 +3,7 @@
 
 using RegionIR: IR, ROOT, Op, Literal, Builder, add!, kind, ops, regions, operands, results,
                 arguments, edges, target, walk, verify, completion, completed_op,
-                form_ifelse!, extract_continuations!, code_structured, loop!, if!, block!,
+                form_ifelse!, code_structured, loop!, if!, block!,
                 yield!, break!, continue!, return!, value!, unreachable!,
                 K_LOOP, K_BLOCK, K_IF, K_YIELD, K_BREAK, K_RETURN
 
@@ -14,14 +14,12 @@ ie_target(ir, b) = completed_op(target(ir, only(edges(ir, b))))
 # `break`s to a `block` or an `if`: what a C emitter spells `goto`, unless it falls out
 ie_jumps(ir) = count(b -> kind(ir, ie_target(ir, b)) != K_LOOP, ie_ops(ir, K_BREAK))
 
-# Lift `f` at `tt` (extracting loop continuations first), run the pass, verify, and
-# compare the export with `f` on every input.
-function ifelse_matches(f, tt, inputs; extract = true)
+# Lift `f` at `tt`, run the pass, verify, and compare the export with `f` on every input.
+function ifelse_matches(f, tt, inputs)
     ir, _ = only(code_structured(f, tt))
-    return ifelse_matches(f, ir, inputs; extract)
+    return ifelse_matches(f, ir, inputs)
 end
-function ifelse_matches(f, ir::IR, inputs; extract = true)
-    extract && extract_continuations!(ir)
+function ifelse_matches(f, ir::IR, inputs)
     n = form_ifelse!(ir)
     verify(ir; profile = :exits)
     oc = rt_lower(CC.IRCode(ir))
@@ -220,11 +218,9 @@ end
 
 @testset "guards in a loop" begin
     inputs = [([1, 2, 3], 2), ([1, -2, 3], 3), ([1, 2], 9), (Int[], 1)]
-    for extract in (true, false)
-        ok, ir, n = ifelse_matches(ie_loop, Tuple{Vector{Int}, Int}, inputs; extract)
-        @test ok && n > 0
-        @test form_ifelse!(ir) == 0
-    end
+    ok, ir, n = ifelse_matches(ie_loop, Tuple{Vector{Int}, Int}, inputs)
+    @test ok && n > 0
+    @test form_ifelse!(ir) == 0
 end
 
 @testset "Base functions" begin
