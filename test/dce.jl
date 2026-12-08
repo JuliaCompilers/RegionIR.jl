@@ -27,6 +27,9 @@ const DCE_TERM = RegionIR.register_kind!(:ext, :dce_term; results = 1, regions =
     owner = RegionIR.RegionOwner(entry_successors = (ir, op) -> [RegionIR.entry(only(regions(ir, op)))],
                                  region_successors = (ir, op, r) -> [RegionIR.completion(op)]))
 
+# A binding no one defines: reading it throws, so erasing a read would hide that.
+const DCE_UNDEFINED = GlobalRef(@__MODULE__, :dce_undefined_global)
+
 @testset "dce" begin
 
 @testset "removable" begin
@@ -219,6 +222,19 @@ end
     verify(ir)
     @test dce!(ir) == (; ops = 0, slots = 0)
     verify(ir)
+end
+
+@testset "a binding read stays" begin
+    # a dead operation of a kind that claims removability for its action
+    ir = IR([Int])
+    x, = arguments(ir, ROOT)
+    b = Builder(ir)
+    read = value!(b, K_TEST_ADD, x, DCE_UNDEFINED; type = Int)
+    value!(b, K_TEST_ADD, x, Literal(1); type = Int)
+    return!(b, x)
+    @test !removable(ir, RegionIR.def(ir, read).op)
+    @test dce!(ir) == (; ops = 1, slots = 0)
+    @test isalive(ir, RegionIR.def(ir, read).op)
 end
 
 @testset "Julia functions" begin

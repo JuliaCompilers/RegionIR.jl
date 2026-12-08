@@ -35,7 +35,9 @@ const REMOVABLE = UInt32(CC.IR_FLAGS_REMOVABLE)
 julia_removable(ir::IR, op::Op) =
     ir.op_flags[op.id] & REMOVABLE == REMOVABLE && terminates(ir, op)
 
-# What a Julia statement does: removable from inference's flags; nothing else claimed.
+# What a Julia statement does: removable from inference's flags, which saw the whole
+# statement where it was, operands included; nothing else claimed. (`effects` adds what
+# reading a binding operand does.)
 julia_summary(ir::IR, op::Op) =
     (; removable = julia_removable(ir, op), speculatable = false, repeatable = false,
      memory = :write)
@@ -48,23 +50,23 @@ const julia_unknown = (; removable = false, speculatable = false, repeatable = f
 # imported flags are not (they may rest on a test that dominated the call): the callee
 # and the operand types give it (`movable`). Inference's consistency and effect-freedom
 # say the call gives the same result for the same operands, without effects; a removable
-# one of those, or a movable one, touches no memory.
+# one of those, or a movable one, touches no memory. (`effects` adds what evaluating a
+# binding, a binding partition or an expression among the operands does.)
 function julia_call_summary(ir::IR, op::Op)
     ir.ext isa JuliaInfo || return julia_unknown       # no facts: claim nothing
     removable = julia_removable(ir, op)
-    # (a callee or argument read from a binding, or evaluated in place, is read where
-    # the call runs, and may fail)
-    speculatable = all(o -> evaluated_once(ir, o), words(ir, op)) && movable(ir, op)
+    # (a callee or argument read through a binding is never speculated, see `effects`:
+    # the proof is not made, and the memory class rests on inference's flags alone)
+    speculatable = !any(isbinding, words(ir, op)) && movable(ir, op)
     repeatable = ir.op_flags[op.id] & STABLE == STABLE
     memory = speculatable || repeatable && removable ? :none : :write
     return (; removable, speculatable, repeatable, memory)
 end
 
-# A `pi` only refines its value's type: no memory, but never speculatable (the
-# refinement rests on where it is). A value statement reads its global, if it names one.
-pi_summary(ir::IR, op::Op) = (; julia_summary(ir, op)..., memory = :none)
-value_summary(ir::IR, op::Op) =
-    (; julia_summary(ir, op)..., memory = isbinding(words(ir, op)[1]) ? :read : :none)
+# A `pi` only refines its value's type, and a value statement is its value: no memory,
+# but never speculatable (a refinement rests on where it is). Reading a global is what
+# `effects` adds.
+value_summary(ir::IR, op::Op) = (; julia_summary(ir, op)..., memory = :none)
 
 function register_head!(head::Symbol, class::CodecClass; name::Symbol = head,
                         summary = julia_summary)
@@ -105,7 +107,7 @@ const K_JL_INVOKE_MODIFY = register_kind!(:julia, :invoke_modify; operands = [VA
 
 # `PiNode`: the value, refined to the `type` attribute.
 const K_JL_PI = register_kind!(:julia, :pi; operands = [:value], results = 1,
-                               attributes = [:type => Any], summary = pi_summary)
+                               attributes = [:type => Any], summary = value_summary)
 
 # A statement that is just a value: an `SSAValue`, `Argument`, `GlobalRef` (a read of
 # the global) or literal in statement position, including the `nothing` of a deleted
@@ -113,17 +115,16 @@ const K_JL_PI = register_kind!(:julia, :pi; operands = [:value], results = 1,
 const K_JL_VALUE = register_kind!(:julia, :value; operands = [:value], results = 1,
                                   summary = value_summary)
 
-check_bool_summary(ir::IR, op::Op) =
-    (; removable = false, speculatable = false, repeatable = true,
-     memory = evaluated_once(ir, words(ir, op)[1]) ? :none : :read)
+const CHECK_BOOL_SUMMARY = (; removable = false, speculatable = false, repeatable = true,
+                            memory = :none)
 
 # `check_bool %c`: `c`, which must be a `Bool`; otherwise it throws the `TypeError` a
 # Julia branch on `c` throws. The importer puts it in front of a `GotoIfNot` whose
 # condition is not known to be a `Bool`, so that `core.if` and `core.condbr` never throw;
-# export folds it back into the branch (see export.jl). Checking a global, or anything
-# Julia evaluates in place, reads it.
+# export folds it back into the branch (see export.jl). What evaluating its operand does
+# (reading a global, running an expression) `effects` adds.
 const K_JL_CHECK_BOOL = register_kind!(:julia, :check_bool; operands = [:value], results = 1,
-                                       summary = check_bool_summary)
+                                       summary = CHECK_BOOL_SUMMARY)
 
 # Whether a branch on `cond` (an operand in its public form) cannot throw: a `Bool`
 # literal, quoted or not, or a value whose type is within `Bool` (`Union{}`: one that is

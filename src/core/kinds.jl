@@ -174,13 +174,17 @@ end
 
 const MEMORY_CLASSES = (:none, :read, :write, :ordered)
 
+# A summary, as `effects` reads it.
+const Summary = @NamedTuple{removable::Bool, speculatable::Bool, repeatable::Bool,
+                             memory::Symbol}
+
 function check_summary(dialect, name, s::NamedTuple)
     (; removable, speculatable, repeatable, memory) = s
     keys(s) == (:removable, :speculatable, :repeatable, :memory) &&
         removable isa Bool && speculatable isa Bool && repeatable isa Bool &&
         memory in MEMORY_CLASSES ||
         error("$dialect.$name: a summary is `(; removable::Bool, speculatable::Bool, repeatable::Bool, memory)` with `memory` one of $MEMORY_CLASSES")
-    return s
+    return Summary((removable, speculatable, repeatable, memory))
 end
 
 """
@@ -205,11 +209,13 @@ given, returns the problems with `op` that the description cannot express (which
 terminator ends each region, operand relations), as strings; the verifier reports them.
 Only [`verify`](@ref) runs it, on IR that is otherwise well formed.
 
-`summary` says what running an operation of the kind does, for the effect queries
-([`removable`](@ref), [`speculatable`](@ref), [`interferes`](@ref)) and the passes:
+`summary` says what running an operation of the kind does, for [`effects`](@ref) and
+the queries and passes derived from it, and is the only way a kind describes that:
 a `NamedTuple` `(; removable, speculatable, repeatable, memory)`, or a function
-`(ir, op) -> NamedTuple` for a kind whose operations differ. `removable`: it may be
-erased when nothing uses its results (it has no effect, does not throw, terminates).
+`(ir, op) -> NamedTuple` for a kind whose operations differ. A constant answers for the
+operation's action on its operands; a function answers for its whole evaluation, operands
+included (see [`effects`](@ref) for what reading a binding operand adds). `removable`: it
+may be erased when nothing uses its results (it has no effect, does not throw, terminates).
 `speculatable`: it may also run where it did not, and then gives the same result as
 where it did. `repeatable`: run again with the same operands and the same memory, it
 gives the same result and has no effect (it may throw). `memory`: `:none` (it neither
@@ -268,7 +274,7 @@ function register_kind!(dialect::Symbol, name::Symbol;
     removable && summary !== nothing &&
         error("$dialect.$name: give `removable` in the `summary`")
     if summary === nothing
-        summary = (; removable, speculatable = false, repeatable = false, memory = :write)
+        summary = Summary((removable, false, false, :write))
     elseif summary isa NamedTuple
         summary = check_summary(dialect, name, summary)
     end

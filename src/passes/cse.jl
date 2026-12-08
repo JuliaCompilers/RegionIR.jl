@@ -1,18 +1,17 @@
 # Common-subexpression elimination over any IR whose kinds describe their effects
-# (`register_kind!`'s summary), after LLVM's EarlyCSE and MLIR's CSE: one walk in
+# (`effects`), after LLVM's EarlyCSE and MLIR's CSE: one walk in
 # program order keeps a table of the operations seen so far, keyed by what they compute,
 # and an operation that computes the same as one in the table is replaced by it. Lexical
 # visibility (PLAN §3.5) makes an operation visible to the rest of its region and to the
 # regions nested in it, so each region extends a copy of its owner's table: what one arm
 # of an `if` computes is not visible to the other, nor after the `if`.
 #
-# An operation qualifies when its kind says it is removable and repeatable and touches no
-# memory, so the earlier one gives the same result and the later one can go, and when
-# it owns no regions, is not a terminator and no token names it. It computes the same as
-# another operation of its kind with the same operands, attributes and result types.
-# Everything compares by identity (`===`: literals are interned so); a binding may change
-# between the two, and an expression Julia evaluates in place of an argument is
-# evaluated where it is used, so an operation with either operand is left alone.
+# An operation qualifies when its effects say it is removable and repeatable and touches
+# no memory, so the earlier one gives the same result and the later one can go, and when
+# it owns no regions, is not a terminator and no token names it. (Reading a binding
+# operand is a memory read, see `effects`.) It computes the same as another operation of
+# its kind with the same operands, attributes and result types. Everything compares by
+# identity (`===`: literals are interned so).
 
 # A key compared by `===`, as the operands are: `isequal` would merge attributes or types
 # that differ (`1` and `1.0`).
@@ -58,9 +57,7 @@ end
 function cse_key(ir::IR, op::Op)
     k = ir.op_kind[op.id]
     isterminator(k) && return nothing
-    s = effect_summary(ir, op)
+    s = effects(ir, op)
     s.removable && s.repeatable && s.memory === :none || return nothing
-    os = words(ir, op)
-    all(o -> evaluated_once(ir, o), os) || return nothing
-    return Same((k, Tuple(os), ir.op_attrs[op.id], Tuple(type(ir, v) for v in results(ir, op))))
+    return Same((k, Tuple(words(ir, op)), ir.op_attrs[op.id], Tuple(type(ir, v) for v in results(ir, op))))
 end

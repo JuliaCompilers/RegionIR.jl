@@ -1,6 +1,6 @@
-# Dead-code elimination over any IR whose kinds answer `removable` and whose owners
-# describe their transfers (the region-owner interface): nothing here names a kind but
-# to decide which owners' signatures it may shorten.
+# Dead-code elimination over any IR whose kinds describe their effects (`effects`) and
+# whose owners describe their transfers (the region-owner interface): nothing here names
+# a kind but to decide which owners' signatures it may shorten.
 #
 # Liveness, after cuTile's `dce_pass!`:
 # - an operation that is not removable is live, and so is every `return`, `unreachable`
@@ -66,7 +66,7 @@ function dce!(ir::IR)
                 (ir.op_nedges[op.id] == 0 ||
                  any(e -> target_owner(ir, target(ir, e)) === nothing, edges(ir, op))) &&
                 mark_op!(L, op)
-        elseif !removable_itself(ir, op)
+        elseif !effects(ir, op).removable
             mark_op!(L, op)
         end
     end

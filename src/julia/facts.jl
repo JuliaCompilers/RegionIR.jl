@@ -94,7 +94,8 @@ end
 # partition, an expression such as `boundscheck` or `static_parameter`) would then be
 # evaluated at every use of the argument instead of once on the edge, so it is not.
 function aliasable(info::JuliaInfo, ir::IR, arg::Value, input::Operand)
-    (isvalue(input) || isliteral(input)) && evaluated_once(ir, input) || return false
+    isvalue(input) || isliteral(input) && in_place(info, literal(ir, input)) === nothing ||
+        return false
     input == Operand(arg) && return true
     return CC.:⊑(CC.fallback_lattice, operand_lattice(info, ir, input),
                  operand_lattice(info, ir, Operand(arg)))

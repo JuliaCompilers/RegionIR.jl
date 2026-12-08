@@ -1,6 +1,6 @@
-# Loop-invariant code motion over any IR whose kinds describe their effects
-# (`register_kind!`'s summary) and whose owners describe their transfers, after LLVM's and
-# MLIR's LICM. A loop is an operation whose regions can be entered again (`isloop`).
+# Loop-invariant code motion over any IR whose kinds describe their effects (`effects`)
+# and whose owners describe their transfers, after LLVM's and MLIR's LICM. A loop is an
+# operation whose regions can be entered again (`isloop`).
 # Loops are visited innermost first; an operation directly in a loop's regions moves to
 # just before the loop when it may run where it did not (speculatable: the loop may not
 # run at all), one evaluation serves every iteration (repeatable), every operand is
@@ -43,15 +43,16 @@ function collect_loops!(out::Vector{Op}, ir::IR, r::Region)
 end
 
 function hoist!(ir::IR, lp::Op)
-    writes = nothing        # the memory classes in the loop, with their operations
+    classes = nothing       # the memory classes of the loop and what it holds
     moved = 0
     for r in regions(ir, lp), op in collect(ops(ir, r))
-        invariant(ir, op, lp) || continue
-        m = effect_summary(ir, op).memory
+        s = invariant(ir, op, lp)
+        s === nothing && continue
+        m = s.memory
         if m !== :none
-            writes === nothing && (writes = loop_memory(ir, lp))
+            classes === nothing && (classes = memory_classes(ir, lp))
             mine = (m, kindinfo(ir.op_kind[op.id]).dialect)
-            any(((x, c),) -> x != op && conflict(mine, c), writes) && continue
+            any(c -> conflict(mine, c), classes) && continue
         end
         move!(ir, op, before(lp))
         moved += 1
@@ -59,31 +60,21 @@ function hoist!(ir::IR, lp::Op)
     return moved
 end
 
-# Whether `op`, in a region of `lp`, could run once before it instead.
+# The effects of `op`, in a region of `lp`, if it could run once before it instead;
+# otherwise `nothing`.
 function invariant(ir::IR, op::Op, lp::Op)
-    isterminator(ir.op_kind[op.id]) && return false
-    ir.op_regions[op.id] == 0 || return false
-    s = effect_summary(ir, op)
-    s.speculatable && s.repeatable || return false
+    isterminator(ir.op_kind[op.id]) && return nothing
+    ir.op_regions[op.id] == 0 || return nothing
+    s = effects(ir, op)
+    s.speculatable && s.repeatable || return nothing
     for o in all_words(ir, op)
         if isvalue(o)
             d = def(ir, value(o))
             r = d isa ResultOf ? ir.op_parent[d.op.id] : d.region
-            any(lr -> encloses(ir, lr, r), regions(ir, lp)) && return false
-        elseif istoken(o) || !evaluated_once(ir, o)
-            return false
+            any(lr -> encloses(ir, lr, r), regions(ir, lp)) && return nothing
+        elseif istoken(o)
+            return nothing
         end
     end
-    return true
-end
-
-# The operations that touch memory while `lp` runs, with their class and dialect: `lp`
-# itself (what it does on entry and between its regions) and everything in its regions.
-function loop_memory(ir::IR, lp::Op)
-    out = Tuple{Op, Tuple{Symbol, Symbol}}[]
-    add(op) = (m = effect_summary(ir, op).memory;
-               m === :none || push!(out, (op, (m, kindinfo(ir.op_kind[op.id]).dialect))))
-    add(lp)
-    foreach(r -> walk(add, ir, r), regions(ir, lp))
-    return out
+    return s
 end
