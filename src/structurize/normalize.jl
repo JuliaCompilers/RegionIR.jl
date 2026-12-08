@@ -254,17 +254,11 @@ stands for `v` at that use, evaluating its definition again, and return its valu
 """
 rematerialize!(@nospecialize(ext), b::Builder, v::Value) = nothing
 
-"""
-    rematerializable(ext, ir, v::Value) -> Bool
-
-Whether [`rematerialize!`](@ref) can stand in for `v`, asked before anything changes.
-"""
-rematerializable(@nospecialize(ext), ir::IR, v::Value) = false
-
 # The single-exit lift makes a value defined in a loop and used after it a result of the
 # loop. A value the layer says must not cross a transfer (`carriable`) is evaluated again
 # (`rematerialize!`) right before each use outside a loop it is defined in instead, so
-# that only what its definition reads crosses the loop's exit.
+# that only what its definition reads crosses the loop's exit; a `LiftError` if the layer
+# cannot.
 function localize_uncarriable!(ir::IR, cfg::Op)
     vals = Value[]
     for r in regions(ir, cfg), op in ops(ir, r), v in results(ir, op)
@@ -283,7 +277,9 @@ function localize_uncarriable!(ir::IR, cfg::Op)
                 isvalue(o) && value(o) == v || continue
                 b = Builder(ir, before(op); loc = ir.op_loc[op.id])
                 w = rematerialize!(ir.ext, b, v)
-                w === nothing || write_word!(ir, Use(op, i), Operand(w))
+                w === nothing && throw(LiftError(ir, :unsupported, "$v may not cross a " *
+                                       "transfer, and the layer cannot evaluate it again", op))
+                write_word!(ir, Use(op, i), Operand(w))
             end
         end
     end

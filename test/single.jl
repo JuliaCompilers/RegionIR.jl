@@ -297,6 +297,10 @@ end
     k = findfirst(st -> Meta.isexpr(st, :gc_preserve_begin), code.stmts.stmt)
     code.stmts.stmt[k] = Expr(:gc_preserve_begin, Expr(:static_parameter, 1))
     check(nothing, code, [])
+    # an expression that is not one statement of its own: not evaluated again, refused
+    code.stmts.stmt[k] = Expr(:gc_preserve_begin, Expr(:call, GlobalRef(Base, :identity), 1))
+    err = try RegionIR.lift!(IR(code); profile = :single_exit) catch e; e end
+    @test err isa RegionIR.LiftError && contains(err.message, "evaluate it again")
 end
 
 @testset "profile" begin

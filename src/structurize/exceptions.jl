@@ -560,13 +560,12 @@ function reduce_try!(ir::IR, cfg::Op, H::Handlers, enter::Op)
     # a value that may not cross a transfer (`carriable`) is evaluated again where it is
     # read instead, if the layer can (`rematerialize!`); what that reads is read there
     for v in filter(v -> !carriable(ir.ext, ir, v), escaping)
-        rematerializable(ir.ext, ir, v) ||
-            eh_error(ir, "$v may not cross a transfer out of the try, and the layer cannot " *
-                         "evaluate it again", Op(ir.val_def[v.id] > 0 ? ir.val_def[v.id] : 0))
         for y in past, (op, i) in block_words(ir, g.blocks[y])
             o = word(ir, op, i)
             isvalue(o) && value(o) == v || continue
             w = rematerialize!(ir.ext, Builder(ir, before(op); loc = ir.op_loc[op.id]), v)
+            w === nothing && eh_error(ir, "$v may not cross a transfer out of the try, and " *
+                                          "the layer cannot evaluate it again", op)
             write_word!(ir, Use(op, i), Operand(w))
         end
     end
@@ -624,10 +623,9 @@ function carry_try_values!(ir::IR)
     while k <= length(late)
         op, i, v = late[k]
         if !carriable(ir.ext, ir, v)
-            rematerializable(ir.ext, ir, v) ||
-                eh_error(ir, "$v may not cross a transfer out of its try, and the layer " *
-                             "cannot evaluate it again", op)
             w = rematerialize!(ir.ext, Builder(ir, before(op); loc = ir.op_loc[op.id]), v)
+            w === nothing && eh_error(ir, "$v may not cross a transfer out of its try, and " *
+                                          "the layer cannot evaluate it again", op)
             setoperand!(ir, Use(op, i), w)
             d = Op(ir.val_def[w.id])
             for (j, o) in enumerate(all_words(ir, d))
