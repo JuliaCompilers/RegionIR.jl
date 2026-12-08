@@ -77,6 +77,46 @@ Base.iterate(::PrEqualityContinues, s::UInt8) = s == 0x03 ? (s + 0x01, s + 0x01)
 
 @noinline pr_opaque_range(a, b) = a:b
 
+# Ranges with a step whose `last` is computed as a consumer's overlay of Base's
+# `steprange_last` does (`:tile`, cuTile's: an unsigned remainder through bitcasts, no
+# throwing path), or wrongly: off the step grid (`:offgrid`), or with the emptiness test's
+# polarity inverted (`:inverted`). `iterate` is Base's for an `OrdinalRange`.
+struct PrRange{How, T} <: OrdinalRange{T, T}
+    start::T
+    step::T
+    stop::T
+    PrRange{How}(a::T, s::T, b::T) where {How, T} = new{How, T}(a, s, pr_last(Val(How), a, s, b))
+end
+Base.first(r::PrRange) = r.start
+Base.step(r::PrRange) = r.step
+Base.last(r::PrRange) = r.stop
+Base.isempty(r::PrRange) = (r.start != r.stop) & ((r.step > zero(r.step)) != (r.stop > r.start))
+Base.isempty(r::PrRange{:inverted}) =
+    !((r.start != r.stop) & ((r.step > zero(r.step)) != (r.stop > r.start)))
+@inline function pr_last(::Union{Val{:tile}, Val{:inverted}}, start::T, step::T, stop::T) where {T}
+    U = unsigned(T)
+    I = Core.Intrinsics
+    stop == start && return stop
+    if step > zero(step)
+        stop < start && return start - oneunit(step)
+        remain = I.bitcast(T, I.urem_int(I.bitcast(U, stop - start), I.bitcast(U, step)))
+        return stop - remain
+    else
+        stop > start && return start + oneunit(step)
+        remain = I.bitcast(T, I.urem_int(I.bitcast(U, start - stop), I.bitcast(U, -step)))
+        return stop + remain
+    end
+end
+@inline pr_last(::Val{:offgrid}, start::T, step::T, stop::T) where {T} =
+    stop == start ? stop : stop < start ? start - oneunit(step) : stop - oneunit(step)
+# the remainder of a difference that went through `Bool`, which keeps its lowest bit
+@inline function pr_last(::Val{:boolcast}, start::T, step::T, stop::T) where {T}
+    I = Core.Intrinsics
+    stop == start && return stop
+    stop < start && return start - oneunit(step)
+    return stop - I.urem_int(I.bitcast(T, I.bitcast(Bool, stop - start)), step)
+end
+
 # Julia's inlined unit-range `iterate` as a hand-built CFG (the shape 1.11 and 1.12
 # lower `for i in first:upper` to): the entry guard, and in the loop a branch yielding
 # `(next, done)`, `not_int(done)` and the exit branch, the loop on the flag's false
@@ -387,6 +427,85 @@ end
     end
 end
 
+# Julia 1.15 tests a `StepRange` for emptiness on its endpoints (`_isemptyrange`) and
+# takes the difference with `-%`; the proof does not read that shape yet, so Base's
+# stepped ranges stay loops there (computing the same). cuTile's overlays are unaffected.
+BASE_STEPRANGE_PROVED = !isdefined(Base, :_isemptyrange)
+
+@testset "stepped ranges" begin
+    # A constant positive step: on every path into the loop, Julia's emptiness test and
+    # the `if`s of `steprange_last` prove `first <= last` with `last` on the step grid.
+    # Each function folds the visited sequence into a number and is compared with Julia
+    # on every pair of 8-bit arguments, both ends of the type included.
+    seq(h, k) = 31h + Int(k) + 1
+    i8_one(n::Int8, ::Int8) = (h = 0; for k in Int8(1):Int8(3):n; h = seq(h, k); end; h)
+    i8_top(n::Int8, ::Int8) = (h = 0; for k in Int8(120):Int8(3):n; h = seq(h, k); end; h)
+    u8_one(n::UInt8, ::UInt8) = (h = 0; for k in 0x01:0x03:n; h = seq(h, k); end; h)
+    u8_var(a::UInt8, n::UInt8) = (h = 0; for k in a:0x05:n; h = seq(h, k); end; h)
+    tile_i8(a::Int8, n::Int8) = (h = 0; for k in PrRange{:tile}(a, Int8(3), n); h = seq(h, k); end; h)
+    tile_u8(a::UInt8, n::UInt8) = (h = 0; for k in PrRange{:tile}(a, 0x02, n); h = seq(h, k); end; h)
+    # Base's signed remainder of a difference that may wrap (a variable or negative start)
+    # goes through an opaque `overflow_case`: not proved, and computed the same
+    i8_var(a::Int8, n::Int8) = (h = 0; for k in a:Int8(3):n; h = seq(h, k); end; h)
+    i8_neg(n::Int8, ::Int8) = (h = 0; for k in Int8(-3):Int8(3):n; h = seq(h, k); end; h)
+    # the sweeps include ranges whose last element is `typemax`
+    @test last(Int8(1):Int8(3):Int8(127)) == typemax(Int8)
+    @test last(0x00:0x05:0xff) == last(0x01:0x02:0xff) == typemax(UInt8)
+    for (f, T, nfor) in ((i8_one, Int8, 1), (i8_top, Int8, 1), (u8_one, UInt8, 1),
+                         (u8_var, UInt8, 1), (tile_i8, Int8, 1), (tile_u8, UInt8, 1),
+                         (i8_var, Int8, 0), (i8_neg, Int8, 0))
+        ir = promoted(f, Tuple{T, T})
+        if nfor == 1 && !(f in (tile_i8, tile_u8)) && !BASE_STEPRANGE_PROVED
+            @test_broken pr_count(ir) == (fors = nfor, whiles = 0, loops = 1 - nfor)
+        else
+            @test pr_count(ir) == (fors = nfor, whiles = 0, loops = 1 - nfor)
+        end
+        @test all(inclusive_flags(ir))
+        @test promoted_matches(f, [(a, n) for a in typemin(T):typemax(T) for n in typemin(T):typemax(T)])
+    end
+    # the shape of cuTile's StepRange kernel, at the ends of `Int32`
+    i32(n::Int32) = (h = 0; for k in Int32(1):Int32(2):n; h = seq(h, k); end; h)
+    ir = promoted(i32, Tuple{Int32})
+    @test pr_count(ir) == (fors = 1, whiles = 0, loops = 0) broken = !BASE_STEPRANGE_PROVED
+    @test promoted_matches(i32, [(Int32(n),) for n in (typemin(Int32), -1, 0, 1, 2, 3, 4, 100,
+                                                       typemax(Int32) - 2, typemax(Int32) - 1, typemax(Int32))])
+
+    # not counted loops: each stays a `loop` and computes what Julia does, wrapping included
+    dyn(a::Int8, s::Int8, n::Int8) = (h = 0; for k in a:s:n; h = seq(h, k); end; h)
+    ir = promoted(dyn, Tuple{Int8, Int8, Int8})
+    @test pr_count(ir) == (fors = 0, whiles = 0, loops = 1)
+    expand_loops!(ir)
+    oc = rt_lower(CC.IRCode(ir))
+    ends = Int8[-128, -127, -1, 0, 1, 2, 126, 127]
+    for a in ends, s in Int8[-128, -3, -1, 0, 1, 2, 5, 127], n in ends
+        @test (try oc(a, s, n) catch e; e end) == (try dyn(a, s, n) catch e; e end)
+    end
+    down(n::Int8) = (h = 0; for k in n:Int8(-2):Int8(1); h = seq(h, k); end; h)
+    opaque(r::StepRange{Int8, Int8}) = (h = 0; for k in r; h = seq(h, k); end; h)
+    for (f, inputs) in ((down, [(n,) for n in ends]),
+                        (opaque, [(a:Int8(3):n,) for a in ends for n in ends]))
+        ir = promoted(f, Tuple{typeof(inputs[1][1])})
+        @test pr_count(ir) == (fors = 0, whiles = 0, loops = 1)
+        @test promoted_matches(f, inputs)
+    end
+    # a `last` off the step grid behind the real emptiness test, and the emptiness test
+    # inverted: the loop wraps around until the fourth visit throws
+    offgrid(a::Int8, n::Int8) = (for k in PrRange{:offgrid}(a, Int8(3), n); visit!(k); end; nothing)
+    inverted(a::Int8, n::Int8) = (for k in PrRange{:inverted}(a, Int8(3), n); visit!(k); end; nothing)
+    boolcast(a::UInt8, n::UInt8) = (for k in PrRange{:boolcast}(a, 0x03, n); visit!(k); end; nothing)
+    for (f, a, n) in ((offgrid, Int8(1), Int8(6)), (inverted, Int8(5), Int8(1)), (boolcast, 0x00, 0x04))
+        native = visits(f, a, n)
+        @test native[2] == :threw
+        T = typeof(a)
+        ir = promoted(f, Tuple{T, T})
+        @test pr_count(ir) == (fors = 0, whiles = 0, loops = 1)
+        expand_loops!(ir)
+        oc = rt_lower(CC.IRCode(ir))
+        @test visits(oc, a, n) == native
+        @test visits(oc, T(1), T(7)) == visits(f, T(1), T(7))
+    end
+end
+
 @testset "header-tested loops" begin
     # unit-step `<` promotes, whatever the bound
     lt(n) = (i = 0; s = 0; while i < n; s += i; i += 1; end; s)
@@ -437,11 +556,11 @@ end
     @test inclusive_flags(ir) == [false]
     expand_loops!(ir)
     @test visits(rt_lower(CC.IRCode(ir))) == visits(lt2_const) == (Int8[123, 125], Int8(127))
-    # a dynamic stepped range stays a general loop
+    # a stepped range with a constant step is a counted loop (more under "stepped ranges")
     stepped(n) = (s = 0; for i in 1:2:n; s += i; end; s)
     ir = promoted(stepped, Tuple{Int})
-    @test pr_count(ir).fors == 0
-    @test promoted_matches(stepped, [(n,) for n in (-1, 0, 1, 6, 7)])
+    @test pr_count(ir) == (fors = 1, whiles = 0, loops = 0) broken = !BASE_STEPRANGE_PROVED
+    @test promoted_matches(stepped, [(n,) for n in (typemin(Int), -1, 0, 1, 6, 7)])
     # `<=` with step 3: aligned, off the grid, and aligned with a wrapping final update
     le3_aligned(x) = (i = Int8(1); s = 0; while i <= Int8(10); s += i * x; i += Int8(3); end; s)
     le3_offgrid(x) = (i = Int8(1); s = 0; while i <= Int8(11); s += i * x; i += Int8(3); end; s)
