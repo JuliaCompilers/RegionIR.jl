@@ -496,10 +496,10 @@ end
     @test isempty(scf_problems(ir))
     # a before argument goes with the operand and the yield operand that feed it, once
     # nothing reads it
-    @test_throws ArgumentError erase!(ir, RegionIR.Op[]; slots = [Slot(entry(before), 2)])   # passed on
+    @test_throws ArgumentError RegionIR.erase_slots!(ir, RegionIR.Op[], [Slot(entry(before), 2)])   # passed on
     b = add_input!(ir, entry(before), Int; value = src -> src == wh ? Literal(0) : RegionIR.Absent())
     @test length(operands(ir, wh)) == 3 && length(operands(ir, terminator(ir, after))) == 3
-    erase!(ir, RegionIR.Op[]; slots = [Slot(entry(before), 3)])
+    RegionIR.erase_slots!(ir, RegionIR.Op[], [Slot(entry(before), 3)])
     @test length(operands(ir, wh)) == 2 && length(operands(ir, terminator(ir, after))) == 2
     @test isempty(check_useindex(ir))
     @test run_expanded(ir, 3) == (10, 107)       # 7 runs of the after region

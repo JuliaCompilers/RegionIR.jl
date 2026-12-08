@@ -136,6 +136,13 @@ end
     @test_throws ArgumentError RegionIR.region(ir, lp, :then)
     @test_throws ArgumentError RegionIR.operand(ir, lp, :init)
     @test_throws ArgumentError operands(ir, iff, :cond)
+    # an owner whose callbacks answer for the regions it has: a try without any is
+    # reported, not a crash of the verifier
+    ir = IR([Int])
+    b = Builder(ir)
+    add!(b, RegionIR.K_TRY)
+    return!(b, arguments(ir, ROOT)[1])
+    @test any(p -> occursin("a try has a body", p.message), verify(ir; throw = false))
 end
 
 @testset "construction and reading" begin
@@ -270,12 +277,12 @@ end
     @test target(ir, only(edges(ir, cont))) == entry(body)
     @test target(ir, only(edges(ir, brk))) == completion(lp)
     @test length(arguments(ir, only(edges(ir, cont)))) == 2
-    @test [binding(ir, s) for s in signature(ir, entry(body))] == collect(arguments(ir, body))
-    @test [binding(ir, s) for s in signature(ir, completion(lp))] == collect(results(ir, lp))
+    @test collect(signature(ir, entry(body))) == collect(arguments(ir, body))
+    @test collect(signature(ir, completion(lp))) == collect(results(ir, lp))
     @test isempty(signature(ir, function_exit))
-    @test entry_successors(ir, lp) == [entry(body)]
-    @test entry_successors(ir, ifop) == [entry(then_r), entry(else_r)]
-    @test region_successors(ir, ifop, then_r) == [completion(ifop)]
+    @test collect(entry_successors(ir, lp)) == [entry(body)]
+    @test collect(entry_successors(ir, ifop)) == [entry(then_r), entry(else_r)]
+    @test collect(region_successors(ir, ifop, then_r)) == [completion(ifop)]
     @test isempty(region_successors(ir, lp, body))
 
     # the loop body is entered by the loop itself and by the continue
@@ -302,6 +309,16 @@ end
         Transfer(only(edges(ir, ret)), function_exit, Union{Use, Nothing}[])]
     # an operation that owns no regions completes when it ran: nothing transfers there
     @test isempty(incoming(ir, completion(first(ops(ir, body)))))
+    # the operation each transfer leaves from, and the operands it passes, per value bound
+    @test [RegionIR.source_op(tr) for tr in transfers(ir)] == [lp, ifop, ifop, cont, brk, ret]
+    tr = transfers(ir)[4]
+    @test [RegionIR.operand(ir, u) for u in tr.inputs] ==
+          collect(arguments(ir, only(edges(ir, cont))))
+    @test length(signature(ir, tr.target)) == length(tr.inputs)
+    # the edges of an explicit terminator, their targets and signatures: no allocation
+    reads(ir, t) = (n = 0; for e in edges(ir, t); n += length(signature(ir, target(ir, e))); end; n)
+    reads(ir, cont)
+    @test (@allocated reads(ir, cont)) == 0
 
     # an arm that leaves early contributes nothing to the if's results
     ir = IR([Bool, Int])

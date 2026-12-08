@@ -7,30 +7,30 @@ push!(BUILTIN_DIALECTS, :core)
 
 # `if %c`: dispatches into one of its two arms; an arm that yields completes the `if`.
 const IF_OWNER = RegionOwner(
-    entry_successors = (ir, op) -> [entry(r) for r in regions(ir, op)],
-    region_successors = (ir, op, r) -> [completion(op)])
+    entry_successors = (ir, op) -> (entry(region(ir, op, :then)), entry(region(ir, op, :else))),
+    region_successors = (ir, op, r) -> (completion(op),))
 
 # `loop %init...`: enters its body with the initial values as the body's arguments;
 # `continue` runs the body again, `break` completes the loop. The body cannot yield.
 const LOOP_OWNER = RegionOwner(
-    entry_successors = (ir, op) -> [entry(only(regions(ir, op)))],
+    entry_successors = (ir, op) -> (entry(only(regions(ir, op))),),
     entry_operands = (ir, op, t) -> 1:length(operands(ir, op)),
-    reentry = (ir, op) -> [only(regions(ir, op))],
+    reentry = (ir, op) -> (only(regions(ir, op)),),
     grow_entry = (ir, op, t, o) -> push!(collect(operands(ir, op)), o))
 
 # `block`: a label. Entering runs its body once; a `yield` from the body or a `break`
 # from anywhere inside completes it.
 const BLOCK_OWNER = RegionOwner(
-    entry_successors = (ir, op) -> [entry(only(regions(ir, op)))],
-    region_successors = (ir, op, r) -> [completion(op)])
+    entry_successors = (ir, op) -> (entry(only(regions(ir, op))),),
+    region_successors = (ir, op, r) -> (completion(op),))
 
 # `cfg %init...`: an unstructured island. Its regions are basic blocks; the first is
 # entered with the island's operands as its arguments, the others are reached by
 # branches between them. A block that yields completes the island.
 const CFG_OWNER = RegionOwner(
-    entry_successors = (ir, op) -> [entry(first(regions(ir, op)))],
+    entry_successors = (ir, op) -> (entry(first(regions(ir, op))),),
     entry_operands = (ir, op, t) -> 1:length(operands(ir, op)),
-    region_successors = (ir, op, r) -> [completion(op)],
+    region_successors = (ir, op, r) -> (completion(op),),
     grow_entry = (ir, op, t, o) -> push!(collect(operands(ir, op)), o))
 
 # `try %scope...`: runs its protected body, and if an operation in it throws, its handler
@@ -43,8 +43,8 @@ const CFG_OWNER = RegionOwner(
 # is an operand the layer interprets (Julia: the dynamic scope a `ScopedValue` reads);
 # none means the try leaves the scope as it is.
 const TRY_OWNER = RegionOwner(
-    entry_successors = (ir, op) -> [entry(r) for r in regions(ir, op)],
-    region_successors = (ir, op, r) -> [completion(op)])
+    entry_successors = (ir, op) -> (rs = regions(ir, op); ntuple(i -> entry(rs[i]), length(rs))),
+    region_successors = (ir, op, r) -> (completion(op),))
 
 function check_try(ir::IR, op::Op)
     problems = String[]

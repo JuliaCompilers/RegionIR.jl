@@ -184,15 +184,15 @@ tryop_of(ir) = (out = RegionIR.Op[]; walk(op -> kind(ir, op) == K_TRY && push!(o
     t = only(tryop_of(ir))
     body, handler = regions(ir, t)
     # the handler can be reached as soon as the try is entered
-    @test entry_successors(ir, t) == [entry(body), entry(handler)]
-    @test region_successors(ir, t, body) == [completion(t)]
-    @test region_successors(ir, t, handler) == [completion(t)]
+    @test collect(entry_successors(ir, t)) == [entry(body), entry(handler)]
+    @test collect(region_successors(ir, t, body)) == [completion(t)]
+    @test collect(region_successors(ir, t, handler)) == [completion(t)]
     @test isempty(arguments(ir, body)) && isempty(arguments(ir, handler))
     # a scope-only try has its body alone
     ir = tryop_scope(true)
     t = only(tryop_of(ir))
     @test length(regions(ir, t)) == 1
-    @test entry_successors(ir, t) == [entry(only(regions(ir, t)))]
+    @test collect(entry_successors(ir, t)) == [entry(only(regions(ir, t)))]
     @test only(operands(ir, t)) == Literal(nothing)
     ir = tryop_scope(false)
     @test isempty(operands(ir, only(tryop_of(ir))))

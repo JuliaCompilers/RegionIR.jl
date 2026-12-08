@@ -222,7 +222,7 @@ function random_edit!(rng, ir, root)
             if rand(rng, Bool) || length(args) == 1
                 add_input!(ir, entry(body), Int; value = src -> pick())
             else
-                erase!(ir, RegionIR.Op[]; slots = [Slot(entry(body), length(args))])
+                RegionIR.erase_slots!(ir, RegionIR.Op[], [Slot(entry(body), length(args))])
             end
         elseif choice == 8                               # feed a branch other values
             brs = filter(op -> kind(ir, op) in (K_BR, K_CONDBR), live)
@@ -238,7 +238,7 @@ function random_edit!(rng, ir, root)
             if rand(rng, Bool) || isempty(args)
                 add_input!(ir, entry(r), Int; value = src -> pick())
             else
-                erase!(ir, RegionIR.Op[]; slots = [Slot(entry(r), rand(rng, 1:length(args)))])
+                RegionIR.erase_slots!(ir, RegionIR.Op[], [Slot(entry(r), rand(rng, 1:length(args)))])
             end
         elseif choice == 10                              # a loop, keeping its body
             lps = filter(op -> kind(ir, op) == K_LOOP, live)
@@ -321,8 +321,9 @@ end
     body = only(regions(ir, s.lp))
     inc = only(filter(o -> kind(ir, o) == K_TEST_ADD && RegionIR.parent(ir, o) != ROOT, all_ops(ir)))
     @test refused(() -> erase!(ir, inc), ir)
-    @test refused(() -> erase!(ir, RegionIR.Op[]; slots = [Slot(entry(body), 1)]), ir)
-    @test refused(() -> erase!(ir, [inc]; slots = [Slot(entry(body), 1)]), ir)
+    @test refused(() -> erase!(ir, RegionIR.Op[]; inputs = [arguments(ir, body)[1]]), ir)
+    @test refused(() -> erase!(ir, RegionIR.Op[]; inputs = [Literal(1)]), ir)
+    @test refused(() -> RegionIR.erase_slots!(ir, [inc], [Slot(entry(body), 1)]), ir)
     # a slot fed by a fixed operand, or of the function's arguments, cannot go, nor can
     # a slot named twice
     ir = IR([Int])
@@ -334,9 +335,9 @@ end
     return!(b, x)
     verify(ir)
     arm = regions(ir, pk)[1]
-    @test refused(() -> erase!(ir, RegionIR.Op[]; slots = [Slot(entry(arm), 1)]), ir)
-    @test refused(() -> erase!(ir, RegionIR.Op[]; slots = [Slot(entry(ROOT), 1)]), ir)
-    @test refused(() -> erase!(ir, Op[]; slots = [Slot(entry(arm), 1), Slot(entry(arm), 1)]), ir)
+    @test refused(() -> RegionIR.erase_slots!(ir, RegionIR.Op[], [Slot(entry(arm), 1)]), ir)
+    @test refused(() -> RegionIR.erase_slots!(ir, RegionIR.Op[], [Slot(entry(ROOT), 1)]), ir)
+    @test refused(() -> RegionIR.erase_slots!(ir, Op[], [Slot(entry(arm), 1), Slot(entry(arm), 1)]), ir)
     # a malformed transfer into the target refuses the edit: `grow` enters its body
     # with two values for one argument
     ir = unchecked() do
@@ -350,7 +351,7 @@ end
     end
     g = first(ops(ir, ROOT))
     before_ = printed(ir)
-    @test_throws ArgumentError erase!(ir, RegionIR.Op[]; slots = [Slot(entry(only(regions(ir, g))), 1)])
+    @test_throws ArgumentError RegionIR.erase_slots!(ir, RegionIR.Op[], [Slot(entry(only(regions(ir, g))), 1)])
     @test printed(ir) == before_
     # a block's results, fed by its yield and by a break from inside an `if`: the second
     # goes with the additions that feed it
@@ -368,7 +369,7 @@ end
                         RegionIR.encloses(ir, only(regions(ir, blk)), RegionIR.parent(ir, op)),
                   all_ops(ir))
     @test length(adds) == 2
-    erase!(ir, adds; slots = [Slot(completion(blk), 2)])
+    RegionIR.erase_slots!(ir, adds, [Slot(completion(blk), 2)])
     @test length(results(ir, blk)) == 1 && well_formed(ir)
     @test length(incoming(ir, completion(blk))) == 2 &&
           all(t -> length(t.inputs) == 1, incoming(ir, completion(blk)))
@@ -520,7 +521,7 @@ end
     cont = only(filter(o -> kind(ir, o) == RegionIR.K_CONTINUE, all_ops(ir)))
     @test unpack(ir, RegionIR.all_words(ir, cont)[2]) == s.x
     @test well_formed(ir)
-    erase!(ir, RegionIR.Op[]; slots = [Slot(entry(body), 2)])
+    RegionIR.erase_slots!(ir, RegionIR.Op[], [Slot(entry(body), 2)])
     @test length(arguments(ir, body)) == 1 && length(operands(ir, s.lp)) == 1
     @test well_formed(ir)
 
@@ -529,7 +530,7 @@ end
     @test results(ir, s.ifop)[2] == r && well_formed(ir)
     # a used slot cannot go
     RegionIR.insert!(ir, before(terminator(ir, ROOT)), K_TEST_EFFECT, r)
-    @test refused(() -> erase!(ir, RegionIR.Op[]; slots = [Slot(completion(s.ifop), 2)]), ir)
+    @test refused(() -> RegionIR.erase_slots!(ir, RegionIR.Op[], [Slot(completion(s.ifop), 2)]), ir)
 
     # a throwing callback leaves everything as it was
     @test_throws ErrorException add_input!(ir, entry(body), Int;
@@ -559,7 +560,7 @@ end
     body = only(regions(ir, g))
     add_input!(ir, entry(body), Int; value = src -> x)
     @test length(operands(ir, g)) == 2 && well_formed(ir)
-    erase!(ir, RegionIR.Op[]; slots = [Slot(entry(body), 1)])
+    RegionIR.erase_slots!(ir, RegionIR.Op[], [Slot(entry(body), 1)])
     @test length(operands(ir, g)) == 1 && length(arguments(ir, body)) == 1 && well_formed(ir)
 end
 
@@ -594,9 +595,9 @@ end
     @test [o for o in RegionIR.arguments(ir, edges(ir, cb)[1])] == [x, x]
     # the words left behind are not uses
     @test nuses(ir, x) == 3
-    erase!(ir, RegionIR.Op[]; slots = [Slot(entry(r3), 2)])
+    RegionIR.erase_slots!(ir, RegionIR.Op[], [Slot(entry(r3), 2)])
     @test well_formed(ir)
-    @test refused(() -> erase!(ir, RegionIR.Op[]; slots = [Slot(entry(r3), 1)]), ir)   # yielded
+    @test refused(() -> RegionIR.erase_slots!(ir, RegionIR.Op[], [Slot(entry(r3), 1)]), ir)   # yielded
 end
 
 @testset "eager checks change nothing" begin
@@ -647,8 +648,8 @@ end
     erase!(ir, gone)
     @test refused(() -> add_input!(ir, completion(gone), Int; value = _ -> s.x), ir)
     @test refused(() -> add_input!(ir, entry(Region(Int32(999))), Int; value = _ -> s.x), ir)
-    @test refused(() -> erase!(ir, RegionIR.Op[]; slots = [Slot(entry(ROOT), 7)]), ir)
-    @test refused(() -> erase!(ir, RegionIR.Op[]; slots = [Slot(RegionIR.function_exit, 1)]), ir)
+    @test refused(() -> RegionIR.erase_slots!(ir, RegionIR.Op[], [Slot(entry(ROOT), 7)]), ir)
+    @test refused(() -> RegionIR.erase_slots!(ir, RegionIR.Op[], [Slot(RegionIR.function_exit, 1)]), ir)
     @test refused(() -> replace_uses!(ir, Value(Int32(999)) => s.x), ir)
     @test refused(() -> replace_uses!(ir, Value(Int32(0)) => s.x), ir)
     @test refused(() -> replace_uses!(ir, only(results(ir, gone)) => s.x), ir)
@@ -659,7 +660,7 @@ end
     # a loop replaced together with its body
     replace!(ir, s.lp, K_TEST_ADD, s.z, s.z)
     @test refused(() -> add_input!(ir, entry(body), Int; value = _ -> s.x), ir)
-    @test refused(() -> erase!(ir, RegionIR.Op[]; slots = [Slot(entry(body), 1)]), ir)
+    @test refused(() -> RegionIR.erase_slots!(ir, RegionIR.Op[], [Slot(entry(body), 1)]), ir)
     @test refused(() -> add_input!(ir, completion(s.lp), Int; value = _ -> s.x), ir)
 
     ir, s = sample_cfg()
@@ -802,7 +803,7 @@ end
     unreachable!(bb)
     return!(b, x)
     verify(ir)
-    @test has(problems_after(() -> erase!(ir, RegionIR.Op[]; slots = [Slot(entry(body), 2)]), ir),
+    @test has(problems_after(() -> RegionIR.erase_slots!(ir, RegionIR.Op[], [Slot(entry(body), 2)]), ir),
               "re-enter an enclosing loop")
     ir = IR([Int])
     x = only(arguments(ir, ROOT))

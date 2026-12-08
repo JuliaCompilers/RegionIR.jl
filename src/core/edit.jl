@@ -332,25 +332,38 @@ function erase!(ir::IR, op::Op)
 end
 
 """
-    erase!(ir, ops; slots = Slot[])
+    erase!(ir, ops; inputs = Value[])
 
-Erase the operations `ops` with everything nested in them, and remove `slots` from the
-signatures of their targets together with the operand that feeds each on every
-transfer into it, as one edit: what no single edit removes, a dead cycle (a loop's
-argument feeding an operation whose only use is the back edge to that argument), or
-slots coupled through one operand (an `scf.for` carry is a slot of its body's entry and
-one of its completion, fed by the same operands). Refused unless nothing outside `ops`,
-other than an operand removed with a slot, uses a value they define or the slots bind,
-or names one of them by token; and unless every transfer into the slots' targets is
-well formed and each operand removed may go by its kind's schema (a slot the owner
-produces itself, a counted loop's induction variable, never goes).
+Erase the operations `ops` with everything nested in them, and remove the values
+`inputs` binds from the [`signature`](@ref)s of their targets (region arguments, results
+of an operation) together with the operand that feeds each on every transfer into it, as
+one edit: what no single edit removes, a dead cycle (a loop's argument feeding an
+operation whose only use is the back edge to that argument), or inputs coupled through
+one operand (an `scf.for` carry is an argument of its body and a result, fed by the same
+operands). Refused unless nothing outside `ops`, other than an operand removed with an
+input, uses a value they define or `inputs` holds, or names one of them by token; and
+unless every transfer into the inputs' targets is well formed and each operand removed
+may go by its kind's schema (an input the owner produces itself, a counted loop's
+induction variable, never goes; nor does an argument of the function). An input bound by
+one of `ops` or something nested in one goes with it; another input is named once.
 
 Removing the operands that feed a slot is the contract for an owner that forwards some
 of its own: after the edit its slots are fed by what it forwards then. `verify` checks
 the arities; that an owner whose forwarding depends on positions still forwards each
 survivor to its slot is the owner's to keep.
 """
-function erase!(ir::IR, ops::AbstractVector{Op}; slots = Slot[])
+function erase!(ir::IR, ops::AbstractVector{Op}; inputs = Value[])
+    slots = Slot[]
+    for v in inputs
+        v isa Value && isalive(ir, v) || edit_error("inputs are live `Value`s, not $(repr(v))")
+        d = def(ir, v)
+        push!(slots, d isa ResultOf ? Slot(completion(d.op), d.k) : Slot(entry(d.region), d.k))
+    end
+    return erase_slots!(ir, ops, slots)
+end
+
+# The same, with the inputs as the slots that bind them.
+function erase_slots!(ir::IR, ops::AbstractVector{Op}, slots)
     dead = Set{Op}()
     gone = Set{Value}()
     for op in ops
@@ -984,7 +997,7 @@ function push_operand!(ir::IR, op::Op, o::Operand)
 end
 
 # Remove `slots` from their targets' signatures with the operands that feed them on every
-# transfer, as `erase!(ir, Op[]; slots)` does, without asking whether something else
+# transfer, as `erase!(ir, Op[]; inputs)` does, without asking whether something else
 # still uses the values they bind: the caller knows nothing does.
 remove_slots!(ir::IR, slots) = apply_removal!(ir, plan_removal(ir, slots, NO_OPS))
 const NO_OPS = Set{Op}()

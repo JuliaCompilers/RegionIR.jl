@@ -93,9 +93,9 @@ acc_branch(x::Int32, c::Bool) = c ? x : x + Int32(1)
     k = findfirst(==(d), arguments(ir, body))
     n = length(arguments(ir, body))
     # neither part of the cycle can go first
-    @test_throws ArgumentError erase!(ir, RegionIR.Op[]; slots = [Slot(entry(body), k)])
+    @test_throws ArgumentError erase!(ir, RegionIR.Op[]; inputs = [arguments(ir, body)[k]])
     @test_throws ArgumentError erase!(ir, add3)
-    erase!(ir, [add3]; slots = [Slot(entry(body), k)])
+    erase!(ir, [add3]; inputs = [arguments(ir, body)[k]])
     @test length(arguments(ir, body)) == n - 1 && !RegionIR.isalive(ir, d)
     @test length(operands(ir, lp)) == n - 1 && rows_fit(ir, [entry(body)])
     @test isempty(verify(ir; profile = :exits, throw = false))
@@ -113,7 +113,7 @@ end
     nres = length(results(ir, fo))
     @test nuses(ir, res) == 0
     # the body argument and the result are one carry: both slots go together
-    erase!(ir, [add3]; slots = [Slot(entry(body), k), Slot(completion(fo), k - 1)])
+    erase!(ir, [add3]; inputs = [arguments(ir, body)[k], results(ir, fo)[k - 1]])
     @test length(results(ir, fo)) == nres - 1 && length(arguments(ir, body)) == nres
     @test !RegionIR.isalive(ir, d) && !RegionIR.isalive(ir, res)
     @test length(operands(ir, fo)) == 3 + nres - 1
@@ -134,8 +134,8 @@ end
     d_before = operands(ir, cond)[1 + j]
     i = findfirst(==(d_before), arguments(ir, bef))
     @test nuses(ir, results(ir, wh)[j]) == 0
-    slots = [Slot(entry(bef), i), Slot(entry(aft), j), Slot(completion(wh), j)]
-    erase!(ir, [add3]; slots)
+    inputs = [arguments(ir, bef)[i], arguments(ir, aft)[j], results(ir, wh)[j]]
+    erase!(ir, [add3]; inputs)
     @test !any(v -> RegionIR.isalive(ir, v), (d_after, d_before))
     @test rows_fit(ir, [entry(bef), entry(aft), completion(wh)])
     @test isempty(verify(ir; profile = :single_exit, throw = false))
@@ -156,7 +156,7 @@ end
     # the `block` that joins the two arms' values of `d`
     blk = RegionIR.owner(ir, RegionIR.parent(ir, add1))
     @test kind(ir, blk) == K_BLOCK
-    erase!(ir, [mul, add1]; slots = [Slot(entry(body), k), Slot(completion(blk), 1)])
+    erase!(ir, [mul, add1]; inputs = [arguments(ir, body)[k], results(ir, blk)[1]])
     @test isempty(results(ir, blk)) && !RegionIR.isalive(ir, d)
     @test rows_fit(ir, [entry(body), completion(blk)])
     @test isempty(verify(ir; profile = :exits, throw = false))
@@ -196,7 +196,7 @@ end
         d = arg_of(ir, mul, 1)
         k = findfirst(==(d), arguments(ir, body))
         attempt(() -> erase!(ir, mul))                              # its result is used
-        attempt(() -> erase!(ir, RegionIR.Op[]; slots = [Slot(entry(body), k)]))      # the argument is used
+        attempt(() -> erase!(ir, RegionIR.Op[]; inputs = [arguments(ir, body)[k]]))      # the argument is used
         attempt(() -> setoperand!(ir, Use(mul, 3), Literal(4)))
         x = RegionIR.insert!(ir, RegionIR.before(mul), K_JL_CALL, GlobalRef(Base, :add_int),
                              d, Literal(7); types = (Int,))

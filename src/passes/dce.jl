@@ -215,6 +215,6 @@ function erase_dead!(L::Liveness, slots::Vector{Slot})
         end
     end
     collect!(ROOT)
-    (isempty(dead) && isempty(slots)) || erase!(ir, dead; slots)
+    (isempty(dead) && isempty(slots)) || erase_slots!(ir, dead, slots)
     return (; ops = length(dead), slots = length(slots))
 end

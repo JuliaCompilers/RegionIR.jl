@@ -25,6 +25,7 @@ if ccall(:jl_generating_output, Cint, ()) == 1
         for profile in (:exits, :single_exit)
             ir = structurize(code; profile)
             sprint(show, MIME"text/plain"(), ir)
+            transfers(ir)           # an emitter's first question (what each owner answers)
         end
     end
 end

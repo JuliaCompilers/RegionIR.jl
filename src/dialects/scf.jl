@@ -65,10 +65,10 @@ end
 # this dialect does not read types.
 
 const SCF_FOR_OWNER = RegionOwner(
-    entry_successors = (ir, op) -> [entry(only(regions(ir, op))), completion(op)],
+    entry_successors = (ir, op) -> (entry(only(regions(ir, op))), completion(op)),
     entry_operands = (ir, op, t) -> 4:length(operands(ir, op)),
-    produced = (ir, op, t) -> isentry(t) ? [1] : Int[],
-    region_successors = (ir, op, r) -> [entry(r), completion(op)])
+    produced = (ir, op, t) -> isentry(t) ? (1,) : (),
+    region_successors = (ir, op, r) -> (entry(r), completion(op)))
 
 function check_scf_for(ir::IR, op::Op)
     problems = String[]
@@ -117,10 +117,10 @@ const K_SCF_FOR = register_kind!(:scf, :for;
 # holds and otherwise completes the loop with it; `after` yields the next arguments of
 # `before`. The two regions' signatures may differ (MLIR's `scf.while`).
 const SCF_WHILE_OWNER = RegionOwner(
-    entry_successors = (ir, op) -> [entry(regions(ir, op)[1])],
+    entry_successors = (ir, op) -> (entry(region(ir, op, :before)),),
     entry_operands = (ir, op, t) -> 1:length(operands(ir, op)),
-    region_successors = (ir, op, r) -> r == regions(ir, op)[1] ?
-        [entry(regions(ir, op)[2]), completion(op)] : [entry(regions(ir, op)[1])],
+    region_successors = (ir, op, r) -> r == region(ir, op, :before) ?
+        (entry(region(ir, op, :after)), completion(op)) : (entry(region(ir, op, :before)),),
     grow_entry = (ir, op, t, o) -> push!(collect(operands(ir, op)), o))
 
 function check_scf_while(ir::IR, op::Op)
@@ -206,7 +206,7 @@ function remove_carry!(ir::IR, fo::Op, k::Integer)
     check_loop(ir, fo, K_SCF_FOR)
     body = only(regions(ir, fo))
     1 <= k < length(arguments(ir, body)) || throw(BoundsError(results(ir, fo), k))
-    erase!(ir, Op[]; slots = Slot[Slot(entry(body), k + 1), Slot(completion(fo), k)])
+    erase!(ir, Op[]; inputs = (arguments(ir, body)[k + 1], results(ir, fo)[k]))
 end
 
 """
@@ -240,5 +240,5 @@ function remove_payload!(ir::IR, wh::Op, k::Integer)
     check_loop(ir, wh, K_SCF_WHILE)
     before_r, after_r = regions(ir, wh)
     1 <= k <= length(results(ir, wh)) || throw(BoundsError(results(ir, wh), k))
-    erase!(ir, Op[]; slots = Slot[Slot(entry(after_r), k), Slot(completion(wh), k)])
+    erase!(ir, Op[]; inputs = (arguments(ir, after_r)[k], results(ir, wh)[k]))
 end

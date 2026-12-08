@@ -302,7 +302,7 @@ function verify_owner!(v::Verifier, op::Op)
         end
         check_produced!(v, op, t) || continue
         idx = entry_operands(ir, op, t)
-        bad = filter(i -> !(1 <= i <= nown) || istoken(words(ir, op)[i]), idx)
+        bad = Int[i for i in idx if !(1 <= i <= nown) || istoken(words(ir, op)[i])]
         if !isempty(bad)
             issue!(v, op, "forwards operands $bad to $t, which are not its own value operands")
             continue

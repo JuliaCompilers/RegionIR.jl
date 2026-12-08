@@ -53,18 +53,23 @@ end
     RegionOwner(; entry_successors, region_successors, entry_operands, produced, reentry)
 
 The region-owner interface: the transfers into and between an operation's regions that no
-terminator shows. Generic passes and the verifier use only this.
+terminator shows, which a dialect whose kinds own regions describes when it registers
+them. Generic passes and the verifier derive everything from it ([`transfers`](@ref),
+[`incoming`](@ref), [`edges`](@ref) of a `yield`); it is not what a pass calls. Each
+function answers with an indexable collection that has a length (a tuple, a range, a
+vector or a view), which is read and not kept: a tuple or a range allocates least.
 
-- `entry_successors(ir, op) -> Vector{Target}`: where control can go when `op` is reached.
-- `entry_operands(ir, op, target) -> Vector{Int}`: which of `op`'s operands are forwarded
-  when it transfers to `target`, in order, binding the slots of `target` that `op` does
-  not produce itself.
-- `region_successors(ir, op, r) -> Vector{Target}`: where control can go when the
-  owner-directed terminator (`yield`) of region `r` runs. Empty if `r` cannot yield. The
-  terminator forwards the same operands to every successor.
-- `produced(ir, op, target) -> Vector{Int}`: the slots of `target` that `op` produces
-  itself rather than receiving them by forwarding (a counted loop's induction variable).
-- `reentry(ir, op) -> Vector{Region}`: the regions a `continue` may re-enter.
+- `entry_successors(ir, op)`: the `Target`s control can go to when `op` is reached.
+- `entry_operands(ir, op, target)`: the indices of `op`'s operands forwarded when it
+  transfers to `target`, in order, binding the slots of `target` that `op` does not
+  produce itself.
+- `region_successors(ir, op, r)`: the `Target`s control can go to when the owner-directed
+  terminator (`yield`) of region `r` runs. Empty if `r` cannot yield. The terminator
+  forwards the same operands to every successor.
+- `produced(ir, op, target)`: the slots (indices into its signature) of `target` that `op`
+  produces itself rather than receiving them by forwarding (a counted loop's induction
+  variable).
+- `reentry(ir, op)`: the `Region`s a `continue` may re-enter.
 - `grow_entry(ir, op, target, operand)`: `op`'s own operands after adding `operand`,
   forwarded to `target` (after the others), for [`add_input!`](@ref); operands as
   [`operands`](@ref) gives them. An owner without it cannot
@@ -80,10 +85,10 @@ struct RegionOwner
     grow_entry::Any
 end
 RegionOwner(; entry_successors,
-            entry_operands = (ir, op, t) -> Int[],
-            region_successors = (ir, op, r) -> Target[],
-            produced = (ir, op, t) -> Int[],
-            reentry = (ir, op) -> Region[],
+            entry_operands = (ir, op, t) -> (),
+            region_successors = (ir, op, r) -> (),
+            produced = (ir, op, t) -> (),
+            reentry = (ir, op) -> (),
             grow_entry = nothing) =
     RegionOwner(entry_successors, entry_operands, region_successors, produced, reentry,
                 grow_entry)
