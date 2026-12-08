@@ -477,7 +477,6 @@ function split_removals!(ir::IR, cfg::Op, H::Handlers)
         end
         link!(ir, t, at_end(prev))
     end
-    empty!(ir.domcache)
 end
 
 """

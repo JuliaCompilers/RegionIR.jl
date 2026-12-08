@@ -75,17 +75,6 @@ const EXT_WHILE = register_kind!(:ext, :while; operands = [Symbol("init...")], r
 const EXT_CONDITION = register_kind!(:ext, :condition;
     operands = [:cond, Symbol("payload...")], terminator = OWNER_DIRECTED, forwarded = 2)
 
-# Fixtures that are malformed on purpose, or patched as an importer would, are built
-# without the checks the builder makes when it seals an operation.
-function unchecked(f)
-    RegionIR.CHECK_EDITS[] = false
-    try
-        f()
-    finally
-        RegionIR.CHECK_EDITS[] = true
-    end
-end
-
 struct HoldsValue; v::Any; end
 mutable struct Chain; next::Any; end
 struct HoldsBits; v::Value; end
@@ -98,10 +87,13 @@ struct HoldsBits; v::Value; end
     @test Kind(:core, :loop) === K_LOOP
     @test sprint(show, K_IF) == "core.if"
     # registering the same description again is a no-op
-    @test register_kind!(:test, :add; operands = [:lhs, :rhs], results = 1) === K_TEST_ADD
+    @test register_kind!(:test, :add; operands = [:lhs, :rhs], results = 1,
+                         removable = true) === K_TEST_ADD
+    @test_throws ErrorException register_kind!(:test, :add; operands = [:lhs, :rhs], results = 1)
     @test_throws ErrorException register_kind!(:test, :add; operands = [:x], results = 1)
     @test_throws ErrorException register_kind!(:test, :add; operands = [:lhs, :rhs],
-                                               results = 1, printer = (io, ir, op) -> nothing)
+                                               results = 1, removable = true,
+                                               printer = (io, ir, op) -> nothing)
     # exits are sealed in core
     @test_throws ErrorException register_kind!(:ext, :jump; terminator = EXPLICIT,
                                                edges = [EDGE_COMPLETION])

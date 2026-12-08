@@ -53,18 +53,10 @@ terminator shows. Generic passes and the verifier use only this.
 - `produced(ir, op, target) -> Vector{Int}`: the slots of `target` that `op` produces
   itself rather than receiving them by forwarding (a counted loop's induction variable).
 - `reentry(ir, op) -> Vector{Region}`: the regions a `continue` may re-enter.
-- `grow_entry(ir, op, target, operand)`, `shrink_entry(ir, op, target, k)`: `op`'s own
-  operands after adding one forwarded to `target` (after the others), or removing the
-  one forwarded to its `k`-th forwarded slot, for [`add_input!`](@ref) and
-  [`remove_input!`](@ref), which check and apply them. An owner without them cannot have
-  the signatures of its entry successors changed generically; its dialect supplies the
-  edit instead.
-
-Like a kind's `check` (see [`register_kind!`](@ref)), the answers may depend on `op`'s own
-operands, attributes and signature, the structure and signatures of its regions, and the
-kinds and region positions of the operations around it, but not on the operands or
-attributes of other operations: the editing primitives check again only what an edit
-can change under that rule.
+- `grow_entry(ir, op, target, operand)`: `op`'s own operands after adding one forwarded
+  to `target` (after the others), for [`add_input!`](@ref). An owner without it cannot
+  have the signatures of its entry successors grown generically; its dialect supplies
+  the edit instead. (Removing a slot removes the operand that feeds it.)
 """
 struct RegionOwner
     entry_successors::Any
@@ -73,16 +65,15 @@ struct RegionOwner
     produced::Any
     reentry::Any
     grow_entry::Any
-    shrink_entry::Any
 end
 RegionOwner(; entry_successors,
             entry_operands = (ir, op, t) -> Int[],
             region_successors = (ir, op, r) -> Target[],
             produced = (ir, op, t) -> Int[],
             reentry = (ir, op) -> Region[],
-            grow_entry = nothing, shrink_entry = nothing) =
+            grow_entry = nothing) =
     RegionOwner(entry_successors, entry_operands, region_successors, produced, reentry,
-                grow_entry, shrink_entry)
+                grow_entry)
 
 @enum TerminatorClass::UInt8 begin
     NOT_TERMINATOR
@@ -106,6 +97,7 @@ struct KindInfo
     owner::Union{Nothing, RegionOwner}
     printer::Any                        # nothing, or (io, ir, op, indent) -> Nothing
     check::Any                          # nothing, or (ir, op) -> problems (`String`s)
+    removable::Any                      # a `Bool`, or (ir, op) -> Bool; see `removable`
 end
 
 const KINDS = KindInfo[]
@@ -125,7 +117,7 @@ Base.show(io::IO, k::Kind) =
     register_kind!(dialect, name; operands=[], results=0, attributes=[], regions=0,
                    terminator=NOT_TERMINATOR, edges=[], min_edges=length(edges),
                    forwarded=1, effects=0, owner=nothing, printer=nothing,
-                   check=nothing) -> Kind
+                   check=nothing, removable=false) -> Kind
 
 Register a kind. Registering the same kind again with an identical description returns
 the existing kind, so a dialect can register from `__init__`.
@@ -135,10 +127,12 @@ Operands are `OperandRole`s or symbols; a name ending in `...` is variadic. `res
 `attributes` lists the names and types of the kind's attributes. `check(ir, op)`, if
 given, returns the problems with `op` that the description cannot express (which
 terminator ends each region, operand relations), as strings; the verifier reports them.
-It may depend on `op`'s own operands, attributes and signature, the structure and
-signatures of its regions, and the kinds and region positions of the operations around
-it, but not on the operands or attributes of other operations: a checked edit runs again
-only the checks that can see it under that rule.
+Only [`verify`](@ref) runs it, on IR that is otherwise well formed.
+
+`removable` says whether an operation of the kind may be erased when nothing uses its
+results (see [`removable`](@ref)): `true`, `false` (the default), or a function
+`(ir, op) -> Bool`. For a kind that owns regions it answers for the operation itself,
+not for what its regions hold.
 """
 function register_kind!(dialect::Symbol, name::Symbol;
                         operands = OperandRole[], results::Int = 0,
@@ -147,7 +141,7 @@ function register_kind!(dialect::Symbol, name::Symbol;
                         edges = EdgeClass[], min_edges::Int = length(edges),
                         forwarded::Int = 1, effects::Integer = 0,
                         owner::Union{Nothing, RegionOwner} = nothing,
-                        printer = nothing, check = nothing)
+                        printer = nothing, check = nothing, removable = false)
     roles = OperandRole[r isa OperandRole ? r : _role(r) for r in operands]
     for (i, r) in enumerate(roles)
         r.variadic && i != length(roles) &&
@@ -183,7 +177,7 @@ function register_kind!(dialect::Symbol, name::Symbol;
                old.nregions == regions && old.terminator == terminator && old.edges == edges &&
                old.min_edges == min_edges && old.forwarded == forwarded &&
                old.effects == effects && old.owner === owner && old.printer === printer &&
-               old.check === check
+               old.check === check && old.removable === removable
         same || error("kind $dialect.$name is already registered with a different description")
         return k
     end
@@ -191,7 +185,7 @@ function register_kind!(dialect::Symbol, name::Symbol;
     k = Kind(UInt16(length(KINDS) + 1))
     push!(KINDS, KindInfo(k, dialect, name, roles, results, attrs, regions, terminator,
                           edges, min_edges, forwarded, UInt32(effects), owner, printer,
-                          check))
+                          check, removable))
     KIND_BY_NAME[key] = k
     return k
 end

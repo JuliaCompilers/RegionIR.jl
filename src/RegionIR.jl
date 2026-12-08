@@ -22,9 +22,8 @@ public IR, Op, Value, Region, Use, Edge, Target, Slot, Kind, Operand,
        verify, VerifierError, VerifierIssue, ROOT,
        uses, users, nuses, has_useindex, drop_useindex!, token_uses,
        setoperand!, replace_uses!, replace!, replace_terminator!, erase!, move!,
-       redirect!, add_input!, remove_input!, settype!, setattributes!,
-       listen!, unlisten!, EditEvent,
-       invalidate_facts!, refines, CHECK_EDITS, forget_facts!,
+       redirect!, add_input!, remove_input!, settype!, setattributes!, batch!, DEBUG,
+       setlayer!, removable, dce!,
        JuliaInfo, julia_info, ImportError, structurize, code_structured, lattice,
        known_constant, callee, source_location, SourceLocation, imported_statement,
        statement,
@@ -74,6 +73,9 @@ include("julia/expand.jl")
 include("julia/promote.jl")
 include("julia/queries.jl")
 include("julia/interface.jl")
+
+# passes over any IR
+include("passes/dce.jl")
 
 include("precompile.jl")
 

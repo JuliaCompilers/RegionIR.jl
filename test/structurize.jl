@@ -452,7 +452,7 @@ end
     @test rt_lower(back)() == 1
 end
 
-# The lift completes a `cfg` that a `break` completes, and announces only the result.
+# The lift completes a `cfg` that a `break` completes.
 @testset "lifting edited IR" begin
     ir = IR([Any])
     b = Builder(ir)
@@ -463,15 +463,9 @@ end
     verify(ir)
     x = only(results(ir, cfg))
     @test length(RegionIR.uses(ir, x)) == 1
-    events = Symbol[]
-    RegionIR.listen!(ir) do ir, ev
-        push!(events, ev.kind)
-        RegionIR.uses(ir, x)
-    end
     RegionIR.lift_exits!(ir, cfg)
     verify(ir; profile = :exits)
-    @test events == [:restructured]
-    @test RegionIR.has_useindex(ir) && isempty(RegionIR.check_useindex(ir))
+    @test isempty(RegionIR.check_useindex(ir))
     @test length(RegionIR.uses(ir, x)) == 1
     @test kind(ir, only(st_ops(ir, K_BLOCK))) == K_BLOCK
 end
@@ -496,18 +490,6 @@ end
     @test rt_lower(back)() == 1
 end
 
-# A phi that became a `block`'s result loses the flags inference derived.
-@testset "forgetting facts of lifted phis" begin
-    code, _ = only(Base.code_ircode(f3, Tuple{Int, Int}))
-    ir = structurize(code)
-    RegionIR.forget_facts!(ir)
-    back = CC.IRCode(ir)
-    phis = [i for (i, s) in enumerate(back.stmts.stmt) if s isa PhiNode]
-    @test !isempty(phis)
-    @test all(i -> back.stmts.flag[i] & ~RegionIR.SOURCE_FLAGS == 0, phis)
-    @test rt_lower(back)(1, 2) == f3(1, 2)
-end
-
 @testset "profiles" begin
     code, _ = only(Base.code_ircode(f2, Tuple{Vector{Int}, Int}))
     flat = structurize(code; profile = :cfg)
@@ -526,13 +508,16 @@ end
     code, _ = only(Base.code_ircode(f2, Tuple{Vector{Int}, Int}))
     has(ir, msg) = any(i -> occursin(msg, i.message), verify(ir; throw = false))
     fresh() = (ir = IR(code); RegionIR.lift!(ir); ir)
-    RegionIR.CHECK_EDITS[] = false
-    try
+    unchecked() do
         # a `break` to an operation that does not enclose it
         ir = fresh()
         brk = first(st_ops(ir, K_BREAK))
         other = only(st_ops(ir, K_LOOP))
-        RegionIR.redirect!(ir, only(edges(ir, brk)), completion(other), ())
+        # (which no edit makes: written to the storage directly)
+        e = only(edges(ir, brk))
+        @test_throws ArgumentError RegionIR.redirect!(ir, e, completion(other), ())
+        RegionIR.set_words!(ir, brk, RegionIR.Operand[], [0])
+        ir.edge_target[RegionIR.edge_row(ir, e)] = completion(other)
         @test has(ir, "must complete an enclosing operation")
         # a `break` with one value too few
         ir = fresh()
@@ -555,8 +540,6 @@ end
         y = terminator(ir, only(regions(ir, blk)))
         RegionIR.setoperand!(ir, RegionIR.Use(y, 1), first(results(ir, blk)))
         @test has(ir, "not visible")
-    finally
-        RegionIR.CHECK_EDITS[] = true
     end
 end
 

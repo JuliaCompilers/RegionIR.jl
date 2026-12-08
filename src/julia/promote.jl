@@ -43,7 +43,6 @@
 
 # What Julia's flags say may be deleted where it is. Termination is checked separately,
 # since Julia 1.11 never sets its flag.
-const REMOVABLE = UInt32(CC.IR_FLAGS_REMOVABLE)
 
 # Intrinsics that neither throw nor have an effect on operands of one primitive type,
 # with their number of arguments.
@@ -59,20 +58,17 @@ end
 Promote the `core.loop`s of single-exit IR to `scf.while` and `scf.for` where they are
 proved to do the same (see the top of `src/julia/promote.jl`), innermost first, and
 return how many became each. A loop that is not proved stays as it is. The use index is
-dropped; listeners hear `:restructured`.
+dropped.
 """
 function promote_loops!(ir::IR)
-    check_idle(ir)
     loops = Op[]
     walk(op -> ir.op_kind[op.id] == K_LOOP && push!(loops, op), ir)
-    whiles = fors = 0
-    isempty(loops) && return (; whiles, fors)
+    isempty(loops) && return (; whiles = 0, fors = 0)
     # the rewrites erase some of the operations in a loop, which nothing may name
     named = token_targets(ir)
     drop_useindex!(ir)
-    empty!(ir.domcache)
-    ir.sealing += 1
-    try
+    return batch!(ir) do
+        whiles = fors = 0
         for lp in Iterators.reverse(loops)      # preorder reversed: inner loops first
             if !isempty(named)
                 inner = Op[lp]
@@ -91,12 +87,8 @@ function promote_loops!(ir::IR)
                 end
             end
         end
-    finally
-        ir.sealing -= 1
-        empty!(ir.pending)
+        (; whiles, fors)
     end
-    notify!(ir, :restructured, NO_OP)
-    return (; whiles, fors)
 end
 
 
@@ -154,8 +146,6 @@ function terminates(ir::IR, op::Op)
 end
 
 isflat(ir::IR, op::Op) = !ownsregions(ir.op_kind[op.id]) && !isterminator(ir.op_kind[op.id])
-removable(ir::IR, op::Op) =
-    isflat(ir, op) && ir.op_flags[op.id] & REMOVABLE == REMOVABLE && terminates(ir, op)
 
 # Whether `op` cannot throw or have an effect wherever it runs: `===`, or an intrinsic
 # that is total on operands of one primitive type, given the stored types (claims that
@@ -492,7 +482,7 @@ function for_from_loop!(ir::IR, lp::Op)
         op == ey || next_arm_op(ir, op) || return false
     end
     for op in ops(ir, then_r)
-        op == ty || removable(ir, op) || return false
+        op == ty || isflat(ir, op) && removable(ir, op) || return false
     end
     # the initial value of an argument, for comparing it with the induction variable's:
     # a result of the guard's `if` is the value its entered arm yields
@@ -749,7 +739,8 @@ function for_from_while!(ir::IR, wh::Op)
         end
     end
     for op in ops(ir, before_r)
-        op == cnd || op == cmp || op in hoist || removable(ir, op) || return false
+        op == cnd || op == cmp || op in hoist || isflat(ir, op) && removable(ir, op) ||
+            return false
     end
     # which results are read after the loop
     wres = collect(results(ir, wh))

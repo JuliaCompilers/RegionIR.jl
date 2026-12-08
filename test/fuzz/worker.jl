@@ -82,4 +82,7 @@ end
 
 const BACKEND = Dict("legacy" => LEGACY, "cfg" => CFG, "exits" => EXITS,
                     "single" => SINGLE, "extract" => EXTRACT, "ifelse" => IFELSE)[get(ARGS, 4, "cfg")]
-main(parse(Int, ARGS[1]), parse(Int, ARGS[2]), ARGS[3], BACKEND)
+# every IR made verifies itself after each edit, so that a failure names the edit
+Base.ScopedValues.with(RegionIR.DEBUG => true) do
+    main(parse(Int, ARGS[1]), parse(Int, ARGS[2]), ARGS[3], BACKEND)
+end

@@ -127,6 +127,14 @@ end
 
 type(ir::IR, s::Slot) = type(ir, binding(ir, s))
 
+# The operation whose target `t` is (its completion, or the entry of one of its regions),
+# or `nothing` for the function exit and the function's own arguments.
+function target_owner(ir::IR, t::Target)
+    iscompletion(t) && return Op(t.id)
+    isentry(t) && return owner(ir, Region(t.id))
+    return nothing
+end
+
 """
     Transfer
 
@@ -192,15 +200,16 @@ end
 
 # Push to `out` the transfers terminator `term` makes into targets `want` accepts. One per
 # edge: an owner-directed terminator forwards the same operands to each of its owner's
-# successors.
-function push_edge_transfers!(out::Vector{Transfer}, ir::IR, term::Op, want)
+# successors. A transfer whose arguments do not fit its target is left out, or with
+# `strict` refused (see `strict_incoming`).
+function push_edge_transfers!(out::Vector{Transfer}, ir::IR, term::Op, want, strict::Bool = false)
     if isexplicit(ir, term)
         for k in 1:ir.op_nedges[term.id]
             e = Edge(term, k)
             t = ir.edge_target[edge_row(ir, e)]
             want(t) || continue
             inputs = forward(ir, nothing, t, edge_uses(ir, e))
-            inputs === nothing || push!(out, Transfer(e, t, inputs))
+            inputs === nothing ? malformed(strict, e, t) : push!(out, Transfer(e, t, inputs))
         end
     else
         r = ir.op_parent[term.id]
@@ -211,7 +220,7 @@ function push_edge_transfers!(out::Vector{Transfer}, ir::IR, term::Op, want)
             want(t) || continue
             e = Edge(term, k)
             inputs = forward(ir, o, t, edge_uses(ir, e))
-            inputs === nothing || push!(out, Transfer(e, t, inputs))
+            inputs === nothing ? malformed(strict, e, t) : push!(out, Transfer(e, t, inputs))
         end
     end
     return out
@@ -219,14 +228,19 @@ end
 
 # Push the transfers `op`, which owns regions, makes when it is reached: one per distinct
 # entry successor (`entry_operands` names one set of operands per target).
-function push_entry_transfers!(out::Vector{Transfer}, ir::IR, op::Op, want)
+function push_entry_transfers!(out::Vector{Transfer}, ir::IR, op::Op, want, strict::Bool = false)
     for t in unique!(entry_successors(ir, op))
         want(t) || continue
-        inputs = entry_inputs(ir, op, t)
-        inputs === nothing || push!(out, Transfer(op, t, inputs))
+        idx = entry_operands(ir, op, t)
+        own = all(i -> 1 <= i <= ir.op_nown[op.id] && !istoken(operands(ir, op)[i]), idx)
+        inputs = own ? forward(ir, op, t, [Use(op, i) for i in idx]) : nothing
+        inputs === nothing ? malformed(strict, op, t) : push!(out, Transfer(op, t, inputs))
     end
     return out
 end
+
+malformed(strict::Bool, @nospecialize(src), t::Target) =
+    strict && throw(ArgumentError("the transfer from $src does not fit $t"))
 
 """
     transfers(ir) -> Vector{Transfer}
@@ -265,6 +279,11 @@ transfers into many targets, [`transfers`](@ref) finds them all in one walk.
 """
 function incoming(ir::IR, t::Target)
     result = Transfer[]
+    collect_incoming!(result, ir, t, false)
+    return result
+end
+
+function collect_incoming!(result::Vector{Transfer}, ir::IR, t::Target, strict::Bool)
     scope = if isentry(t)
         o = owner(ir, Region(t.id))
         o === nothing && return result      # the root is entered by the caller
@@ -276,9 +295,9 @@ function incoming(ir::IR, t::Target)
     end
     is_t = ==(t)
     scope === nothing || !ownsregions(ir.op_kind[scope.id]) ||
-        push_entry_transfers!(result, ir, scope, is_t)
+        push_entry_transfers!(result, ir, scope, is_t, strict)
     visit = function (op)
-        isterminator(ir.op_kind[op.id]) && push_edge_transfers!(result, ir, op, is_t)
+        isterminator(ir.op_kind[op.id]) && push_edge_transfers!(result, ir, op, is_t, strict)
     end
     if scope === nothing
         walk(visit, ir)

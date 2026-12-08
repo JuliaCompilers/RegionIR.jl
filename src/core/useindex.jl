@@ -5,20 +5,6 @@
 # operation they name, so that erasing an operation can tell whether something still
 # refers to it.
 
-mutable struct UseIndex
-    # per operand word (pool index)
-    next::Vector{Int32}
-    prev::Vector{Int32}
-    owner::Vector{Int32}            # the operation whose word this is, 0 if not indexed
-    # per value
-    head::Vector{Int32}
-    count::Vector{Int32}
-    # per operation named by a token: the words holding such tokens
-    tokens::Dict{Int32, Vector{Int32}}
-end
-
-UseIndex() = UseIndex(Int32[], Int32[], Int32[], Int32[], Int32[], Dict{Int32, Vector{Int32}}())
-
 function grow!(idx::UseIndex, ir::IR)
     n = length(ir.operands)
     if length(idx.next) < n
@@ -101,10 +87,12 @@ function useindex!(ir::IR)
     idx = UseIndex()
     ir.useindex = idx
     grow!(idx, ir)
-    walk(ir) do op
-        base = ir.op_opnd[op.id]
-        for k in 1:ir.op_nopnd[op.id]
-            link_word!(idx, ir, Int32(base + k), op.id)
+    # every live operation, linked or not (a lift detaches what it rebuilds)
+    for id in Int32(1):Int32(nops(ir))
+        ir.op_kind[id] == NO_KIND && continue
+        base = ir.op_opnd[id]
+        for k in 1:ir.op_nopnd[id]
+            link_word!(idx, ir, Int32(base + k), id)
         end
     end
     return idx
@@ -173,7 +161,9 @@ function check_useindex(ir::IR)
     has_useindex(ir) || return String[]
     fresh = Dict{Value, Set{Use}}()
     toks = Dict{Op, Set{Use}}()
-    walk(ir) do op
+    for id in Int32(1):Int32(nops(ir))
+        ir.op_kind[id] == NO_KIND && continue
+        op = Op(id)
         for (k, o) in enumerate(all_operands(ir, op))
             if isvalue(o)
                 push!(get!(Set{Use}, fresh, value(o)), Use(op, k))

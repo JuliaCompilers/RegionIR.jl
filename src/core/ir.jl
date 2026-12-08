@@ -7,6 +7,37 @@
 const Loc = NTuple{3, Int32}
 const NO_LOC = (Int32(0), Int32(0), Int32(0))
 
+# The use index (see useindex.jl): for every value, the operand words that use it.
+mutable struct UseIndex
+    # per operand word (pool index)
+    next::Vector{Int32}
+    prev::Vector{Int32}
+    owner::Vector{Int32}            # the operation whose word this is, 0 if not indexed
+    # per value
+    head::Vector{Int32}
+    count::Vector{Int32}
+    # per operation named by a token: the words holding such tokens
+    tokens::Dict{Int32, Vector{Int32}}
+end
+
+UseIndex() = UseIndex(Int32[], Int32[], Int32[], Int32[], Int32[], Dict{Int32, Vector{Int32}}())
+
+"""
+    DEBUG
+
+Whether an `IR` checks itself after every edit: a `Base.ScopedValue{Bool}`, `false` by
+default, that an `IR` reads once when it is created. With it set, every editing
+primitive runs [`verify`](@ref) when it is done (outside a [`batch!`](@ref)) and throws
+the `VerifierError` of the first edit that leaves the IR invalid, which stays as it is for
+diagnosis. Turn it on for the IRs made in a dynamic scope:
+
+    Base.ScopedValues.with(RegionIR.DEBUG => true) do
+        ir = structurize(code)
+        ...
+    end
+"""
+const DEBUG = Base.ScopedValues.ScopedValue(false)
+
 mutable struct IR
     # operations
     op_kind::Vector{Kind}
@@ -57,16 +88,12 @@ mutable struct IR
     # data of the layer that built this IR (the Julia layer keeps its tables here)
     ext::Any
 
-    # editing: the use index (built on the first query), the listeners, the dominators of
-    # each cfg's blocks as the edit checks computed them, and for `build!`: how deeply it
-    # is nested, the innermost operation it is filling, and the edit events held back
-    # until the outermost one is sealed
-    useindex::Any
-    listeners::Vector{Any}
-    domcache::Dict{Op, Dict{Region, Region}}
-    sealing::Int
-    building::Op
-    pending::Vector{Any}
+    # the use index, built on the first query (see useindex.jl)
+    useindex::Union{Nothing, UseIndex}
+    # whether every primitive verifies the IR (see `DEBUG`), and how many `batch!`es are
+    # open on it
+    debug::Bool
+    depth::Int
 end
 
 """
@@ -83,7 +110,7 @@ function IR(argtypes::AbstractVector = Any[]; ext = nothing)
             Op[], Vector{Value}[], Int32[], Int32[], Bool[],
             Operand[], Value[], Vector{Region}[], Any[], IdDict{Any, Int32}(), BitSet(),
             GlobalRef[], Dict{GlobalRef, Int32}(),
-            ext, nothing, Any[], Dict{Op, Dict{Region, Region}}(), 0, NO_OP, Any[])
+            ext, nothing, DEBUG[], 0)
     root = new_region!(ir, NO_OP)
     @assert root == ROOT
     for T in argtypes
@@ -488,7 +515,8 @@ the copy's edits do not affect. The core shares what it does not know.
 copy_ext(@nospecialize(ext)) = ext
 
 # A copy of `ir` that edits of either do not affect (for a transformation that may fail
-# half-way): its storage and the layer's data, without listeners or use index.
+# half-way): its storage, the layer's data and the debug switch, without the use index
+# and outside any `batch!`.
 function copy_ir(ir::IR)
     c = IR(copy(ir.op_kind), copy(ir.op_parent), copy(ir.op_prev), copy(ir.op_next),
            copy(ir.op_order), copy(ir.op_opnd), copy(ir.op_nopnd), copy(ir.op_nown),
@@ -501,14 +529,15 @@ function copy_ir(ir::IR)
            copy(ir.operands), copy(ir.results), map(copy, ir.region_lists), copy(ir.literals),
            copy(ir.literal_ids), copy(ir.literal_mutable), copy(ir.bindings),
            copy(ir.binding_ids),
-           copy_ext(ir.ext), nothing, Any[], Dict{Op, Dict{Region, Region}}(), 0, NO_OP, Any[])
+           copy_ext(ir.ext), nothing, ir.debug, 0)
     return c
 end
 
-# Make `ir` hold what `c`, a copy of it that was edited, holds (its listeners stay).
+# Make `ir` hold what `c`, a copy of it that was edited, holds (its debug switch and the
+# `batch!`es open on it stay).
 function transplant!(ir::IR, c::IR)
     for f in fieldnames(IR)
-        f === :listeners && continue
+        (f === :debug || f === :depth) && continue
         setfield!(ir, f, getfield(c, f))
     end
     return ir

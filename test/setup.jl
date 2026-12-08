@@ -8,6 +8,22 @@ using Core: Argument
 import IRStructurizer
 import RegionIR
 
+# Run `f`, in which the IRs made do not verify themselves after each edit (see
+# `RegionIR.DEBUG`, which the test suite turns on): for fixtures that are malformed on
+# purpose, and edits that leave an IR invalid for the verifier to find.
+unchecked(f) = Base.ScopedValues.with(f, RegionIR.DEBUG => false)
+
+# Make an edit that leaves `ir` invalid, and return what `verify` finds then (with the
+# debug switch on, the edit itself throws a `VerifierError`, and the IR stays as it left it).
+function problems_after(f, ir)
+    try
+        f()
+    catch err
+        err isa RegionIR.VerifierError || rethrow()
+    end
+    return [i.message for i in RegionIR.verify(ir; throw = false)]
+end
+
 # Build an IRCode from explicit blocks. Each block is `(stmts, succs)`:
 #   stmts :: Vector of (stmt, type)  — SSA indices are assigned in this order
 #   succs :: Vector{Int}             — successor block indices (1-based)

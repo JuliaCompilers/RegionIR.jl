@@ -30,6 +30,15 @@ end
 Insert an operation. `types` gives its result types. `edges` pairs each target with its
 arguments, for explicit terminators. `regions` is the number of regions it owns and
 `region_args` the argument types of each.
+
+A builder constructs rather than edits: it checks the kind's schema and that the values
+it is given exist, and leaves where the edges go, and how many arguments they carry, to
+[`verify`](@ref) (a lift builds them before their targets are complete); the editing
+primitives ([`insert!`](@ref), [`redirect!`](@ref), ...) check those when they write
+an edge. Those primitives find the edges to a target inside the operation it belongs
+to: before a signature edit, a replacement or an erase touches a target, the edges a
+builder made to it must be inside that operation and carry as many arguments as it
+has slots.
 """
 function add!(b::Builder, k::Kind, @nospecialize(operands...);
               types = (), attributes::NamedTuple = (;), edges = (), regions::Integer = 0,
@@ -79,48 +88,16 @@ region_builders(b::Builder, op::Op) =
 
 Insert an operation that owns regions, as [`add!`](@ref) does, and call `fill(op)` to
 fill its regions (through [`region_builders`](@ref)); the do-block helpers
-([`if!`](@ref), [`loop!`](@ref), ...) are built on it. The operation is sealed when `fill`
-returns: each region must end in a terminator, and the outermost operation built this
-way is verified with everything in it (with `CHECK_EDITS` set). While `fill` runs,
-builders may only add inside `op`, the IR's other editing primitives refuse, and
-listeners hear nothing until the outermost operation is sealed. If `fill` throws or the
-operation does not verify, it is removed with everything in it, nothing is announced,
-and the error is rethrown.
+([`if!`](@ref), [`loop!`](@ref), ...) are built on it. When `fill` returns, each region
+must end in a terminator. If `fill` throws, or a region does not, the error propagates and
+what was built stays where it is. Building is not editing: neither the builder nor
+`build!` verifies, so verify what you built (see [`verify`](@ref)).
 """
 function build!(fill, b::Builder, k::Kind, @nospecialize(operands...); kwargs...)
-    ir = b.ir
-    pos0 = b.pos
-    check_placement(ir, k, pos0)
-    outer = ir.building
-    ir.sealing += 1
-    op = NO_OP
-    done = false
-    try
-        op = add!(b, k, operands...; kwargs...)
-        ir.building = op
-        fill(op)
-        check_sealed(ir, op)
-        if ir.sealing == 1 && CHECK_EDITS[]
-            v = Verifier(ir, VerifierIssue[], ir.domcache)
-            verify_op!(v, op)
-            isempty(v.issues) || throw(VerifierError(v.issues, ir))
-        end
-        done = true
-        return op
-    finally
-        ir.sealing -= 1
-        ir.building = outer
-        if !done && op != NO_OP
-            discard!(ir, op)
-            b.pos = pos0
-        end
-        if ir.sealing == 0
-            # (an inner operation that failed, and whose error `fill` caught, is gone)
-            evs = EditEvent[ev for ev in ir.pending if ev.kind !== :inserted || isalive(ir, ev.op)]
-            empty!(ir.pending)
-            done && notify!(ir, evs)
-        end
-    end
+    check_placement(b.ir, k, b.pos)
+    op = add!(b, k, operands...; kwargs...)
+    fill(op)
+    return check_sealed(b.ir, op)
 end
 
 # Whether each region of `op` ends in a terminator; the helpers that take a do-block

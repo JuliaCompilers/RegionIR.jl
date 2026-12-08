@@ -38,12 +38,18 @@ end
 
 is_nothing(ir::IR, o::Operand) = isliteral(o) && literal(ir, o) === nothing
 
-# What the Julia layer checks that no kind check can: where each `pop_exception` runs.
+# What the Julia layer checks that no kind check can: where each `pop_exception` runs,
+# and what a counted loop counts in.
 function layer_problems(info::JuliaInfo, ir::IR)
     out = Pair{Op, String}[]
+    doms = Dict{Op, Dict{Region, Region}}()
     walk(ir) do op
-        ir.op_kind[op.id] == K_JL_POP_EXCEPTION || return
-        foreach(m -> push!(out, op => m), pop_problems(ir, op))
+        k = ir.op_kind[op.id]
+        if k == K_JL_POP_EXCEPTION
+            foreach(m -> push!(out, op => m), pop_problems(ir, op, doms))
+        elseif k == K_SCF_FOR
+            foreach(m -> push!(out, op => m), for_problems(ir, op))
+        end
     end
     return out
 end

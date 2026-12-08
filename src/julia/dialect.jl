@@ -27,8 +27,17 @@ end
 const CODECS = Dict{Symbol, Codec}()
 const HEAD_OF = Dict{Kind, Symbol}()
 
+const REMOVABLE = UInt32(CC.IR_FLAGS_REMOVABLE)
+
+# A statement may be erased when nothing uses it if inference found it has no effect,
+# cannot throw and terminates (`IR_FLAGS_REMOVABLE`, and `terminates` for 1.11, whose
+# flags never say so).
+julia_removable(ir::IR, op::Op) =
+    ir.op_flags[op.id] & REMOVABLE == REMOVABLE && terminates(ir, op)
+
 function register_head!(head::Symbol, class::CodecClass; name::Symbol = head)
-    k = register_kind!(:julia, name; operands = [VARIADIC], results = 1)
+    k = register_kind!(:julia, name; operands = [VARIADIC], results = 1,
+                       removable = julia_removable)
     CODECS[head] = Codec(k, class)
     HEAD_OF[k] = head
     return k
@@ -56,18 +65,20 @@ const K_JL_GC_PRESERVE_BEGIN = Kind(:julia, :gc_preserve_begin)
 # `invoke` keeps its target (a `MethodInstance` or `CodeInstance`) as an attribute; its
 # operands are the callee and the arguments. `invoke_modify` is the same shape.
 const K_JL_INVOKE = register_kind!(:julia, :invoke; operands = [VARIADIC], results = 1,
-                                   attributes = [:target => Any])
+                                   attributes = [:target => Any], removable = julia_removable)
 const K_JL_INVOKE_MODIFY = register_kind!(:julia, :invoke_modify; operands = [VARIADIC],
-                                          results = 1, attributes = [:target => Any])
+                                          results = 1, attributes = [:target => Any],
+                                          removable = julia_removable)
 
 # `PiNode`: the value, refined to the `type` attribute.
 const K_JL_PI = register_kind!(:julia, :pi; operands = [:value], results = 1,
-                               attributes = [:type => Any])
+                               attributes = [:type => Any], removable = julia_removable)
 
 # A statement that is just a value: an `SSAValue`, `Argument`, `GlobalRef` (a read of
 # the global) or literal in statement position, including the `nothing` of a deleted
 # statement.
-const K_JL_VALUE = register_kind!(:julia, :value; operands = [:value], results = 1)
+const K_JL_VALUE = register_kind!(:julia, :value; operands = [:value], results = 1,
+                                  removable = julia_removable)
 
 # Exception handling, in unstructured form until structured lifting replaces it.
 # `upsilon` writes the value (or nothing) that a `phic` in a handler reads; the `phic`
@@ -85,7 +96,8 @@ const K_JL_PHIC = register_kind!(:julia, :phic;
 # in structured form the pop is inside the try's handler or after the try. That depends
 # on where other operations are, so `verify` asks it of the layer (`layer_problems`),
 # not of the kind.
-function pop_problems(ir::IR, op::Op)
+function pop_problems(ir::IR, op::Op,
+                      doms::Dict{Op, Dict{Region, Region}} = Dict{Op, Dict{Region, Region}}())
     os = operands(ir, op)
     length(os) == 1 && istoken(os[1]) || return ["it names no enter or try"]
     t = token(os[1])
@@ -97,7 +109,8 @@ function pop_problems(ir::IR, op::Op)
         cfg = owner(ir, E)
         P = block_of(ir, op, cfg)
         P === nothing && return ["it is not in the cfg of the enter it names"]
-        P != E && block_dominates(ir, cfg, E, P) && return String[]
+        P != E && block_dominates(get!(() -> cfg_dominators(ir, cfg), doms, cfg), E, P) &&
+            return String[]
         return ["the enter it names does not dominate it"]
     elseif k == K_TRY
         length(regions(ir, t)) == 2 || return ["it names a try without a handler"]

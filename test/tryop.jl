@@ -256,7 +256,6 @@ end
 end
 
 @testset "verification" begin
-    unchecked(f) = (RegionIR.CHECK_EDITS[] = false; try f() finally RegionIR.CHECK_EDITS[] = true end)
     problems(ir) = join((i.message for i in verify(ir; throw = false)), "; ")
     # the arity of the try's results on every exit
     ir = unchecked(() -> tryop_ir(Any[Any, Int]; check = false) do b, x, ir
@@ -305,13 +304,12 @@ end
     p = problems(ir)
     @test occursin("its cell $y is not a cell's handle", p)
     @test !occursin("Cell` type", p)
-    # checked edits refuse an access to what is not a cell
+    # an access edited to what is not a cell
     ir = tryop_basic()
     g = only(op for op in all_ops(ir) if kind(ir, op) == K_CELL_GET)
     x = arguments(ir, ROOT)[2]
-    @test_throws ArgumentError RegionIR.replace!(ir, g, K_CELL_GET, x; types = (Int,))
-    @test_throws ArgumentError RegionIR.setoperand!(ir, RegionIR.Use(g, 1), x)
-    @test isempty(verify(ir; throw = false))
+    @test any(contains("is not a cell's handle"),
+              problems_after(() -> RegionIR.setoperand!(ir, RegionIR.Use(g, 1), x), ir))
     # `pop_exception` names a try with a handler, and runs in that handler or after it
     ir = tryop_basic()
     t = only(tryop_of(ir))
@@ -469,21 +467,9 @@ end
     # a read gives the cell's content type
     ir = tryop_basic()
     g = only(op for op in all_ops(ir) if kind(ir, op) == K_CELL_GET)
-    RegionIR.CHECK_EDITS[] = false
-    try
-        r = only(results(ir, g))
-        ir.val_type[r.id] = Float64
-    finally
-        RegionIR.CHECK_EDITS[] = true
-    end
+    r = only(results(ir, g))
+    ir.val_type[r.id] = Float64
     @test any(i -> occursin("gives a `Float64`", i.message), verify(ir; throw = false))
-    # forgetting the facts forgets what a cell holds, not that it is one
-    ir = tryop_basic()
-    RegionIR.forget_facts!(ir)
-    c = only(results(ir, only(op for op in all_ops(ir) if kind(ir, op) == K_CELL)))
-    @test RegionIR.type(ir, c) == Cell{Any}
-    @test isempty(verify(ir; throw = false))
-    @test rt_lower(CC.IRCode(ir))(20) == -20
     # Julia IR has one phic per cell
     ir = tryop_basic()
     h = regions(ir, only(tryop_of(ir)))[2]

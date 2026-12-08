@@ -70,17 +70,15 @@ Returns each loop, outermost first, with what happened to it:
 For IR in the `:exits` profile, which it keeps. Like the lifts, it moves operations
 between regions and relies on the core's rules for where they may be: an operation
 whose kind's own `check` (see [`register_kind!`](@ref)) depends on its parent may not
-be in a continuation or directly in the label before it. The use index is dropped and
-listeners hear `:restructured` if anything moved.
+be in a continuation or directly in the label before it. The use index is dropped if
+anything moved.
 """
 function extract_continuations!(ir::IR)
-    check_idle(ir)
     loops = Op[]
     walk(op -> ir.op_kind[op.id] == K_LOOP && push!(loops, op), ir)
     out = Pair{Op, Symbol}[]
-    changed = false
-    named = nothing
-    try
+    batch!(ir) do
+        named = nothing
         for lp in loops
             outcome, piece, live = continuation(ir, lp)
             if outcome === :extracted
@@ -89,23 +87,12 @@ function extract_continuations!(ir::IR)
                 nx === nothing || !(nx in named) || (outcome = :unsupported)
             end
             if outcome === :extracted
-                if !changed
-                    drop_useindex!(ir)
-                    empty!(ir.domcache)
-                    ir.sealing += 1         # hold back the events of half-done edits
-                    changed = true
-                end
+                drop_useindex!(ir)
                 extract!(ir, lp, piece, live, named)
             end
             push!(out, lp => outcome)
         end
-    finally
-        if changed
-            ir.sealing -= 1
-            empty!(ir.pending)
-        end
     end
-    changed && notify!(ir, :restructured, NO_OP)
     return out
 end
 

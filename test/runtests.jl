@@ -6,6 +6,8 @@ import IRStructurizer
 
 include("setup.jl")
 
+# Every IR the tests make verifies itself after each edit (see `RegionIR.DEBUG`).
+Base.ScopedValues.with(RegionIR.DEBUG => true) do
 @testset "RegionIR" verbose=true begin
     @testset "oracle loads" begin
         @test pkgversion(IRStructurizer) >= v"0.8"
@@ -23,6 +25,9 @@ include("setup.jl")
     include("exceptions.jl")
     include("julialowering_exceptions.jl")
     include("ifelse.jl")
+    include("acceptance.jl")
+    include("dce.jl")
+end
 end
 
 # a module of its own: the legacy files define globals and redefine names

@@ -80,10 +80,9 @@ the `:exits` profile, which it keeps; IR in `:single_exit` form has no `break` i
 replace. A function holding an operation whose placement rules it does not know (a kind
 with a `check`, a region owner other than `if`, `block` and `loop`, a terminator other
 than `yield`, `break`, `continue`, `return` and `unreachable`) is left as it is. The use
-index is dropped and listeners hear `:restructured` if anything changed.
+index is dropped if anything changed.
 """
 function form_ifelse!(ir::IR)
-    check_idle(ir)
     blocks = Op[]
     breaks = Dict{Op, Vector{Op}}()     # the `break`s to each operation
     foreign = false
@@ -101,19 +100,13 @@ function form_ifelse!(ir::IR)
     end
     (foreign || isempty(breaks)) && return 0
     F = IfElse(ir, breaks, token_named(ir), Dict{Op, Region}(), 0, false)
-    try
+    batch!(ir) do
         # innermost first: a block comes after everything it encloses in preorder
         for blk in Iterators.reverse(blocks)
             bs = get(breaks, blk, nothing)
             bs === nothing || isempty(bs) || form_block!(F, blk, bs)
         end
-    finally
-        if F.changed
-            ir.sealing -= 1
-            empty!(ir.pending)
-        end
     end
-    F.changed && notify!(ir, :restructured, NO_OP)
     return F.converted
 end
 
@@ -131,8 +124,6 @@ function begin_change!(F::IfElse)
     F.changed && return
     ir = F.ir
     drop_useindex!(ir)
-    empty!(ir.domcache)
-    ir.sealing += 1         # hold back the events of half-done edits
     F.changed = true
 end
 

@@ -52,7 +52,6 @@ function set_edge!(ir::IR, e::Edge, t::Target, args::AbstractVector)
     end
     set_words!(ir, op, words, lens)
     ir.edge_target[edge_row(ir, e)] = t
-    empty!(ir.domcache)
 end
 
 ## the multiplexer

@@ -58,11 +58,15 @@ Base.showerror(io::IO, e::LiftError) =
 
 Asked by a lift, of the layer whose data `ir.ext` is, before block argument `arg`, whose
 only input is `input`, is replaced by it in every use: whether `input` is the same value
-wherever it is evaluated, and claims no less than `arg` (see [`refines`](@ref)). The
-core accepts values and literals that refine `arg`.
+wherever it is evaluated, and claims no less than `arg`. The core accepts literals, and
+values whose type is within `arg`'s.
 """
-aliasable(@nospecialize(ext), ir::IR, arg::Value, input::Operand) =
-    (isvalue(input) || isliteral(input)) && refines(ext, ir, input, Operand(arg))
+function aliasable(@nospecialize(ext), ir::IR, arg::Value, input::Operand)
+    isliteral(input) && return true
+    isvalue(input) || return false
+    T, S = ir.val_type[value(input).id], ir.val_type[arg.id]
+    return !(T isa Type && S isa Type) || T <: S
+end
 
 """
     LiftStats
@@ -127,12 +131,10 @@ end
 Replace `cfg` by structured control flow with exits (see the top of this file). Its
 blocks must form a reducible graph whose terminators are `br`, `condbr`, `yield` and
 exits; otherwise a [`LiftError`](@ref) is thrown and `ir` is unchanged. The use index is
-dropped; listeners hear nothing until the lift is done, then `:restructured`. The result
-is not verified.
+dropped. The result is not verified.
 """
 function lift_exits!(ir::IR, cfg::Op)
     checkop(ir, cfg)
-    check_idle(ir)
     ir.op_kind[cfg.id] == K_CFG || throw(ArgumentError("$cfg is not a cfg operation"))
     a = CFGBlocks(ir, cfg)
     check_liftable(ir, a)
@@ -148,7 +150,6 @@ function lift_exits!(ir::IR, cfg::Op)
     end
 
     drop_useindex!(ir)
-    empty!(ir.domcache)
     n = length(a.blocks)
     L = Lift(ir, a, falses(n), zeros(Int, n), Frame[], Dict{Value, Operand}(), NO_OP,
              [Int[] for _ in 1:n], ones(Int, n), LiftStats())
@@ -164,10 +165,7 @@ function lift_exits!(ir::IR, cfg::Op)
         L.size[a.idom[b]] += L.size[b]
     end
 
-    # the builder holds back the events of what it adds, which describe IR that is not
-    # well formed yet
-    ir.sealing += 1
-    try
+    batch!(ir) do
         # a `cfg` that completes is replaced by a `block` its blocks break to
         completes = !isempty(results(ir, cfg)) || !isempty(breaks) ||
                     any(x -> ir.op_kind[terminator(ir, a.blocks[x]).id] == K_YIELD, a.order)
@@ -202,11 +200,7 @@ function lift_exits!(ir::IR, cfg::Op)
             unlink!(ir, op)
             kill!(ir, op)
         end
-    finally
-        ir.sealing -= 1
-        empty!(ir.pending)
     end
-    notify!(ir, :restructured, NO_OP)
     return L.stats
 end
 
