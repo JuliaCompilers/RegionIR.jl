@@ -310,18 +310,19 @@ end
     x = arguments(ir, ROOT)[2]
     @test any(contains("is not a cell's handle"),
               problems_after(() -> RegionIR.setoperand!(ir, RegionIR.Use(g, 1), x), ir))
-    # `pop_exception` names a try with a handler, and runs in that handler or after it
+    # `pop_exception` names a try with a handler, and runs in that handler
     ir = tryop_basic()
     t = only(tryop_of(ir))
     unchecked() do
         add!(Builder(ir, RegionIR.before(first(RegionIR.ops(ir, regions(ir, t)[1])))),
              K_JL_POP_EXCEPTION, Token(t); types = (Nothing,))
     end
-    @test occursin("neither in the handler of the try it names nor after it", problems(ir))
+    @test occursin("not in the handler of the try it names", problems(ir))
+    # not after the try either, though Julia would find the depth it restores there
     ir = tryop_basic()
     t = only(tryop_of(ir))
-    pop!_(Builder(ir, RegionIR.before(terminator(ir, ROOT))), t)
-    @test isempty(verify(ir; throw = false))         # after the try
+    unchecked(() -> pop!_(Builder(ir, RegionIR.before(terminator(ir, ROOT))), t))
+    @test occursin("not in the handler of the try it names", problems(ir))
     ir = unchecked(() -> tryop_ir(Any[Any]; check = false) do b, ir
         t = try!(b; handler = false) do body, _, t
             yield!(body)
@@ -330,40 +331,6 @@ end
         return!(b, Literal(0))
     end)
     @test occursin("names a try without a handler", problems(ir))
-    # a pop after an `if` whose arm holds the try, and whose other arm returns, runs
-    # only after the try
-    ir = tryop_ir(Any[Any, Bool]) do b, c, ir
-        local t
-        if!(b, c) do th, el, _
-            t = try!(th) do body, h, t
-                yield!(body)
-                pop!_(h, t)
-                yield!(h)
-            end
-            yield!(th)
-            return!(el, Literal(1))
-        end
-        pop!_(b, t)
-        return!(b, Literal(0))
-    end
-    @test isempty(verify(ir; throw = false))
-    oc = rt_lower(CC.IRCode(ir))
-    @test oc(true) == 0 && oc(false) == 1
-    # a pop after the `if` whose arm holds the try is not after the try
-    ir = unchecked(() -> tryop_ir(Any[Any, Bool]; check = false) do b, c, ir
-        local t
-        if!(b, c) do th, el, _
-            t = try!(th) do body, h, t
-                yield!(body)
-                yield!(h)
-            end
-            yield!(th)
-            yield!(el)
-        end
-        pop!_(b, t)
-        return!(b, Literal(0))
-    end)
-    @test occursin("nor after it", problems(ir))
 end
 
 @testset "statements" begin

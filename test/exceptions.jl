@@ -1091,21 +1091,18 @@ end
     @test isempty(eh_ops(r, body(r, outer), K_RETURN))
 end
 
-@testset "pop_exception runs where its try's saved state is" begin
+@testset "pop_exception runs in its try's handler" begin
     r = eh_lifted(eh_try_in_loop)
     t = only(eh_trys(r))
     lp = only(o for o in eh_all(r) if kind(r, o) in (K_LOOP, K_SCF_FOR, K_SCF_WHILE))
     @test encloses(r, only(regions(r, lp)), RegionIR.parent(r, t))
-    # after the loop, the try has run: every iteration enters it first
+    pops = [o for o in eh_all(r) if kind(r, o) == K_JL_POP_EXCEPTION]
+    @test !isempty(pops) && all(p -> encloses(r, regions(r, t)[2], RegionIR.parent(r, p)), pops)
+    # after the loop, the try has run (every iteration enters it first), and Julia
+    # would find the depth the pop restores, but a pop runs in the handler
     b = RegionIR.Builder(r, RegionIR.after(lp))
-    p = RegionIR.add!(b, K_JL_POP_EXCEPTION, RegionIR.Token(t); types = (Nothing,))
-    @test isempty(verify(r; throw = false))
-    @test (CC.verify_ir(CC.IRCode(r)); true)        # the enter dominates it there
-    RegionIR.erase!(r, p)
-    # but not after the `if` that skips the loop when the range is empty
-    b = RegionIR.Builder(r, RegionIR.before(terminator(r, ROOT)))
     RegionIR.add!(b, K_JL_POP_EXCEPTION, RegionIR.Token(t); types = (Nothing,))
-    @test any(i -> occursin("nor after it", i.message), verify(r; throw = false))
+    @test any(i -> occursin("not in the handler", i.message), verify(r; throw = false))
 end
 
 @testset "loops: the try stays inside the loop, exits leave from its continuation" begin
@@ -1233,6 +1230,15 @@ end
     @test err isa LiftError && err.reason === :exceptions
     @test sprint(show, r) != sprint(show, IR(ir))
     @test r.useindex !== nothing && isempty(RegionIR.check_useindex(r))
+    s = RegionIR.structurize(ir; profile = :single_exit, islands = :allow)
+    @test sprint(show, s) == sprint(show, IR(ir))
+    # a pop that the normal path reaches too, after the try, is valid Julia IR (which
+    # Julia's lowering never makes), but not in the handler of the try it names
+    ir = eh_misplaced_pop(false)
+    CC.verify_ir(ir)
+    err = try lift!(IR(ir); profile = :single_exit); nothing catch e; e end
+    @test err isa LiftError && err.reason === :exceptions &&
+          occursin("not in the handler of the try it names", err.message)
     s = RegionIR.structurize(ir; profile = :single_exit, islands = :allow)
     @test sprint(show, s) == sprint(show, IR(ir))
     # unbalanced handlers: a block reached with and without one
