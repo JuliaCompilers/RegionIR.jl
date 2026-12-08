@@ -71,10 +71,11 @@ function branch_continuation(g::BlockGraph, x::Int, then_b, else_b,
     return entries, notcont
 end
 
-# The innermost loop holding block `b`: `(header, blocks)` or `nothing`.
-function innermost_loop(g::BlockGraph, b::Int)
+# The innermost of `loops` (header => blocks) holding block `b`: `(header, blocks)` or
+# `nothing`.
+function innermost_loop(loops::Dict{Int, Set{Int}}, b::Int)
     best = nothing
-    for (h, body) in g.loops
+    for (h, body) in loops
         b in body && (best === nothing || length(body) < length(best[2])) && (best = (h, body))
     end
     return best
@@ -306,7 +307,7 @@ function find_continuation(ir::IR, g::BlockGraph, start::Int)
         (t !== nothing && ir.op_kind[t.id] == K_CONDBR && length(g.succs[x]) == 2) || continue
         then_b, else_b = branch_arms(g, g.succs[x][1], g.succs[x][2],
                                      g.eh === nothing ? all_blocks : arm_region(g, x))
-        loop = innermost_loop(g, x)
+        loop = innermost_loop(g.loops, x)
         entries, notcont = branch_continuation(g, x, then_b, else_b, loop)
         length(entries) > 1 || continue
         es = Edge[]
