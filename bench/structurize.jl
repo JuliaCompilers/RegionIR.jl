@@ -25,10 +25,13 @@
 # with one input (`retained`). Counted on the output instead: block arguments replaced
 # by their one input (`aliased`, gone after the lift), and loop operands that are new
 # values, results of the `block` just before the loop (`forwarded`, a label forwarding
-# into a loop; a block argument the lift kept is an edge's slot). `repair` is what the output carries (transfers and loop operands) beyond the
-# slots not aliased and the forwarded values: values that would exist only to repair
-# scope. It must be 0 (the sweep sums its absolute value). `ms` includes the import
-# from `IRCode`.
+# into a loop; a block argument the lift kept is an edge's slot). `try_carries` is what
+# the lift reports carrying out of protected bodies, to reads after their `try`: the
+# one repair of scope it makes, with exception handling only, each fed by its value's
+# definition. `repair` is what the output carries (transfers and loop operands) beyond
+# the slots not aliased, the forwarded values and the try carries: values that would
+# exist only to repair scope. It must be 0 (the sweep sums its absolute value). `ms`
+# includes the import from `IRCode`.
 #
 # The corpus is the three parser functions of PLAN.md section 1, the fixtures of
 # `shapes.jl`, and a sweep of every method in a few Base modules that infers with concrete
@@ -138,7 +141,8 @@ function new_count((ir, st, slots, args))
         if k == New.K_LOOP
             carried += length(New.operands(ir, op))
             prev = New.prev_op(ir, op)
-            if prev !== nothing && New.kind(ir, prev) == New.K_BLOCK
+            # (a label is a `block`, or the `try` before it)
+            if prev !== nothing && New.kind(ir, prev) in (New.K_BLOCK, New.K_TRY)
                 rs = New.results(ir, prev)
                 forwarded += count(o -> o isa New.Value && o in rs &&
                                         !(o in argset), New.operands(ir, op))
@@ -156,10 +160,13 @@ function new_count((ir, st, slots, args))
     end
     carried += exit_values
     aliased = count(a -> !New.isalive(ir, a), args)
-    repair = carried - (slots - aliased) - forwarded
+    # (with trys, a try carry can feed a loop's operand too: the lift's count of forwarded
+    # values is the one that tells them apart)
+    st.trys == 0 || (forwarded = st.forwarded)
+    repair = carried - (slots - aliased) - forwarded - st.try_carries
     return (; ops, extracts, exit_values, absent, discrim, loops, whiles, fors,
             branch = st.branch_slots, init = st.init_slots, forwarded, aliased,
-            retained = st.retained, repair)
+            retained = st.retained, try_carries = st.try_carries, repair)
 end
 
 single_run(ir) = (r = New.IR(ir); New.lift!(r; profile = :single_exit, promote = false); r)
@@ -205,7 +212,7 @@ const LIFTS = Dict{String, Tuple{Function, Function}}(
 )
 
 # the provenance columns, for lifts that report them
-const PROVENANCE = (:branch, :init, :forwarded, :aliased, :retained, :repair)
+const PROVENANCE = (:branch, :init, :forwarded, :aliased, :retained, :try_carries, :repair)
 
 
 ## measurement
