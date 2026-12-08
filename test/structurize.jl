@@ -314,13 +314,7 @@ end
     ], Any[Tuple{}, Bool])
     entry_preds!(code)
     CC.verify_ir(code)
-    # an island with `islands = :allow`, which executes
-    ir = structurize(code; islands = :allow)
-    @test kind(ir, first(ops(ir, ROOT))) == K_CFG
-    @test isempty(verify(ir; profile = :exits, islands = :allow, throw = false))
-    @test !isempty(verify(ir; profile = :exits, throw = false))
-    @test rt_lower(CC.IRCode(ir))(true) == rt_lower(code)(true)
-    # by default a multiplexer makes it reducible first
+    # a multiplexer makes it reducible first
     ir = IR(code)
     st = RegionIR.lift!(ir)
     @test st.muxes == 1
@@ -482,9 +476,11 @@ end
         yield!(c2, x)
     end
     verify(ir)
-    st = RegionIR.lift!(ir; islands = :allow)
+    st = RegionIR.lift!(ir)
     @test st.try_carries == 0
-    verify(ir; profile = :exits, islands = :allow)
+    verify(ir)
+    @test any(i -> occursin("unstructured cfg", i.message),
+              verify(ir; profile = :exits, throw = false))
 end
 
 # Long chains translate without recursing per block, and stay flat.
@@ -629,7 +625,6 @@ end
     @test isempty(verify(lifted; profile = :exits, throw = false))
     @test !isempty(verify(lifted; profile = :cfg, throw = false))
     @test_throws ArgumentError verify(lifted; profile = :nonsense)
-    @test_throws ArgumentError structurize(code; islands = :maybe)
     @test only(code_structured(f2, Tuple{Vector{Int}, Int})).first isa IR
 end
 
@@ -674,7 +669,7 @@ end
 end
 
 
-# A cycle entered at two blocks: irreducible, so an island with `islands = :allow`.
+# A cycle entered at two blocks: irreducible, so multiplexed first.
 function two_entries(x)
     x > 0 && @goto second
     @label first_entry
@@ -724,15 +719,19 @@ end
             continue
         end
         for (code, _) in codes
-            ir = structurize(code; profile, islands = :allow)
+            ir = structurize(code; profile)
             walk(op -> RegionIR.ownsregions(kind(ir, op)) && push!(kinds, kind(ir, op)), ir)
             @test transfers_match_incoming(ir)
             checked[profile] += 1
         end
     end
     @test checked[:exits] > 100 && checked[:single_exit] > 100
+    # and the `cfg` of the imported form
+    ir = structurize(first(only(Base.code_ircode(two_entries, Tuple{Int}))); profile = :cfg)
+    push!(kinds, kind(ir, first(ops(ir, ROOT))))
+    @test transfers_match_incoming(ir)
     # every kind of owner: the promoted loops, the trys of exception handling and the
-    # island of irreducible control flow
+    # imported form
     @test issubset([K_CFG, K_IF, K_LOOP, K_BLOCK, RegionIR.K_TRY, RegionIR.K_SCF_FOR,
                     RegionIR.K_SCF_WHILE], kinds)
 end

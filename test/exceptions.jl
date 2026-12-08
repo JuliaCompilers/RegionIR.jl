@@ -1272,12 +1272,11 @@ end
     err = try lift!(r; profile); nothing catch e; e end
     @test err isa LiftError && err.reason === :exceptions
     @test_throws LiftError RegionIR.structurize(ir; profile)
-    # with islands allowed, it stays a `cfg` island, as imported
-    s = RegionIR.structurize(ir; profile, islands = :allow)
-    @test kind(s, first(RegionIR.ops(s, ROOT))) == RegionIR.K_CFG
+    # a caller that can take the unstructured form asks for it
+    s = RegionIR.structurize(ir; profile = :cfg)
     @test eh_text(s) == eh_text(IR(ir))
     # a pop in the protected body is refused once the lift has changed the IR: its use
-    # index is still right, and the island is the IR as imported
+    # index is still right
     ir = eh_misplaced_pop(true)
     r = IR(ir)
     RegionIR.useindex!(r)
@@ -1285,8 +1284,7 @@ end
     @test err isa LiftError && err.reason === :exceptions
     @test eh_text(r) != eh_text(IR(ir))
     @test r.useindex !== nothing && isempty(RegionIR.check_useindex(r))
-    s = RegionIR.structurize(ir; profile, islands = :allow)
-    @test eh_text(s) == eh_text(IR(ir))
+    @test_throws LiftError RegionIR.structurize(ir; profile)
     # a pop that the normal path reaches too, after the try, is valid Julia IR (which
     # Julia's lowering never makes), but not in the handler of the try it names
     ir = eh_misplaced_pop(false)
@@ -1294,8 +1292,7 @@ end
     err = try lift!(IR(ir); profile); nothing catch e; e end
     @test err isa LiftError && err.reason === :exceptions &&
           occursin("not in the handler of the try it names", err.message)
-    s = RegionIR.structurize(ir; profile, islands = :allow)
-    @test eh_text(s) == eh_text(IR(ir))
+    @test_throws LiftError RegionIR.structurize(ir; profile)
     # unbalanced handlers: a block reached with and without one
     ir = build_ir([
         (stmts = [(GotoIfNot(Argument(2), 3), Any)], succs = [2, 3]),
@@ -1324,8 +1321,7 @@ end
     CC.verify_ir(ir)
     err = try lift!(IR(ir); profile); nothing catch e; e end
     @test err isa LiftError && occursin("not in the handler of the try it names", err.message)
-    s = RegionIR.structurize(ir; profile, islands = :allow)
-    @test eh_text(s) == eh_text(IR(ir))
+    @test_throws LiftError RegionIR.structurize(ir; profile)
     # a leave that does not end its block (Julia's verifier refuses it too): the enter
     # after it would run with the handler still installed
     ir = build_ir([
