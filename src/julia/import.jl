@@ -23,7 +23,7 @@ mutable struct JuliaInfo
     meta::Vector{Expr}
     debuginfo::Any                  # 1.12+: the `DebugInfoStream` (its `codelocs` unused);
                                     # 1.11: the linetable
-    valid_worlds::Any               # `WorldRange` (1.12+), or `nothing`
+    valid_worlds::Union{Nothing, CC.WorldRange}     # (1.11: always `nothing`)
     lattice::ValueMap{Any}          # the lattice element where it is not the stored type
     info::OpMap{Any}                # `CallInfo` of each statement
     stmt_type::OpMap{Any}           # statement type of a terminator, if not `Any`
@@ -36,6 +36,10 @@ mutable struct JuliaInfo
     origins::Any                    # `Origins`, or `nothing` if import compacted first
     rules::Any                      # `nothing` (Julia's semantics), or the verifier rules of
                                     # the consumer that converted the IR (see `setlayer!`)
+    constants::Vector{Any}          # per binding of the IR's pool: what `known_constant`
+                                    # found over `valid_worlds` (`UNSEEN` until asked)...
+    constants_at::Union{Nothing, Tuple{CC.WorldRange, UInt}}  # ... while `valid_worlds` and the world counter are
+                                    # what they were then (`nothing`: not filled)
 end
 
 # The statement of the imported `IRCode` each operation and value came from (0: none), as
@@ -50,7 +54,7 @@ JuliaInfo(argtypes, sptypes, meta, debuginfo, valid_worlds) =
     JuliaInfo(argtypes, sptypes, meta, debuginfo, valid_worlds,
               ValueMap{Any}(nothing), OpMap{Any}(CC.NoCallInfo()), OpMap{Any}(Any),
               OpMap{Bool}(false), ValueMap{UInt32}(UInt32(0)), ValueMap{Loc}(NO_LOC),
-              OpMap{Bool}(false), ValueMap{Bool}(false), Origins(), nothing)
+              OpMap{Bool}(false), ValueMap{Bool}(false), Origins(), nothing, Any[], nothing)
 
 """The Julia layer's data of `ir`."""
 function julia_info(ir::IR)

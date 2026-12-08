@@ -207,6 +207,30 @@ const JL_TRUE = true
     end
     nir.ext = fresh_info(Any[Any, Union{Int, Nothing}])
     @test lattice(nir, p) === Nothing && known_constant(nir, p) == Some(nothing)
+    # a binding: over the IR's worlds the answer is fixed; without worlds of its own the
+    # IR answers in the current world, so a constant defined later is known then
+    m = Module()
+    g = GlobalRef(m, :later)
+    RegionIR.intern_binding!(nir, g)
+    @test known_constant(nir, g) === nothing
+    nir.ext.valid_worlds = nothing
+    Core.eval(m, :(const later = 3))
+    @test known_constant(nir, g) == Some(3)
+    @test known_constant(nir, GlobalRef(m, :elsewhere)) === nothing
+    @static if VERSION >= v"1.12-"
+        # a range open at the top: a redefinition makes the binding not a constant over it
+        Core.eval(m, :(const again = 1))
+        h = GlobalRef(m, :again)
+        RegionIR.intern_binding!(nir, h)
+        nir.ext.valid_worlds = CC.WorldRange(Base.get_world_counter(), typemax(UInt))
+        @test known_constant(nir, h) == Some(1)
+        Core.eval(m, :(const again = 2))
+        @test known_constant(nir, h) === nothing
+        # other worlds, another answer: the one world after the redefinition
+        w = Base.get_world_counter()
+        nir.ext.valid_worlds = CC.WorldRange(w, w)
+        @test known_constant(nir, h) == Some(2)
+    end
     back = CC.IRCode(ir)
     @test back.stmts.type[1] === Core.Const((1, 2)) && back.argtypes[2] === Core.Const(2)
 end

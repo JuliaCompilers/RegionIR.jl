@@ -96,16 +96,44 @@ function known_constant(ir::IR, l::Literal)
     return Some(x)
 end
 function known_constant(ir::IR, g::GlobalRef)
+    id = get(ir.binding_ids, g, Int32(0))
+    id == 0 || return binding_known(ir, id)
     worlds = julia_info(ir).valid_worlds
-    if worlds === nothing
-        w = Base.get_world_counter()
-        worlds = (; min_world = w, max_world = w)
-    end
-    return binding_constant(g, worlds)
+    return binding_constant(g, worlds === nothing ? current_worlds() : worlds)
 end
 known_constant(ir::IR, v::Value) = const_of(lattice(ir, v))
 known_constant(::IR, ::Union{Absent, Token}) = nothing
-known_constant(ir::IR, o::Operand) = known_constant(ir, unpack(ir, o))
+known_constant(ir::IR, o::Operand) =
+    isbinding(o) ? binding_known(ir, payload(o)) : known_constant(ir, unpack(ir, o))
+
+current_worlds() = (w = Base.get_world_counter(); (; min_world = w, max_world = w))
+
+struct Unseen end
+const UNSEEN = Unseen()
+
+# The constant binding `id` of the pool holds. Over the IR's worlds the answer is kept
+# for as long as no new world exists (a range open at the top reaches worlds a later
+# definition creates) and the worlds are the same; without worlds of its own the IR
+# answers in the current world, asked anew.
+function binding_known(ir::IR, id::Int32)
+    info = julia_info(ir)
+    worlds = info.valid_worlds
+    worlds === nothing && return binding_constant(ir.bindings[id], current_worlds())
+    memo = info.constants
+    at = (worlds, Base.get_world_counter())     # (read before resolving)
+    if info.constants_at != at
+        empty!(memo)
+        info.constants_at = at
+    end
+    if id > length(memo)
+        n = length(memo)
+        resize!(memo, length(ir.bindings))
+        fill!(view(memo, n+1:length(memo)), UNSEEN)
+    end
+    c = memo[id]
+    c === UNSEEN || return c::Union{Nothing, Some}
+    return memo[id] = binding_constant(ir.bindings[id], worlds)
+end
 
 """
     operand_type(ir, x) -> Type
