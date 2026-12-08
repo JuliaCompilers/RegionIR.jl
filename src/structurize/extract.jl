@@ -158,16 +158,6 @@ function leaves_loop(ir::IR, lp::Op, inside::Set{Op}, reached::Set{Op})
     return false
 end
 
-"""
-    carriable(ext, ir, v::Value) -> Bool
-
-Asked, of the layer whose data `ir.ext` is, before a pass makes `v` reach some of its
-uses through a control transfer (as an edge argument, the uses reading the result or
-region argument it binds): whether those uses may read it that way. The core allows
-every value.
-"""
-carriable(@nospecialize(ext), ir::IR, v::Value) = true
-
 # The owners of regions that any exit may end, and that a `break` may leave.
 const BREAKABLE = (K_IF, K_BLOCK, K_LOOP)
 
@@ -346,20 +336,6 @@ function live_in(ir::IR, lp::Op, p0::Op)
         cur = next_op(ir, cur)
     end
     return live
-end
-
-# The operations that a token operand names.
-function token_named(ir::IR)
-    named = Set{Op}()
-    for id in 1:nops(ir)
-        ir.op_kind[id] == NO_KIND && continue
-        base = ir.op_opnd[id]
-        for i in 1:ir.op_nopnd[id]
-            o = ir.operands[base + i]
-            istoken(o) && push!(named, token(o))
-        end
-    end
-    return named
 end
 
 # `op` and the operations nested in it, in preorder.

@@ -110,6 +110,20 @@ function form_ifelse!(ir::IR)
     return F.converted
 end
 
+# The operations that a token operand names.
+function token_named(ir::IR)
+    named = Set{Op}()
+    for id in 1:nops(ir)
+        ir.op_kind[id] == NO_KIND && continue
+        base = ir.op_opnd[id]
+        for i in 1:ir.op_nopnd[id]
+            o = ir.operands[base + i]
+            istoken(o) && push!(named, token(o))
+        end
+    end
+    return named
+end
+
 mutable struct IfElse
     ir::IR
     breaks::Dict{Op, Vector{Op}}
