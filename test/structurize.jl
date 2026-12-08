@@ -361,8 +361,7 @@ end
     insert!(ir, RegionIR.before(RegionIR.terminator(ir, ROOT)), RegionIR.K_TEST_REF, RegionIR.Token(enter))
     RegionIR.useindex!(ir)
     RegionIR.batch!(ir) do
-        RegionIR.prepare_handlers!(ir, cfg)
-        RegionIR.lift_single!(ir, cfg)
+        RegionIR.lift_single!(ir, cfg, RegionIR.prepare_handlers!(ir, cfg))
     end
     @test RegionIR.has_useindex(ir) && isempty(RegionIR.check_useindex(ir))
 end

@@ -36,7 +36,7 @@ function lift!(ir::IR; profile::Symbol = :exits, islands::Symbol = :forbid,
         eh === nothing && ir.op_kind[op.id] in EH_KINDS && (eh = op)
     end
     a = CFGBlocks(ir, cfg)
-    check_terminators(ir, a; handlers = true)
+    check_terminators(ir, a; handlers = julia_enters(ir, cfg))
     reducible = isreducible(a)
     !reducible && islands === :allow && return nothing
     if eh !== nothing && profile === :exits
@@ -45,8 +45,7 @@ function lift!(ir::IR; profile::Symbol = :exits, islands::Symbol = :forbid,
     end
     st = batch!(ir) do
         if profile === :single_exit
-            eh === nothing || prepare_handlers!(ir, cfg)
-            st = lift_single!(ir, cfg)
+            st = lift_single!(ir, cfg, eh === nothing ? nothing : prepare_handlers!(ir, cfg))
             eh === nothing || check_pops(ir)
             promote && ((st.whiles, st.fors) = promote_loops!(ir))
             return st

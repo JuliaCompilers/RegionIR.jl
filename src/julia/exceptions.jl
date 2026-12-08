@@ -1,6 +1,7 @@
 # Exception handling for the lifts: the Julia side. Julia's `enter` installs a handler and
-# `leave` removes handlers (the hooks of src/structurize/exceptions.jl); before a lift,
-# `prepare_handlers!` turns what the structural lift does not model into what it does:
+# `leave` removes handlers, which is what src/structurize/exceptions.jl is told
+# (`julia_enters`, `julia_leaves`); before a lift, `prepare_handlers!` turns what the
+# structural lift does not model into what it does:
 #
 # - each `phic` becomes a `cell_get` of a cell of its own, declared at the start of the
 #   function body (it executes once, as Julia keeps a phic's storage for the whole
@@ -12,12 +13,29 @@
 #   follow the outer try, where the inner one does not precede it. A leave removes a
 #   handler and a pop restores the exception stack, so the two commute.
 
-installs_handler(info::JuliaInfo, ir::IR, term::Op) = ir.op_kind[term.id] == K_JL_ENTER
+# The enters that end blocks of `cfg`.
+function julia_enters(ir::IR, cfg::Op)
+    enters = Set{Op}()
+    for r in regions(ir, cfg)
+        t = terminator(ir, r)
+        t !== nothing && ir.op_kind[t.id] == K_JL_ENTER && push!(enters, t)
+    end
+    return enters
+end
+
+# The leaves of `cfg`, each with the enters whose handlers it removes, in the order of the
+# blocks.
+function julia_leaves(ir::IR, cfg::Op)
+    leaves = Pair{Op, Vector{Op}}[]
+    for r in regions(ir, cfg), op in ops(ir, r)
+        ir.op_kind[op.id] == K_JL_LEAVE && push!(leaves, op => left_enters(ir, op))
+    end
+    return leaves
+end
 
 # A `leave` names the enters whose handlers it removes; `nothing`, written out or as a
 # statement, stands for one the optimizer removed.
-function removes_handlers(info::JuliaInfo, ir::IR, op::Op)
-    ir.op_kind[op.id] == K_JL_LEAVE || return nothing
+function left_enters(ir::IR, op::Op)
     out = Op[]
     for o in operands(ir, op)
         if isliteral(o) && literal(ir, o) === nothing
@@ -62,16 +80,19 @@ function adopt_handler!(info::JuliaInfo, ir::IR, from::Op, to::Op)
 end
 
 """
-    prepare_handlers!(ir, cfg)
+    prepare_handlers!(ir, cfg) -> Union{Handlers, Nothing}
 
 Bring the exception handling of `cfg` into the form the lifts take (see the top of
-src/julia/exceptions.jl). Throws a `LiftError` for what that form cannot express.
+src/julia/exceptions.jl), and take its handlers for them (`take_handlers!`). Throws a
+`LiftError` for what that form cannot express.
 """
 function prepare_handlers!(ir::IR, cfg::Op)
-    check_handlers(ir, cfg)
+    enters, leaves = julia_enters(ir, cfg), julia_leaves(ir, cfg)
+    check_handlers(ir, cfg, enters, leaves)
     phics, upsilons, named = phics_and_upsilons(ir, cfg)
-    hoist_pops_over_leaves!(ir, cfg)
+    hoist_pops_over_leaves!(ir, cfg, enters, leaves)
     phics_to_cells!(ir, cfg, phics, upsilons, named)
+    return take_handlers!(ir, cfg, enters, leaves)
 end
 
 # The phics and upsilons of `cfg`, and the phic each upsilon feeds, checked: an upsilon
@@ -134,11 +155,12 @@ value_type_of(info::JuliaInfo, ir::IR, v::Value) = something(info.lattice[v], ir
 # deeper than the block itself (with `nothing` statements between them), and whose
 # predecessors all end in a `leave` and branch to it, gets those pops moved before the
 # leave in each predecessor (a copy in all but the first).
-function hoist_pops_over_leaves!(ir::IR, cfg::Op)
+function hoist_pops_over_leaves!(ir::IR, cfg::Op, enters::Set{Op}, leaves)
+    removed = removals(ir, leaves)
     changed = true
     while changed
         changed = false
-        stacks = handler_stacks(ir, cfg)
+        stacks = handler_stacks(ir, cfg, enters, removed)
         g = CFGBlocks(ir, cfg)
         enter_depth = Dict{Op, Int}()
         preds = Dict{Region, Vector{Region}}()

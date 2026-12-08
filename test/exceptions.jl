@@ -1173,7 +1173,8 @@ end
 @testset "handler stacks" begin
     r = IR(first(only(code_ircode(eh_nested, (Int,)))))
     cfg = first(RegionIR.ops(r, ROOT))
-    stacks = RegionIR.handler_stacks(r, cfg)
+    stacks = RegionIR.handler_stacks(r, cfg, RegionIR.julia_enters(r, cfg),
+                                     RegionIR.removals(r, RegionIR.julia_leaves(r, cfg)))
     enters = [terminator(r, b) for b in regions(r, cfg)
               if kind(r, terminator(r, b)) == K_JL_ENTER]
     @test length(enters) == 2
