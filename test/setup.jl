@@ -157,7 +157,7 @@ end
 # The use index of `r`, which was built before the lifts and passes ran, agrees with a
 # fresh scan.
 function check_kept_index(r)
-    RegionIR.has_useindex(r) || error("the use index was dropped")
+    (r.useindex !== nothing) || error("the use index was dropped")
     isempty(RegionIR.check_useindex(r)) || error("the use index differs from a scan")
 end
 # Whether the operand and result pools of `ir` hold only what its live operations use,
@@ -205,8 +205,10 @@ function roundtrip(::SingleBackend, ir::CC.IRCode; kwargs...)
         SINGLE_PROMOTED[:whiles] += st.whiles
         st.muxes == 0 ? :accepted : :muxed
     catch err
+        # (the lift may have changed `r` before it failed: the island is imported again)
         err isa RegionIR.LiftError && err.reason === :exceptions || rethrow()
-        RegionIR.lift!(r; profile = :single_exit, islands = :allow)
+        r = RegionIR.IR(ir)
+        RegionIR.useindex!(r)
         err.reason
     end
     SINGLE_OUTCOMES[outcome] = get(SINGLE_OUTCOMES, outcome, 0) + 1

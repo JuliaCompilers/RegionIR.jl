@@ -406,8 +406,8 @@ end
 
 ## order: the linked list of a region
 
-"""Where to place an operation; see [`before`](@ref), [`after`](@ref), [`at_start`](@ref),
-[`at_end_of_body`](@ref) and [`at_end`](@ref)."""
+"""Where to place an operation; see [`before`](@ref), [`after`](@ref), [`at_start`](@ref)
+and [`at_end`](@ref)."""
 struct Position
     tag::UInt8
     id::Int32
@@ -415,8 +415,7 @@ end
 const POS_BEFORE = 0x01
 const POS_AFTER = 0x02
 const POS_START = 0x03
-const POS_END_OF_BODY = 0x04
-const POS_END = 0x05
+const POS_END = 0x04
 
 """Just before `op`."""
 before(op::Op) = Position(POS_BEFORE, op.id)
@@ -424,8 +423,6 @@ before(op::Op) = Position(POS_BEFORE, op.id)
 after(op::Op) = Position(POS_AFTER, op.id)
 """At the start of region `r`."""
 at_start(r::Region) = Position(POS_START, r.id)
-"""At the end of region `r`'s body: before its terminator, or at the end if it has none."""
-at_end_of_body(r::Region) = Position(POS_END_OF_BODY, r.id)
 """At the very end of region `r`, where its terminator goes."""
 at_end(r::Region) = Position(POS_END, r.id)
 
@@ -444,17 +441,8 @@ function resolve(ir::IR, pos::Position)
     end
     r = Region(pos.id)
     isalive(ir, r) || throw(ArgumentError("$r does not exist"))
-    if pos.tag == POS_START
-        return r, Int32(0), ir.reg_first[r.id]
-    elseif pos.tag == POS_END
-        return r, ir.reg_last[r.id], Int32(0)
-    else
-        last = ir.reg_last[r.id]
-        if last != 0 && isterminator(ir.op_kind[last])
-            return r, ir.op_prev[last], last
-        end
-        return r, last, Int32(0)
-    end
+    pos.tag == POS_START && return r, Int32(0), ir.reg_first[r.id]
+    return r, ir.reg_last[r.id], Int32(0)
 end
 
 function link!(ir::IR, op::Op, pos::Position)
@@ -536,43 +524,6 @@ function compact!(ir::IR)
     if ir.useindex !== nothing
         ir.useindex = nothing
         useindex!(ir)
-    end
-    return ir
-end
-
-"""
-    copy_ext(ext) -> ext
-
-Asked of the layer whose data an `IR` keeps in `ext` when the IR is copied: a copy that
-the copy's edits do not affect. The core shares what it does not know.
-"""
-copy_ext(@nospecialize(ext)) = ext
-
-# A copy of `ir` that edits of either do not affect (for a transformation that may fail
-# half-way): its storage, the layer's data and the debug switch, without the use index
-# and outside any `batch!`.
-function copy_ir(ir::IR)
-    c = IR(copy(ir.op_kind), copy(ir.op_parent), copy(ir.op_prev), copy(ir.op_next),
-           copy(ir.op_order), copy(ir.op_opnd), copy(ir.op_nopnd), copy(ir.op_nown),
-           copy(ir.op_edges), copy(ir.op_nedges), copy(ir.op_res), copy(ir.op_nres),
-           copy(ir.op_regions), copy(ir.op_attrs), copy(ir.op_flags), copy(ir.op_loc),
-           copy(ir.edge_target), copy(ir.edge_off), copy(ir.edge_len),
-           copy(ir.val_type), copy(ir.val_def), copy(ir.val_index),
-           copy(ir.reg_owner), map(copy, ir.reg_args), copy(ir.reg_first), copy(ir.reg_last),
-           copy(ir.reg_dirty),
-           copy(ir.operands), copy(ir.results), map(copy, ir.region_lists), copy(ir.literals),
-           copy(ir.literal_ids), copy(ir.literal_mutable), copy(ir.bindings),
-           copy(ir.binding_ids),
-           copy_ext(ir.ext), nothing, ir.debug, 0)
-    return c
-end
-
-# Make `ir` hold what `c`, a copy of it that was edited, holds (its debug switch and the
-# `batch!`es open on it stay).
-function transplant!(ir::IR, c::IR)
-    for f in fieldnames(IR)
-        (f === :debug || f === :depth) && continue
-        setfield!(ir, f, getfield(c, f))
     end
     return ir
 end

@@ -98,12 +98,6 @@ function useindex!(ir::IR)
     return idx
 end
 
-"""Whether `ir` currently maintains a use index."""
-has_useindex(ir::IR) = ir.useindex !== nothing
-
-"""Stop maintaining the use index of `ir`; the next query builds it again."""
-drop_useindex!(ir::IR) = (ir.useindex = nothing; ir)
-
 function use_of(ir::IR, idx::UseIndex, p::Int32)
     op = idx.owner[p]
     return Use(Op(op), p - ir.op_opnd[op])
@@ -158,7 +152,7 @@ end
 Compare the maintained use index with a fresh scan; returns the differences. For tests.
 """
 function check_useindex(ir::IR)
-    has_useindex(ir) || return String[]
+    ir.useindex === nothing && return String[]
     fresh = Dict{Value, Set{Use}}()
     toks = Dict{Op, Set{Use}}()
     for id in Int32(1):Int32(nops(ir))

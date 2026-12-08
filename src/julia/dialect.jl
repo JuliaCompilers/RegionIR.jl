@@ -93,9 +93,11 @@ const K_JL_PHIC = register_kind!(:julia, :phic;
 # installed, naming by token the `enter` that installed it or, in structured form, the
 # `try`. Julia saves that depth only for a handler, and the saved depth must be
 # available where the pop runs: in `:cfg` form the enter's block dominates the pop's;
-# in structured form the pop is inside the try's handler or after the try. That depends
-# on where other operations are, so `verify` asks it of the layer (`layer_problems`),
-# not of the kind.
+# in structured form the pop is inside the try's handler, where Julia's lowering puts
+# it and the lifts keep it. (Julia would also find the depth after the try, but its
+# lowering never pops there; a lift refuses a pop that the normal path reaches too.)
+# That depends on where other operations are, so `verify` asks it of the layer
+# (`layer_problems`), not of the kind.
 function pop_problems(ir::IR, op::Op,
                       doms::Dict{Op, Dict{Region, Region}} = Dict{Op, Dict{Region, Region}}())
     os = operands(ir, op)
@@ -113,9 +115,10 @@ function pop_problems(ir::IR, op::Op,
             return String[]
         return ["the enter it names does not dominate it"]
     elseif k == K_TRY
-        length(regions(ir, t)) == 2 || return ["it names a try without a handler"]
-        pops_after(ir, t, op) && return String[]
-        return ["it is neither in the handler of the try it names nor after it"]
+        rs = regions(ir, t)
+        length(rs) == 2 || return ["it names a try without a handler"]
+        encloses(ir, rs[2], ir.op_parent[op.id]) && return String[]
+        return ["it is not in the handler of the try it names"]
     end
     return ["it names $k, not an enter or try"]
 end
@@ -130,79 +133,6 @@ function block_of(ir::IR, op::Op, cfg::Union{Op, Nothing})
         o == cfg && return r
         r = ir.op_parent[o.id]
     end
-end
-
-# Whether `op` is inside the handler of `t`, or runs only after `t` ran: `t` comes
-# first in the innermost region that holds both, and from `t` out to there, each region
-# it is in is left only after `t` (nothing before it leaves the region, `continue` back
-# into it aside) and completes its owner only through that region (the owner does not
-# complete on entry, and its other regions do not complete it). That is dominance in
-# the exported code.
-function pops_after(ir::IR, t::Op, op::Op)
-    h = regions(ir, t)[2]
-    encloses(ir, h, ir.op_parent[op.id]) && return true
-    x = t
-    r = ir.op_parent[t.id]
-    while !encloses(ir, r, ir.op_parent[op.id])
-        before_leaves(ir, r, x) && return false
-        o = owner(ir, r)
-        o === nothing && return false
-        completes_only_through(ir, o, r) || return false
-        x = o
-        r = ir.op_parent[o.id]
-    end
-    a = op
-    while ir.op_parent[a.id] != r
-        a = owner(ir, ir.op_parent[a.id])
-    end
-    return a != x && order(ir, x) < order(ir, a)
-end
-
-# Whether `o` completes only after its region `r` ran.
-function completes_only_through(ir::IR, o::Op, r::Region)
-    ir.op_kind[o.id] == K_CFG && return false
-    completion(o) in entry_successors(ir, o) && return false
-    for r2 in regions(ir, o)
-        r2 == r && continue
-        completes = false
-        t2 = terminator(ir, r2)
-        t2 !== nothing && !isexplicit(ir, t2) && completion(o) in region_successors(ir, o, r2) &&
-            (completes = true)
-        walk(ir, r2) do z
-            isterminator(ir.op_kind[z.id]) && isexplicit(ir, z) &&
-                any(e -> target(ir, e) == completion(o), edges(ir, z)) && (completes = true)
-        end
-        completes && return false
-    end
-    return true
-end
-
-# Whether an operation before `x` in region `r` can leave `r`.
-function before_leaves(ir::IR, r::Region, x::Op)
-    for y in ops(ir, r)
-        y == x && return false
-        leaves_region(ir, r, y) && return true
-    end
-    return false
-end
-
-# Whether `y`, in region `r`, or a terminator inside it transfers out of `r`, other than
-# by a `continue` into `r`.
-function leaves_region(ir::IR, r::Region, y::Op)
-    out = false
-    function check(z)
-        isterminator(ir.op_kind[z.id]) && isexplicit(ir, z) || return
-        for e in edges(ir, z)
-            tg = target(ir, e)
-            inside = isentry(tg) ? encloses(ir, r, entry_region(tg)) :
-                     iscompletion(tg) ? encloses(ir, r, ir.op_parent[completed_op(tg).id]) :
-                     false
-            inside || (out = true)
-        end
-    end
-    check(y)
-    foreach(sub -> walk(check, ir, sub), regions(ir, y))
-    return out
 end
 
 const K_JL_POP_EXCEPTION = register_kind!(:julia, :pop_exception;

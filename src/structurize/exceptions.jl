@@ -4,12 +4,12 @@
 # dominance and handler stacks rather than by exception state, so that analysis and the
 # passes that moved `pop_exception`s to keep it consistent are gone.
 #
-# The layer says which terminators install a handler (`installs_handler`: the first
+# The layer hands the lift the terminators that install a handler (`enters`: the first
 # edge enters the protected region, the second, if any, is the handler, the operands
-# are the scope) and which operations remove handlers (`removes_handlers`, Julia's
-# `leave`). Before a lift, those operations are taken out of the blocks: each must end
-# its block, and the block is then recorded as removing those handlers on its way out
-# (`take_handlers!`). A forward dataflow gives the handlers active at each block's entry
+# are the scope) and the operations that remove handlers (`leaves`, Julia's `leave`,
+# each with the handlers it removes, in the order of the blocks). Before a lift, those
+# operations are taken out of the blocks: each must end its block, and the block is
+# then recorded as removing those handlers on its way out (`take_handlers!`). A forward dataflow gives the handlers active at each block's entry
 # (`handler_stacks`), innermost last; two paths reaching a block with different ones,
 # or a removal that does not remove the innermost handlers, is a `LiftError`.
 #
@@ -40,26 +40,6 @@
 # return split off, so that the return follows the loop.
 
 """
-    installs_handler(ext, ir, term) -> Bool
-
-Asked, of the layer whose data `ir.ext` is, for the terminator `term` of a block of a
-`cfg`: whether it installs an exception handler, entering the protected region by its
-first edge, with the handler reached by its second (if it has one) when an operation
-in that region throws, and the scope its operands give. The lifts turn such a
-terminator into a `try`. The core has none.
-"""
-installs_handler(@nospecialize(ext), ir::IR, term::Op) = false
-
-"""
-    removes_handlers(ext, ir, op) -> Union{Nothing, Vector{Op}}
-
-Asked, of the layer, for an operation of a `cfg`'s block: the terminators (see
-[`installs_handler`](@ref)) whose handlers `op` removes, or `nothing` if it is no such
-operation. The lifts drop it: leaving a `try`'s body removes its handler.
-"""
-removes_handlers(@nospecialize(ext), ir::IR, op::Op) = nothing
-
-"""
     adopt_handler!(ext, ir, from::Op, to::Op)
 
 Told, by a lift, that `try` `to` takes the place of the handler-installing terminator
@@ -67,16 +47,13 @@ Told, by a lift, that `try` `to` takes the place of the handler-installing termi
 """
 adopt_handler!(@nospecialize(ext), ir::IR, from::Op, to::Op) = nothing
 
-has_handlers(ir::IR, cfg::Op) =
-    any(r -> (t = terminator(ir, r); t !== nothing && installs_handler(ir.ext, ir, t)),
-        regions(ir, cfg))
-
 """What the lifts know about a `cfg`'s handlers once `take_handlers!` ran."""
 mutable struct Handlers
     pops::Dict{Region, Vector{Op}}      # the handlers each block removes at its end,
                                         # innermost first
     tokens::Dict{Op, Vector{Tuple{Op, Int}}}    # the operand words naming each
                                                 # handler-installing terminator by token
+                                                # (a key for each of them)
     cont::Dict{Op, Region}              # the continuation made for each try
                                         # (`NO_REGION`: it has none)
 end
@@ -84,25 +61,24 @@ end
 eh_error(ir::IR, msg, op::Op) = throw(LiftError(ir, :exceptions, msg, op))
 
 # The handlers each block removes, from the operations that remove them.
-function removals(ir::IR, cfg::Op)
+function removals(ir::IR, leaves::Vector{Pair{Op, Vector{Op}}})
     pops = Dict{Region, Vector{Op}}()
-    for r in regions(ir, cfg), op in ops(ir, r)
-        hs = removes_handlers(ir.ext, ir, op)
-        hs === nothing || (pops[r] = append!(get!(Vector{Op}, pops, r), hs))
+    for (op, hs) in leaves
+        append!(get!(Vector{Op}, pops, ir.op_parent[op.id]), hs)
     end
     return pops
 end
 
 """
-    handler_stacks(ir, cfg, pops=removals(ir, cfg)) -> Dict{Region, Vector{Op}}
+    handler_stacks(ir, cfg, enters, pops) -> Dict{Region, Vector{Op}}
 
 The handlers active at the entry of each block of `cfg` that its entry reaches,
-outermost first; `pops` says which each block removes at its end, and is put in
-innermost-first order. Throws a `LiftError` for unbalanced handlers.
+outermost first, where `enters` install them and `pops` says which each block removes
+at its end (put in innermost-first order). Throws a `LiftError` for unbalanced handlers.
 """
-function handler_stacks(ir::IR, cfg::Op, pops::Dict{Region, Vector{Op}} = removals(ir, cfg))
+function handler_stacks(ir::IR, cfg::Op, enters, pops::Dict{Region, Vector{Op}})
     g = CFGBlocks(ir, cfg)
-    stacks, reached = block_handler_stacks(ir, cfg, g.blocks, g.succs, pops)
+    stacks, reached = block_handler_stacks(ir, cfg, g.blocks, g.succs, enters, pops)
     # (in the order the blocks are reached, which decides the order of iteration)
     out = Dict{Region, Vector{Op}}()
     for b in reached
@@ -113,7 +89,7 @@ end
 
 # The same for the blocks of `cfg` by number (`nothing` for a block not reached), and the
 # blocks in the order they are reached.
-function block_handler_stacks(ir::IR, cfg::Op, blocks::Vector{Region}, succs,
+function block_handler_stacks(ir::IR, cfg::Op, blocks::Vector{Region}, succs, enters,
                               pops::Dict{Region, Vector{Op}})
     stacks = Union{Nothing, Vector{Op}}[nothing for _ in blocks]
     stacks[1] = Op[]
@@ -134,7 +110,7 @@ function block_handler_stacks(ir::IR, cfg::Op, blocks::Vector{Region}, succs,
         end
         t = terminator(ir, r)
         t === nothing && continue
-        enter = installs_handler(ir.ext, ir, t)
+        enter = t in enters
         for (j, d) in enumerate(succs[b])
             s2 = enter && j == 1 ? push!(copy(s), t) : s
             cur = stacks[d]
@@ -152,29 +128,26 @@ function block_handler_stacks(ir::IR, cfg::Op, blocks::Vector{Region}, succs,
 end
 
 """
-    check_handlers(ir, cfg) -> Bool
+    check_handlers(ir, cfg, enters, leaves) -> Bool
 
-Check, without changing anything, that the lifts can take the handlers of `cfg`, and
-whether it has any: each operation that removes handlers ends its block (only the
+Check, without changing anything, that the lifts can take the handlers of `cfg` that
+`enters` install and `leaves` remove (see the top of this file), and whether it has any: each operation that removes handlers ends its block (only the
 terminator follows) and its value is unused, the handlers are balanced, nothing uses the
 value of a handler-installing terminator (the layer's references to it are tokens,
 which become references to its `try`), and a handler block is reached only by its
 handler edge. Throws a `LiftError` otherwise.
 """
-function check_handlers(ir::IR, cfg::Op)
-    pops = removals(ir, cfg)
-    has_handlers(ir, cfg) || isempty(pops) || eh_error(ir, "handlers removed but never installed", cfg)
-    has_handlers(ir, cfg) || return false
-    for r in keys(pops), op in ops(ir, r)
-        removes_handlers(ir.ext, ir, op) === nothing && continue
+function check_handlers(ir::IR, cfg::Op, enters::Set{Op}, leaves::Vector{Pair{Op, Vector{Op}}})
+    isempty(enters) && !isempty(leaves) && eh_error(ir, "handlers removed but never installed", cfg)
+    isempty(enters) && return false
+    for (op, _) in leaves
         nx = next_op(ir, op)
         nx !== nothing && isterminator(ir.op_kind[nx.id]) ||
             eh_error(ir, "an operation that removes handlers does not end its block", op)
         all(v -> !used_in(ir, cfg, v), results(ir, op)) ||
             eh_error(ir, "the result of an operation that removes handlers is used", op)
     end
-    stacks = handler_stacks(ir, cfg, pops)
-    enters = handler_terminators(ir, cfg)
+    stacks = handler_stacks(ir, cfg, enters, removals(ir, leaves))
     # a handler block is entered only by its handler edge, of the edges from the blocks
     # the entry reaches
     g = CFGBlocks(ir, cfg)
@@ -187,10 +160,11 @@ function check_handlers(ir::IR, cfg::Op)
         h != entry_region(target(ir, es[1])) && npreds == 1 && h != first(regions(ir, cfg)) ||
             eh_error(ir, "the handler block of $t is also reached by other control flow", t)
     end
+    removing = Set{Op}(first.(leaves))
     for r in regions(ir, cfg), (op, i) in block_words(ir, r)
         o = word(ir, op, i)
         isvalue(o) || continue
-        removes_handlers(ir.ext, ir, op) === nothing || continue
+        op in removing && continue
         d = ir.val_def[value(o).id]
         d > 0 && Op(d) in enters &&
             eh_error(ir, "the value of $(Op(d)), which installs a handler, is used", op)
@@ -198,26 +172,21 @@ function check_handlers(ir::IR, cfg::Op)
     return true
 end
 
-handler_terminators(ir::IR, cfg::Op) =
-    Set{Op}(t for r in regions(ir, cfg) for t in (terminator(ir, r),)
-            if t !== nothing && installs_handler(ir.ext, ir, t))
-
 """
-    take_handlers!(ir, cfg) -> Union{Handlers, Nothing}
+    take_handlers!(ir, cfg, enters, leaves) -> Union{Handlers, Nothing}
 
-Take the operations that remove handlers out of the blocks of `cfg`, which
+Take `leaves`, the operations that remove handlers, out of the blocks of `cfg`, which
 [`check_handlers`](@ref) accepted, recording that their blocks remove them, and the
-references to each handler-installing terminator. `nothing` if `cfg` installs no
-handler.
+references to each of `enters`, the handler-installing terminators. `nothing` if `cfg`
+installs no handler.
 """
-function take_handlers!(ir::IR, cfg::Op)
-    has_handlers(ir, cfg) || return nothing
-    pops = removals(ir, cfg)
-    handler_stacks(ir, cfg, pops)       # (puts `pops` innermost first)
-    for r in keys(pops), op in collect(ops(ir, r))
-        removes_handlers(ir.ext, ir, op) === nothing || discard!(ir, op)
+function take_handlers!(ir::IR, cfg::Op, enters::Set{Op}, leaves::Vector{Pair{Op, Vector{Op}}})
+    isempty(enters) && return nothing
+    pops = removals(ir, leaves)
+    handler_stacks(ir, cfg, enters, pops)       # (puts `pops` innermost first)
+    for (op, _) in leaves
+        discard!(ir, op)
     end
-    enters = handler_terminators(ir, cfg)
     tokens = Dict{Op, Vector{Tuple{Op, Int}}}(t => Tuple{Op, Int}[] for t in enters)
     walk(ir) do op
         for i in 1:ir.op_nopnd[op.id]
@@ -276,7 +245,8 @@ isprefix(a::Vector{Op}, b::Union{Nothing, Vector{Op}}) =
 function eh_graph(ir::IR, H::Handlers, blocks::Vector{Region}, index::BlockIndex,
                   succs, preds, children, idom, loops::Dict{Int, Set{Int}})
     n = length(blocks)
-    stack, _ = block_handler_stacks(ir, owner(ir, first(blocks)), blocks, succs, H.pops)
+    stack, _ = block_handler_stacks(ir, owner(ir, first(blocks)), blocks, succs,
+                                    keys(H.tokens), H.pops)
     out = Union{Nothing, Vector{Op}}[stack[b] === nothing ? nothing :
                                      stack[b][1:end-length(get(H.pops, blocks[b], Op[]))]
                                      for b in 1:n]
@@ -299,7 +269,7 @@ function eh_graph(ir::IR, H::Handlers, blocks::Vector{Region}, index::BlockIndex
     for b in 1:n
         stack[b] === nothing && continue
         t = terminator(ir, blocks[b])
-        t !== nothing && installs_handler(ir.ext, ir, t) && (blocks_of[b] = t)
+        t !== nothing && haskey(H.tokens, t) && (blocks_of[b] = t)
     end
     cont_of = Dict{Int, Int}()          # K => B
     for (b, t) in blocks_of
@@ -458,7 +428,7 @@ function split_removals!(ir::IR, cfg::Op, H::Handlers)
     handler_blocks = Set{Region}()
     for r in regions(ir, cfg)
         t = terminator(ir, r)
-        t !== nothing && installs_handler(ir.ext, ir, t) && length(edges(ir, t)) == 2 &&
+        t !== nothing && haskey(H.tokens, t) && length(edges(ir, t)) == 2 &&
             push!(handler_blocks, entry_region(target(ir, edges(ir, t)[2])))
     end
     for (r, hs) in collect(H.pops)

@@ -343,13 +343,13 @@ end
         RegionIR.useindex!(warm)
         for ir in (cold, warm)
             RegionIR.lift!(ir; profile)
-            @test packed(ir) && RegionIR.has_useindex(ir) == (ir === warm)
+            @test packed(ir) && (ir.useindex !== nothing) == (ir === warm)
             after!(ir)
         end
         @test sprint(show, MIME"text/plain"(), cold) == sprint(show, MIME"text/plain"(), warm)
         @test (RegionIR.nops(cold), RegionIR.nvalues(cold), RegionIR.nregions(cold)) ==
               (RegionIR.nops(warm), RegionIR.nvalues(warm), RegionIR.nregions(warm))
-        @test !RegionIR.has_useindex(cold) && RegionIR.has_useindex(warm)
+        @test cold.useindex === nothing && (warm.useindex !== nothing)
         @test isempty(RegionIR.check_useindex(warm))
     end
     # what follows a `cfg` that does not complete goes before the handlers it names are
@@ -361,10 +361,9 @@ end
     insert!(ir, RegionIR.before(RegionIR.terminator(ir, ROOT)), RegionIR.K_TEST_REF, RegionIR.Token(enter))
     RegionIR.useindex!(ir)
     RegionIR.batch!(ir) do
-        RegionIR.prepare_handlers!(ir, cfg)
-        RegionIR.lift_single!(ir, cfg)
+        RegionIR.lift_single!(ir, cfg, RegionIR.prepare_handlers!(ir, cfg))
     end
-    @test RegionIR.has_useindex(ir) && isempty(RegionIR.check_useindex(ir))
+    @test ir.useindex !== nothing && isempty(RegionIR.check_useindex(ir))
 end
 
 # A cycle with two entries inside a loop with one: the outer cycle is reducible, the
@@ -520,7 +519,7 @@ end
     @test length(RegionIR.uses(ir, x)) == 1
     RegionIR.lift_exits!(ir, cfg)
     verify(ir; profile = :exits)
-    @test RegionIR.has_useindex(ir) && isempty(RegionIR.check_useindex(ir))
+    @test ir.useindex !== nothing && isempty(RegionIR.check_useindex(ir))
     @test length(RegionIR.uses(ir, x)) == 1
     @test kind(ir, only(st_ops(ir, K_BLOCK))) == K_BLOCK
 end

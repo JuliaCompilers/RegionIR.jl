@@ -219,16 +219,16 @@ function check_liftable(ir::IR, a::CFGBlocks)
     end
 end
 
-# The blocks must end in branches between them, `yield` or exits, or (with `handlers`)
-# install a handler.
-function check_terminators(ir::IR, a::CFGBlocks; handlers::Bool = false)
+# The blocks must end in branches between them, `yield` or exits, or be one of
+# `handlers`, which install a handler.
+function check_terminators(ir::IR, a::CFGBlocks; handlers = ())
     for x in a.order
         r = a.blocks[x]
         t = terminator(ir, r)
         t === nothing && throw(LiftError(ir, :unsupported, "block $r has no terminator", a.cfg))
         k = ir.op_kind[t.id]
         (k == K_BR || k == K_CONDBR || k == K_YIELD) && continue
-        handlers && installs_handler(ir.ext, ir, t) && continue
+        t in handlers && continue
         ki = kindinfo(k)
         ki.terminator == EXPLICIT && EDGE_BLOCK in ki.edges &&
             throw(LiftError(ir, :unsupported, "cannot structure the edges of $k", t))

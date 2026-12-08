@@ -237,7 +237,7 @@ end
     insert!(ir, pos, kind, operands...; types=(), attributes=(;), edges=(), loc, flags) -> Op
 
 Create an operation at `pos` (see [`before`](@ref), [`after`](@ref), [`at_start`](@ref),
-[`at_end_of_body`](@ref)); it cannot follow the region's terminator. The location
+[`at_end`](@ref)); it cannot follow the region's terminator. The location
 defaults to that of the anchor: the operation next to `pos`, or the owner of the region.
 An operation that owns regions is built with a [`Builder`](@ref) instead.
 """
@@ -509,15 +509,6 @@ end
 renumber!(ir::IR, vals) = for (i, v) in enumerate(vals)
     ir.val_index[v.id] = Int32(i)
 end
-
-"""
-    remove_input!(ir, slot)
-
-Remove `slot` from its target's signature, and the operand that feeds it from every
-transfer into the target: `erase!(ir, Op[]; slots = [slot])`. Refused while the value
-the slot binds is used other than by an operand that goes with it.
-"""
-remove_input!(ir::IR, s::Slot) = erase!(ir, Op[]; slots = Slot[s])
 
 # The new operand words of the operations an `add_input!` changes, staged.
 mutable struct Staged

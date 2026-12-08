@@ -62,16 +62,18 @@ mutable struct SingleLift
 end
 
 """
-    lift_single!(ir, cfg) -> LiftStats
+    lift_single!(ir, cfg, H=nothing) -> LiftStats
 
 Normalize `cfg` (`normalize_single_exit!`) and replace it by single-exit structured
-control flow (see the top of this file). The blocks must end in branches between them,
-`yield` or exits, which is checked first: a [`LiftError`](@ref) leaves `ir` unchanged.
+control flow (see the top of this file). `H` are its handlers, which the layer took
+(`take_handlers!`), or `nothing` if it has none. The blocks must end in branches between
+them, `yield`, exits or (with `H`) a handler-installing terminator, which is checked
+first: a [`LiftError`](@ref) from those checks leaves `ir` as this function found it.
 """
-function lift_single!(ir::IR, cfg::Op)
+function lift_single!(ir::IR, cfg::Op, H::Union{Handlers, Nothing} = nothing)
     checkop(ir, cfg)
     ir.op_kind[cfg.id] == K_CFG || throw(ArgumentError("$cfg is not a cfg operation"))
-    check_terminators(ir, CFGBlocks(ir, cfg); handlers = true)
+    check_terminators(ir, CFGBlocks(ir, cfg); handlers = H === nothing ? () : keys(H.tokens))
     for r in regions(ir, cfg), op in ops(ir, r)
         ownsregions(ir.op_kind[op.id]) &&
             throw(LiftError(ir, :unsupported, "the single-exit lift takes flat blocks only", op))
@@ -89,7 +91,6 @@ function lift_single!(ir::IR, cfg::Op)
     end
     stats = LiftStats()
     batch!(ir) do
-        H = take_handlers!(ir, cfg)
         stats.muxes = normalize_single_exit!(ir, cfg, H)
         g = BlockGraph(ir, cfg, H)
         S = SingleLift(ir, g, Dict{Value, Operand}(), NO_OP, LoopFrame[], TryFrame[],
