@@ -18,8 +18,8 @@
 #   next arm (run on the last iteration too, so it must be `next_arm_op`), then a yield of
 #   what the loop continued with. The done arm is dropped, so it must be
 #   removable. The loop must be entered only with `lower <= upper` and reach `upper` on
-#   its step grid: constant endpoints prove that, or, for a unit step, the guard Julia's
-#   `iterate(::UnitRange)` puts around the loop (`unit_range_entry`).
+#   its step grid: constant endpoints prove that, or the emptiness test Julia's `iterate`
+#   puts around the loop with the `if`s that compute `upper` (`range_entry`).
 #
 # - A header test: a loop whose body is `pre...; if %c { stay...; continue ... } { break
 #   ... }` becomes an `scf.while` whose before region is `pre` and whose after region is
@@ -39,7 +39,8 @@
 # mapping cannot express keep the loop as it is.
 #
 # Proofs use constants (literals, constant bindings, `Const` lattice elements, compared in
-# `BigInt`), the guard above, and nothing else: unknown facts fail.
+# `BigInt`), the guard above and the conditions of the `if`s that compute `upper`, and
+# nothing else: unknown facts fail.
 
 # What Julia's flags say may be deleted where it is. Termination is checked separately,
 # since Julia 1.11 never sets its flag.
@@ -283,11 +284,316 @@ edge_args(ir::IR, t::Op) = collect(arguments(ir, only(edges(ir, t))))
 
 ## the iteration protocol: core.loop to an inclusive scf.for
 
-"""
-Prove that loop `lp` is entered only with `lower <= upper`, from the guard of Julia's
-inlined `iterate(::AbstractUnitRange)`:
+# The entry proof. Julia's `iterate` puts the loop in the arm of an `if` testing the done
+# flag of an `if` that yields `(true, #undef...)` when the range is empty and `(false,
+# first...)` otherwise. For a loop from `first` by a positive constant `step` that exits
+# on `iv === upper`, the counted-range contract holds when, on every path on which that
+# flag is false, `first <= upper` and `upper - first` is a multiple of `step`. A unit range's emptiness test
+# says the first; a `StepRange`'s says `first === last || first < last`, and its `last`
+# is a tree of `if`s (Base's `steprange_last`):
+#
+#     stop === start                -> stop                              (one iteration)
+#     stop < start                  -> start - 1                         (empty: the test fails)
+#     otherwise                     -> stop - rem(stop - start, step)    (on the grid)
+#
+# The proof walks that tree, splitting on the `if`s that `upper` is a result of, with
+# what the path through them and the emptiness test say (facts: comparisons of the
+# induction variable's type, through `not_int` and `=== true`, and one `and_int` or
+# `or_int` of them), and closes each leaf by a contradiction among the facts, `upper`
+# being `first`, a unit step with `first <= upper`, or the remainder form with `first <=
+# stop`. Unknown facts fail. The walk expands each result in the tree at most once per
+# alternative of the emptiness test: below `upper` it enters only results yielded once
+# (by the arm it came from), and an arm adds one conjunction of facts (only the
+# emptiness test is split into alternatives). An operand is resolved once per set of
+# facts; the work at a result grows with the number of facts on its path.
 
-    %g... = if slt_int(upper, first)          # ult_int for an unsigned type
+# A comparison the proof reads: `f(a, b)` with `f` the induction variable type's `<`,
+# `<=` or `===`.
+struct Atom
+    f::Any
+    a::Any
+    b::Any
+end
+const Fact = Pair{Atom, Bool}
+
+# A loop from `first` by `step` in type `T` whose exit compares with `upper`, and what
+# each operand resolves to under each set of facts.
+struct RangeProof
+    ir::IR
+    T::DataType
+    first::Any
+    upper::Any
+    step::Any
+    resolved::IdDict{Vector{Fact}, Dict{Any, Any}}
+end
+RangeProof(ir, T, first, upper, step) =
+    RangeProof(ir, T, first, upper, step, IdDict{Vector{Fact}, Dict{Any, Any}}())
+
+less_than(T) = T <: Signed ? Core.Intrinsics.slt_int : Core.Intrinsics.ult_int
+less_equal(T) = T <: Signed ? Core.Intrinsics.sle_int : Core.Intrinsics.ule_int
+
+# The yields of an `if` whose arms both yield.
+function if_yields(ir::IR, op::Union{Op, Nothing})
+    op !== nothing && ir.op_kind[op.id] == K_IF || return nothing
+    ys = [terminator(ir, r) for r in regions(ir, op)]
+    all(y -> ir.op_kind[y.id] == K_YIELD, ys) || return nothing
+    return ys
+end
+
+# A `Bool` operand through `not_int` and `=== true` (or `false`): what it tests, and
+# whether inverted.
+function bool_test(ir::IR, @nospecialize(c))
+    inverted = false
+    while true
+        op = defining_op(ir, c)
+        if iscall(ir, op, Core.Intrinsics.not_int, 1)
+            c = callarg(ir, op, 1)
+            inverted = !inverted
+        elseif iscall(ir, op, Core.:(===), 2)
+            x, y = callarg(ir, op, 1), callarg(ir, op, 2)
+            k = typed_const(ir, x, Bool)
+            k === nothing && ((x, y) = (y, x); k = typed_const(ir, x, Bool))
+            k !== nothing && operand_type(ir, y) === Bool || break
+            c = y
+            inverted ⊻= !k
+        else
+            break
+        end
+    end
+    return c, inverted
+end
+
+# The comparison a `Bool` operand is (`nothing` for anything else).
+function atom(P::RangeProof, @nospecialize(c))
+    ir, T = P.ir, P.T
+    op = defining_op(ir, c)
+    for f in (less_than(T), less_equal(T), Core.:(===))
+        iscall(ir, op, f, 2) || continue
+        a, b = callarg(ir, op, 1), callarg(ir, op, 2)
+        operand_type(ir, a) === T && operand_type(ir, b) === T && return Atom(f, a, b)
+    end
+    return nothing
+end
+
+# What condition `c` being `v` says: alternatives, each a conjunction of facts. A
+# constant gives none or one empty one; an `and_int` that is false or an `or_int` that
+# is true the alternatives of its two operands if `split`, else one empty conjunction;
+# one that is true (false) both operands' facts. What is not a comparison says nothing.
+function cases(P::RangeProof, @nospecialize(c), v::Bool; split::Bool = false)
+    ir = P.ir
+    c, inverted = bool_test(ir, c)
+    v ⊻= inverted
+    k = typed_const(ir, c, Bool)
+    k !== nothing && return k == v ? [Fact[]] : Vector{Fact}[]
+    function fact(@nospecialize(x), w)
+        x, inv = bool_test(ir, x)
+        a = atom(P, x)
+        return a === nothing ? Fact[] : Fact[a => w ⊻ inv]
+    end
+    op = defining_op(ir, c)
+    for (f, conj) in ((Core.Intrinsics.and_int, true), (Core.Intrinsics.or_int, false))
+        iscall(ir, op, f, 2) || continue
+        x, y = fact(callarg(ir, op, 1), v), fact(callarg(ir, op, 2), v)
+        return v == conj ? [[x; y]] : split ? [x, y] : [Fact[]]
+    end
+    return [fact(c, v)]
+end
+
+# What `o` is under `facts`: a result of an `if` whose condition they decide is what the
+# taken arm yields.
+function resolve(P::RangeProof, facts::Vector{Fact}, @nospecialize(o))
+    known = get!(Dict{Any, Any}, P.resolved, facts)
+    return get!(known, o) do
+        op = defining_op(P.ir, o)
+        ys = if_yields(P.ir, op)
+        ys === nothing && return o
+        t = truth(P, facts, operand(P.ir, op, :cond))
+        t === nothing && return o
+        x = operands(P.ir, ys[t ? 1 : 2])[respos(P.ir, o)]
+        return x isa Absent ? o : resolve(P, facts, x)
+    end
+end
+
+# `facts` and the conjunction `conj`, whose operands are resolved under `facts`.
+assume(P::RangeProof, facts::Vector{Fact}, conj) =
+    Fact[facts; [Atom(a.f, resolve(P, facts, a.a), resolve(P, facts, a.b)) => v for (a, v) in conj]]
+
+# Whether condition `c` is known under `facts`.
+function truth(P::RangeProof, facts::Vector{Fact}, @nospecialize(c))
+    c, inverted = bool_test(P.ir, c)
+    k = typed_const(P.ir, c, Bool)
+    k !== nothing && return k ⊻ inverted
+    a = atom(P, c)
+    r = a === nothing ? nothing : holds(P, facts, a)
+    return r === nothing ? nothing : r ⊻ inverted
+end
+
+function holds(P::RangeProof, facts::Vector{Fact}, a::Atom)
+    lt, eq, gt = order(P, facts, a.a, a.b)
+    a.f === Core.:(===) && return eq
+    a.f === less_than(P.T) && return lt
+    return gt === nothing ? nothing : !gt
+end
+
+# What is known of `a < b`, `a == b` and `b < a` in the order of `T`: each `true`,
+# `false` or `nothing`. Besides constants and the facts, two pieces of arithmetic: `x - 1
+# < x` for an `x` that something is below, and `p - q >= 0` for a signed `p` and a
+# constant `0 <= q <= p`. (Under facts that contradict each other, any answer is right:
+# no path has them.) Without `arith`, `a` and `b` are taken as resolved: the facts'
+# operands are, and resolving again could come back here.
+function order(P::RangeProof, facts::Vector{Fact}, @nospecialize(a), @nospecialize(b); arith::Bool = true)
+    ir, T = P.ir, P.T
+    arith && ((a, b) = (resolve(P, facts, a), resolve(P, facts, b)))
+    ca, cb = typed_const(ir, a, T), typed_const(ir, b, T)
+    ca !== nothing && cb !== nothing && return (ca < cb, ca == cb, cb < ca)
+    same_value(ir, a, b) && return (false, true, false)
+    lt = eq = gt = nothing
+    for (f, v) in facts
+        fwd = same_value(ir, f.a, a) && same_value(ir, f.b, b)
+        fwd || same_value(ir, f.a, b) && same_value(ir, f.b, a) || continue
+        if f.f === Core.:(===)
+            eq = v
+        elseif f.f === less_than(T)
+            fwd ? (lt = v) : (gt = v)
+        else                                    # `x <= y` is `!(y < x)`
+            fwd ? (gt = !v) : (lt = !v)
+        end
+    end
+    if arith
+        decrement(P, facts, b, a) && (gt = true)
+        decrement(P, facts, a, b) && (lt = true)
+        T <: Signed && cb === zero(T) && nonnegative(P, facts, a) && (lt = false)
+    end
+    # exactly one of the three holds
+    lt === true && return (true, false, false)
+    eq === true && return (false, true, false)
+    gt === true && return (false, false, true)
+    lt === false && eq === false && return (false, false, true)
+    lt === false && gt === false && return (false, true, false)
+    eq === false && gt === false && return (true, false, false)
+    return (lt, eq, gt)
+end
+
+# Whether `y` is `x - 1` and below `x`: something is below `x`.
+function decrement(P::RangeProof, facts::Vector{Fact}, @nospecialize(y), @nospecialize(x))
+    ir, T = P.ir, P.T
+    op = defining_op(ir, y)
+    iscall(ir, op, Core.Intrinsics.sub_int, 2) && typed_const(ir, callarg(ir, op, 2), T) === one(T) &&
+        same_value(ir, resolve(P, facts, callarg(ir, op, 1)), x) || return false
+    c = typed_const(ir, x, T)
+    c !== nothing && return c > typemin(T)
+    for (f, _) in facts
+        for (w, z) in ((f.a, f.b), (f.b, f.a))
+            same_value(ir, z, x) && order(P, facts, w, x; arith = false)[1] === true && return true
+        end
+    end
+    return false
+end
+
+# Whether `d` is `p - q` with a constant `0 <= q <= p`, so that it does not wrap.
+function nonnegative(P::RangeProof, facts::Vector{Fact}, @nospecialize(d))
+    ir, T = P.ir, P.T
+    op = defining_op(ir, d)
+    iscall(ir, op, Core.Intrinsics.sub_int, 2) || return false
+    p, q = callarg(ir, op, 1), callarg(ir, op, 2)
+    c = typed_const(ir, resolve(P, facts, q), T)
+    return c !== nothing && c >= zero(T) && order(P, facts, q, p)[3] === false
+end
+
+# Whether one fact contradicts what the others make known.
+function inconsistent(P::RangeProof, facts::Vector{Fact})
+    for (i, (a, v)) in enumerate(facts)
+        others = facts[[1:i-1; i+1:end]]
+        r = holds(P, others, a)
+        delete!(P.resolved, others)         # a context of this query only
+        r === !v && return true
+    end
+    return false
+end
+
+# Whether `u` is `stop - rem(stop - first, step)` with `first <= stop`: the remainder
+# taken unsigned (through `bitcast`s between `T` and its unsigned type, which keep the
+# value modulo 2^n), or signed of a difference known not to be negative. Then `first <=
+# u` and `u - first` is a multiple of `step`.
+function remainder_leaf(P::RangeProof, facts::Vector{Fact}, @nospecialize(u))
+    ir, T = P.ir, P.T
+    I = Core.Intrinsics
+    res(o) = resolve(P, facts, o)
+    function uncast(@nospecialize(x))
+        x = res(x)
+        while (op = defining_op(ir, x); iscall(ir, op, I.bitcast, 2))
+            y = res(callarg(ir, op, 2))
+            operand_type(ir, x) in (T, unsigned(T)) && operand_type(ir, y) in (T, unsigned(T)) ||
+                break
+            x = y
+        end
+        return x
+    end
+    op = defining_op(ir, res(u))
+    iscall(ir, op, I.sub_int, 2) || return false
+    stop, r = res(callarg(ir, op, 1)), res(callarg(ir, op, 2))
+    operand_type(ir, stop) === T && operand_type(ir, r) === T || return false
+    order(P, facts, P.first, stop)[3] === false || return false
+    isdiff(d) = (dop = defining_op(ir, d);
+                 iscall(ir, dop, I.sub_int, 2) && same_value(ir, res(callarg(ir, dop, 1)), stop) &&
+                 same_value(ir, res(callarg(ir, dop, 2)), res(P.first)))
+    function isstep(@nospecialize(s))
+        s = uncast(s)
+        c = something(typed_const(ir, s, T), typed_const(ir, s, unsigned(T)), Some(nothing))
+        return c !== nothing && big(c) == big(P.step)
+    end
+    x = uncast(r)
+    rop = defining_op(ir, x)
+    if operand_type(ir, x) === unsigned(T) &&
+       (iscall(ir, rop, I.urem_int, 2) || iscall(ir, rop, I.checked_urem_int, 2))
+        # `stop - first` is exact as an unsigned number, since `first <= stop`
+        return isdiff(uncast(callarg(ir, rop, 1))) && isstep(callarg(ir, rop, 2))
+    elseif T <: Signed && x === r &&
+           (iscall(ir, rop, I.srem_int, 2) || iscall(ir, rop, I.checked_srem_int, 2))
+        d = res(callarg(ir, rop, 1))
+        return isdiff(d) && isstep(callarg(ir, rop, 2)) &&
+               order(P, facts, d, Literal(zero(T)))[1] === false
+    end
+    return false
+end
+
+# Whether on every path consistent with `path` and the `entry` facts (in which `upper`
+# stands for `u`) `first <= u` and `u - first` is a multiple of the step.
+function on_grid(P::RangeProof, entry::Vector{Fact}, path::Vector{Fact}, @nospecialize(u))
+    ir = P.ir
+    at(o) = same_value(ir, o, P.upper) ? u : o
+    facts = assume(P, path, [Atom(a.f, at(a.a), at(a.b)) => v for (a, v) in entry])
+    inconsistent(P, facts) && return true
+    _, eq, gt = order(P, facts, P.first, u)
+    eq === true && return true
+    P.step == one(P.T) && gt === false && return true
+    remainder_leaf(P, facts, u) && return true
+    # go into the `if` that `u` is a result of, the arm its condition takes if the facts
+    # know it, else both; below `upper`, only for a result yielded once (by the arm we
+    # came from), so that each result is expanded once
+    op = defining_op(ir, u)
+    ys = if_yields(ir, op)
+    ys === nothing && return false
+    u === P.upper || nuses(ir, u) == 1 || return false
+    c = operand(ir, op, :cond)
+    t = truth(P, path, c)
+    for (k, v) in ((1, true), (2, false))
+        t === !v && continue
+        x = operands(ir, ys[k])[respos(ir, u)]
+        for conj in (t === nothing ? cases(P, c, v) : [Fact[]])
+            x isa Absent && !inconsistent(P, assume(P, path, conj)) && return false
+            x isa Absent || on_grid(P, entry, assume(P, path, conj), x) || return false
+        end
+    end
+    return true
+end
+
+"""
+Prove that loop `lp`, from `lower` by the positive constant `step` and exiting on `iv ===
+upper`, is entered only with `lower <= upper` and `upper` on the step grid, from the
+guard of Julia's inlined `iterate`:
+
+    %g... = if %empty                         # the range's emptiness test
               yield true, #undef, ...
             else
               yield false, first, ...
@@ -296,22 +602,20 @@ inlined `iterate(::AbstractUnitRange)`:
 
 `lower` must be a result of `g`; `lp` must sit, possibly further nested, in an arm of an
 `if` whose condition is the flag result of the same `g` (through `not_int`s), taken when
-the flag is false; the flags must be distinct `Bool` literals; the flag-false arm must
-yield `first` at `lower`'s position and be the arm on which the comparison was false;
-the comparison's operands must be the same values as `upper` and `first`. Returns `g`
-and the number of its entered arm, or `nothing`.
+the flag is false; the flags must be distinct `Bool` literals; the flag-false arm yields
+`first` at `lower`'s position. Then what the emptiness test says on that arm, and the
+`if`s that define `upper`, must prove the contract (see above). Returns `g` and the number
+of its entered arm, or `nothing`.
 """
-function unit_range_entry(ir::IR, lp::Op, @nospecialize(lower), @nospecialize(upper), T::DataType)
+function range_entry(ir::IR, lp::Op, @nospecialize(lower), @nospecialize(upper), T::DataType,
+                     @nospecialize(step))
     g = defining_op(ir, lower)
-    g !== nothing && ir.op_kind[g.id] == K_IF || return nothing
-    ys = [terminator(ir, r) for r in regions(ir, g)]
-    all(y -> ir.op_kind[y.id] == K_YIELD, ys) || return nothing
-    pos = respos(ir, lower)
+    ys = if_yields(ir, g)
+    ys === nothing && return nothing
     for (gif, arm) in enclosing_arms(ir, lp)
         cond, inverted, _ = strip_not(ir, operand(ir, gif, :cond))
         defining_op(ir, cond) == g || continue
-        fpos = respos(ir, cond)
-        flags = [operands(ir, y)[fpos] for y in ys]
+        flags = [operands(ir, y)[respos(ir, cond)] for y in ys]
         all(Base.Fix2(isa, Literal), flags) || continue
         fl = [f.value for f in flags]
         fl[1] isa Bool && fl[2] isa Bool && fl[1] != fl[2] || continue
@@ -319,16 +623,12 @@ function unit_range_entry(ir::IR, lp::Op, @nospecialize(lower), @nospecialize(up
         # path where the flag is false proves anything
         (arm == 1) ⊻ inverted && continue
         entered = fl[1] ? 2 : 1
-        first = operands(ir, ys[entered])[pos]
-        gcond, ginv, _ = strip_not(ir, operand(ir, g, :cond))
-        cmp = defining_op(ir, gcond)
-        less = T <: Signed ? Core.Intrinsics.slt_int : Core.Intrinsics.ult_int
-        iscall(ir, cmp, less, 2) || return nothing
-        # the comparison held on the entered arm: `upper < first`, no proof
-        (entered == 1) ⊻ ginv && return nothing
-        u, f = callarg(ir, cmp, 1), callarg(ir, cmp, 2)
-        same_value(ir, u, upper) && same_value(ir, f, first) || return nothing
-        operand_type(ir, u) === T && operand_type(ir, f) === T || return nothing
+        first = operands(ir, ys[entered])[respos(ir, lower)]
+        operand_type(ir, first) === T || return nothing
+        P = RangeProof(ir, T, first, upper, step)
+        for entry in cases(P, operand(ir, g, :cond), entered == 1; split = true)
+            on_grid(P, entry, Fact[], upper) || return nothing
+        end
         return (g, entered)
     end
     return nothing
@@ -339,9 +639,9 @@ Legality of the iteration-protocol route: a loop exiting on `iv === upper` befor
 increment `iv + step`, as an inclusive `scf.for`. The induction variable, `lower` and
 `upper` have one fixed-width integer type `T` and the step is a positive constant of it.
 Constant endpoints must be ordered (the loop runs its body at least once, so `lower >
-upper` would wrap) and `upper` on the step grid; otherwise the step must be one and the
-unit-range guard must hold. Returns `(T, step, guard)`, `guard` being what
-`unit_range_entry` found (or `nothing` for constant endpoints), or `nothing`.
+upper` would wrap) and `upper` on the step grid; otherwise `range_entry` must prove the
+same from the range's guard. Returns `(T, step, guard)`, `guard` being what `range_entry`
+found (or `nothing` for constant endpoints), or `nothing`.
 """
 function iterate_legal(ir::IR, lp::Op, @nospecialize(T), @nospecialize(lower), @nospecialize(upper),
                        @nospecialize(step))
@@ -356,8 +656,7 @@ function iterate_legal(ir::IR, lp::Op, @nospecialize(T), @nospecialize(lower), @
         (big(up) - big(lo)) % big(st) == 0 || return nothing
         return (T, st, nothing)
     end
-    st == one(T) || return nothing
-    guard = unit_range_entry(ir, lp, lower, upper, T)
+    guard = range_entry(ir, lp, lower, upper, T, st)
     guard === nothing && return nothing
     return (T, st, guard)
 end
