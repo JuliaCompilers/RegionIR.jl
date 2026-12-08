@@ -24,6 +24,7 @@ public IR, Op, Value, Region, Use, Edge, Target, Slot, Kind, Operand,
        setoperand!, replace_uses!, replace!, replace_terminator!, erase!, move!,
        redirect!, add_input!, settype!, setattributes!, batch!, DEBUG,
        setlayer!, removable, dce!,
+       rewrite!, RewriteRule, @rewrite, @rewriter,
        JuliaInfo, julia_info, ImportError, structurize, code_structured, lattice,
        known_constant, callee, source_location, SourceLocation, imported_statement,
        statement,
@@ -74,6 +75,7 @@ include("julia/interface.jl")
 
 # passes over any IR
 include("passes/dce.jl")
+include("passes/rewrite.jl")
 
 include("precompile.jl")
 
