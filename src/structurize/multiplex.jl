@@ -62,7 +62,7 @@ function create_mux!(ir::IR, cfg::Op, entry_list, es::Vector{Edge}; absorb::Bool
         n = length(arguments(ir, m))
         if absorb
             pos[e] = collect(n .+ eachindex(arguments(ir, e)))
-            move_arguments!(ir, e, m)
+            move_bindings!(ir, entry(e), eachindex(arguments(ir, e)), entry(m))
         else
             pos[e] = Int[(e, k) in live ? (add_slot!(ir, entry(m), type(ir, v)); length(arguments(ir, m))) : 0
                          for (k, v) in enumerate(arguments(ir, e))]

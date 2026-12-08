@@ -196,6 +196,67 @@ end
     ok, ir = single_matches(nothing, code, [(5, true), (5, false)])
     @test ok
     @test RegionIR.type(ir, only(results(ir, only(se_ops(ir, K_BLOCK))))) == Int
+    # an inner loop that exits straight to the outer loop's header, which the outer loop
+    # has already taken the arguments of
+    code = build_ir([
+        (stmts = [(GotoNode(2), Any)], succs = [2]),
+        (stmts = [(PhiNode(Int32[1, 4], Any[0, SSAValue(7)]), Int),
+                  (lt(SSAValue(2), Argument(2)), Bool), (GotoIfNot(SSAValue(3), 6), Any)], succs = [3, 6]),
+        (stmts = [(GotoNode(4), Any)], succs = [4]),
+        (stmts = [(PhiNode(Int32[3, 5], Any[SSAValue(2), SSAValue(7)]), Int),
+                  (add(SSAValue(6), 1), Int), (lt(SSAValue(7), 7), Bool),
+                  (GotoIfNot(SSAValue(8), 2), Any)], succs = [5, 2]),
+        (stmts = [(GotoNode(4), Any)], succs = [4]),
+        (stmts = [(ReturnNode(SSAValue(2)), Any)], succs = Int[]),
+    ], Any[Tuple{}, Int])
+    entry_preds!(code)
+    ok, ir = single_matches(nothing, code, [(n,) for n in (0, 3, 10)])
+    @test ok && length(se_ops(ir, K_LOOP)) == 2
+    # a join whose argument no edge gives a value and nothing reads: it goes
+    code = build_ir([
+        (stmts = [(GotoIfNot(Argument(2), 3), Any)], succs = [2, 3]),
+        (stmts = [(GotoNode(4), Any)], succs = [4]),
+        (stmts = [(GotoNode(4), Any)], succs = [4]),
+        (stmts = [(PhiNode(Int32[2, 3], Vector{Any}(undef, 2)), Int),
+                  (ReturnNode(1), Any)], succs = Int[]),
+    ], Any[Tuple{}, Bool])
+    entry_preds!(code)
+    ok, ir = single_matches(nothing, code, [(true,), (false,)])
+    @test ok && isempty(results(ir, only(se_ops(ir, K_IF))))
+end
+
+# Handles taken before the lift name the same operations and values after it: the
+# operations of the blocks move into the structured ones, and block arguments become
+# their arguments and results unless they are replaced by their one input. The lift makes
+# no value that does not survive it, and leaves the operand and result pools packed.
+@testset "handles and pools after the lift" begin
+    for (f, tt) in ((se_exit_value, Tuple{Vector{Int}, Int}), (f2, Tuple{Vector{Int}, Int}),
+                    (se_both, Tuple{Int}), (f3, Tuple{Int, Int}))
+        code, _ = only(Base.code_ircode(f, tt))
+        ir = IR(code)
+        cfg = first(ops(ir, ROOT))
+        before = [(op, kind(ir, op), collect(results(ir, op)), length(operands(ir, op)))
+                  for r in regions(ir, cfg) for op in ops(ir, r)
+                  if !RegionIR.isterminator(kind(ir, op))]
+        args = [(v, RegionIR.type(ir, v)) for r in regions(ir, cfg) for v in RegionIR.arguments(ir, r)]
+        nv = RegionIR.nvalues(ir)
+        st = RegionIR.lift!(ir; profile = :single_exit, promote = false)
+        for (op, k, res, n) in before
+            @test RegionIR.isalive(ir, op) && kind(ir, op) == k && results(ir, op) == res
+            @test length(operands(ir, op)) == n
+        end
+        @test count(((v, _),) -> !RegionIR.isalive(ir, v), args) == st.aliased
+        for (v, T) in args
+            RegionIR.isalive(ir, v) || continue
+            d = RegionIR.def(ir, v)
+            @test RegionIR.type(ir, v) == T
+            @test (d isa RegionIR.ResultOf ? results(ir, d.op) : RegionIR.arguments(ir, d.region))[d.k] == v
+            @test kind(ir, d isa RegionIR.ResultOf ? d.op : RegionIR.owner(ir, d.region)) in
+                  (K_IF, K_LOOP, K_BLOCK)
+        end
+        @test all(id -> RegionIR.isalive(ir, RegionIR.Value(Int32(id))), nv+1:RegionIR.nvalues(ir))
+        @test packed(ir)
+    end
 end
 
 @testset "a GC preservation token does not leave its loop" begin

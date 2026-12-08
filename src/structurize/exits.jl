@@ -174,9 +174,8 @@ function lift_exits!(ir::IR, cfg::Op)
         if completes
             b = Builder(ir, before(cfg); loc)
             nres = length(results(ir, cfg))
-            L.wrap = add!(b, K_BLOCK; types = Any[type(ir, v) for v in results(ir, cfg)],
-                          regions = 1)
-            swap_bindings!(ir, completion(cfg), 1:nres, completion(L.wrap), 1:nres)
+            L.wrap = add!(b, K_BLOCK; regions = 1)
+            move_bindings!(ir, completion(cfg), 1:nres, completion(L.wrap))
             b = Builder(ir, at_end(only(regions(ir, L.wrap))); loc)
         else
             foreach(op -> discard!(ir, op), collect_after(ir, cfg))
@@ -272,10 +271,9 @@ function tree!(L::Lift, x::Int, b::Builder, init::Union{Nothing, Vector{Operand}
     args = collect(arguments(ir, a.blocks[x]))
     if L.header[x]
         loc = loc_of_block(ir, a.blocks[x], b.loc)
-        lp = emit!(b, K_LOOP, Vector{Any}(init); regions = 1,
-                   region_args = [Any[type(ir, v) for v in args]], loc)
+        lp = emit!(b, K_LOOP, Vector{Any}(init); regions = 1, loc)
         body = only(regions(ir, lp))
-        swap_bindings!(ir, entry(a.blocks[x]), eachindex(args), entry(body), eachindex(args))
+        move_bindings!(ir, entry(a.blocks[x]), eachindex(args), entry(body))
         L.stats.loops += 1
         push!(L.frames, Frame(FRAME_LOOP, x, lp))
         bb = Builder(ir, at_end(body); loc)
@@ -308,11 +306,10 @@ function bind_inputs!(ir::IR, subst::Dict{Value, Operand}, stats::LiftStats, r::
         end
     end
     isempty(kept) && return
-    blk = emit!(b, K_BLOCK, NO_ANYS, Any[type(ir, args[k]) for k in kept]; regions = 1,
-                loc)
+    blk = emit!(b, K_BLOCK, NO_ANYS, NO_ANYS; regions = 1, loc)
     emit!(Builder(ir, at_end(only(regions(ir, blk)))), K_YIELD, Vector{Any}(init[kept]);
           loc)
-    swap_bindings!(ir, entry(r), kept, completion(blk), eachindex(kept))
+    move_bindings!(ir, entry(r), kept, completion(blk))
     stats.retaining += 1
     stats.retained += length(kept)
     stats.absent += count(isabsent, init[kept])
@@ -332,8 +329,11 @@ function within!(L::Lift, x::Int, k::Int, b::Builder)
     y = ys[k]
     args = collect(arguments(ir, a.blocks[y]))
     t = terminator(ir, a.blocks[x])
-    blk = emit!(b, K_BLOCK, NO_ANYS, Any[type(ir, v) for v in args]; regions = 1,
-                loc = ir.op_loc[t.id])
+    # (a loop's header joins the forward edges in new values; another block's arguments
+    # become the results)
+    blk = emit!(b, K_BLOCK, NO_ANYS, L.header[y] ? Any[type(ir, v) for v in args] : NO_ANYS;
+                regions = 1, loc = ir.op_loc[t.id])
+    L.header[y] || move_bindings!(ir, entry(a.blocks[y]), eachindex(args), completion(blk))
     L.stats.blocks += 1
     push!(L.frames, Frame(FRAME_BLOCK, y, blk))
     run!(L, Step(STEP_WITHIN, x, k + 1, Builder(ir, at_end(only(regions(ir, blk))); loc = b.loc),
@@ -345,7 +345,6 @@ function within!(L::Lift, x::Int, k::Int, b::Builder)
         L.stats.forwarded += length(res)
         return tree_step(y, b, Operand[Operand(v) for v in res], NO_EDGE_)
     end
-    swap_bindings!(ir, entry(a.blocks[y]), eachindex(args), completion(blk), eachindex(args))
     return tree_step(y, b, nothing, NO_EDGE_)
 end
 
