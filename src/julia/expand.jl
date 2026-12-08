@@ -116,7 +116,7 @@ function expand_while!(ir::IR, wh::Op, subst::Dict{Value, Operand})
     body = only(regions(ir, lp))
     swap_bindings!(ir, entry(test_r), eachindex(args), entry(body), eachindex(args))
     bb = Builder(ir, at_end(body); loc)
-    move_body!(ir, test_r, bb)
+    move_ops!(ir, test_r, bb)
     cond = terminator(ir, test_r)
     cloc = ir.op_loc[cond.id]
     payload = collect(words(ir, cond))[2:end]
@@ -136,7 +136,7 @@ function expand_while!(ir::IR, wh::Op, subst::Dict{Value, Operand})
         add!(Builder(ir, at_end(only(regions(ir, blk)))), K_YIELD, payload[kept]...; loc = cloc)
         swap_bindings!(ir, entry(after), kept, completion(blk), eachindex(kept))
     end
-    move_body!(ir, after, bb)
+    move_ops!(ir, after, bb)
     y = terminator(ir, after)
     add!(bb, K_CONTINUE; edges = ((entry(body), collect(words(ir, y))),),
          loc = ir.op_loc[y.id])
@@ -175,7 +175,7 @@ function expand_for!(ir::IR, fo::Op)
         if test_first
             exit_if!(jl_call!(bb, less, iv, upper; type = Bool), false, args[2:end])
         end
-        move_body!(ir, body, bb)
+        move_ops!(ir, body, bb)
         bb.loc = loc
         test_first || exit_if!(jl_call!(bb, Core.:(===), iv, upper; type = Bool), true, next)
         bb.loc = yloc

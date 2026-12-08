@@ -9,7 +9,7 @@ using RegionIR: IR, Op, Value, Region, Use, Edge, Slot, Literal, Absent, Token, 
                 results, regions, kind, ops, terminator, def, ResultOf, type,
                 unpack, edges, target, entry, completion, signature, binding, incoming,
                 before, after, at_start, uses, users, nuses, setoperand!, replace_uses!,
-                replace!, replace_terminator!, erase!, move!, redirect!, add_input!, settype!,
+                replace!, replace_terminator!, erase!, move!, move_body!, redirect!, add_input!, settype!,
                 setattributes!, batch!, walk, isalive, VerifierError,
                 K_IF, K_LOOP, K_BLOCK, K_CFG, K_BR, K_CONDBR, K_YIELD, K_TEST_ADD, K_TEST_MUL,
                 K_TEST_LT, K_TEST_EFFECT, K_TEST_OPAQUE, K_TEST_PAIR, K_TEST_SCALE,
@@ -391,6 +391,70 @@ end
     # loop
     inner_if = only(filter(o -> kind(ir, o) == K_IF && RegionIR.parent(ir, o) != ROOT, all_ops(ir)))
     @test refused(() -> move!(ir, inner_if, before(terminator(ir, ROOT))), ir)
+end
+
+@testset "moving a region's body" begin
+    for indexed in (false, true)
+        ir, s = sample()
+        indexed && uses(ir, s.x)
+        then_r = regions(ir, s.ifop)[1]
+        mul = first(ops(ir, then_r))
+        ir.op_loc[mul.id] = (Int32(3), Int32(0), Int32(0))
+        prev = RegionIR.prev_op(ir, s.ifop)
+        # before the `if`, keeping the operation, its result and its location; the
+        # terminator stays
+        @test move_body!(ir, then_r, before(s.ifop)) === nothing
+        @test RegionIR.parent(ir, mul) == ROOT && RegionIR.next_op(ir, mul) == s.ifop
+        @test RegionIR.prev_op(ir, mul) == prev
+        @test RegionIR.location(ir, mul) == (Int32(3), Int32(0), Int32(0))
+        @test collect(ops(ir, then_r)) == [terminator(ir, then_r)]
+        @test well_formed(ir)
+        # an empty body moves nothing
+        @test move_body!(ir, then_r, before(s.ifop)) === nothing && well_formed(ir)
+        # not into itself, nor after a terminator
+        body = only(regions(ir, s.lp))
+        inner_if = only(filter(o -> kind(ir, o) == K_IF && RegionIR.parent(ir, o) == body, all_ops(ir)))
+        @test refused(() -> move_body!(ir, body, at_start(regions(ir, inner_if)[1])), ir)
+        @test refused(() -> move_body!(ir, body, before(inner_if)), ir)
+        @test refused(() -> move_body!(ir, body, RegionIR.at_end(ROOT)), ir)
+    end
+    # nor away from what an edge inside it goes to, which is checked before anything moves
+    ir = IR([Int, Bool])
+    x, c = arguments(ir, ROOT)
+    b = Builder(ir)
+    local add
+    ifop = if!(b, c) do t, e, ifop
+        add = RegionIR.def(ir, value!(t, K_TEST_ADD, x, Literal(1); type = Int)).op
+        block!(t) do bb, _
+            break!(bb, ifop)
+        end
+        yield!(t)
+        yield!(e)
+    end
+    return!(b, x)
+    verify(ir)
+    @test refused(() -> move_body!(ir, regions(ir, ifop)[1], before(ifop)), ir)
+    @test RegionIR.parent(ir, add) == regions(ir, ifop)[1]
+    # several operations keep their order, wherever they go
+    for (pos, at) in ((r -> at_start(ROOT), 1), (r -> after(first(ops(ir, ROOT))), 2),
+                      (r -> before(r), 2))
+        ir = IR([Int, Bool])
+        x, c = arguments(ir, ROOT)
+        b = Builder(ir)
+        local a1, a2
+        lead = RegionIR.def(ir, value!(b, K_TEST_ADD, x, x; type = Int)).op
+        ifop = if!(b, c) do t, e, _
+            a1 = RegionIR.def(ir, value!(t, K_TEST_ADD, x, Literal(1); type = Int)).op
+            a2 = RegionIR.def(ir, value!(t, K_TEST_ADD, only(results(ir, a1)), Literal(2); type = Int)).op
+            yield!(t)
+            yield!(e)
+        end
+        return!(b, x)
+        move_body!(ir, regions(ir, ifop)[1], pos(ifop))
+        rest = filter(!in((a1, a2)), collect(ops(ir, ROOT)))
+        @test collect(ops(ir, ROOT)) == [rest[1:at-1]; a1; a2; rest[at:end]]
+        @test rest == [lead, ifop, terminator(ir, ROOT)] && well_formed(ir)
+    end
 end
 
 # An edge goes to a target of an operation that encloses it, so every edge to a target is

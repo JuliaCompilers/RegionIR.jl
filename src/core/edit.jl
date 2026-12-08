@@ -628,7 +628,16 @@ function move!(ir::IR, op::Op, pos::Position)
     any(own -> encloses(ir, own, r), regions(ir, op)) &&
         edit_error("cannot move $op into its own region")
     check_placement(ir, ir.op_kind[op.id], pos)
-    # the edges inside `op` to targets outside it must still be enclosed by them
+    check_edges_follow(ir, op, r)
+    unlink!(ir, op)
+    link!(ir, op, pos)
+    edited!(ir)
+    return op
+end
+
+# Refuse unless every explicit edge nested in `op` to a target outside it is still
+# enclosed by that target's operation once `op` is in region `dest`.
+function check_edges_follow(ir::IR, op::Op, dest::Region)
     for own in regions(ir, op)
         walk(ir, own) do t
             isexplicit_terminator(ir, t) || return
@@ -636,14 +645,55 @@ function move!(ir::IR, op::Op, pos::Position)
                 tg = target(ir, e)
                 o = target_owner(ir, tg)
                 o === nothing || o == op || any(x -> encloses(ir, x, ir.op_parent[o.id]), regions(ir, op)) ||
-                    encloses_edge(ir, tg, r) ||
+                    encloses_edge(ir, tg, dest) ||
                     edit_error("moving $op takes $(ir.op_kind[t.id]) $t away from $tg")
             end
         end
     end
-    unlink!(ir, op)
-    link!(ir, op, pos)
+end
+
+"""
+    move_body!(ir, r, pos)
+
+Move the operations of region `r`, all but its terminator, to `pos`, in order, keeping
+their ids and locations: the arm an `if` is known to take, say, moved before the `if`.
+`pos` cannot be in `r` or inside one of its operations, nor after a terminator, and an
+explicit edge nested in a moved operation must still be enclosed by the operation it
+targets; everything is checked before anything moves. What the moved operations use is
+the caller's to keep visible: `r`'s arguments, which stay with `r`, among others.
+"""
+function move_body!(ir::IR, r::Region, pos::Position)
+    isalive(ir, r) || edit_error("region $r does not exist or was erased")
+    t = terminator(ir, r)
+    t === nothing && edit_error("region $r has no terminator")
+    dest, _, next = resolve(ir, pos)
+    encloses(ir, r, dest) && edit_error("cannot move the body of region $r into itself")
+    next == 0 && terminator(ir, dest) !== nothing &&
+        edit_error("nothing can follow the terminator of region $dest")
+    first = ir.reg_first[r.id]
+    first == t.id && return nothing
+    cur = first
+    while cur != t.id
+        check_edges_follow(ir, Op(cur), dest)
+        cur = ir.op_next[cur]
+    end
+    move_run!(ir, first, t.id, pos)
     edited!(ir)
+    return nothing
+end
+
+# Link the operations of a region from `first` up to `last` (0: the end) at `pos`, in
+# order; returns the last one moved.
+function move_run!(ir::IR, first::Int32, last::Int32, pos::Position)
+    cur = first
+    op = NO_OP
+    while cur != last
+        op = Op(cur)
+        cur = ir.op_next[cur]
+        unlink!(ir, op)
+        link!(ir, op, pos)
+        (pos.tag == POS_AFTER || pos.tag == POS_START) && (pos = after(op))
+    end
     return op
 end
 
@@ -1062,6 +1112,8 @@ end
 # Move the operations of a region from `first` up to `stop` (`nothing`: to the end,
 # its terminator included) to `b`, in order, keeping their ids. `b` must not be next to
 # or inside one of them; a terminator moves only to the end of a region that has none.
+# Unlike `move_body!`, for a lift that may move edges away from their targets for a
+# while.
 function move_ops!(ir::IR, first::Union{Op, Nothing}, stop::Union{Op, Nothing}, b::Builder)
     last = stop === nothing ? Int32(0) : stop.id
     (first === nothing || first.id == last) && return
@@ -1083,14 +1135,7 @@ function move_ops!(ir::IR, first::Union{Op, Nothing}, stop::Union{Op, Nothing}, 
         q == src && inrun(o.id) && error("cannot move $o into itself")
     end
     check_placement(ir, k, b.pos)
-    cur = first.id
-    while cur != last
-        op = Op(cur)
-        cur = ir.op_next[cur]
-        unlink!(ir, op)
-        link!(ir, op, b.pos)
-        advance!(b, op)
-    end
+    advance!(b, move_run!(ir, first.id, last, b.pos))
 end
 
 # Whether operation `id` is one of those from `first` up to `last` (0: the end).
@@ -1103,8 +1148,7 @@ function in_run(ir::IR, first::Int32, last::Int32, id::Int32)
 end
 
 # Move the operations of region `r` before its terminator to `b`.
-move_body!(ir::IR, r::Region, b::Builder) =
-    move_ops!(ir, first_op(ir, r), terminator(ir, r), b)
+move_ops!(ir::IR, r::Region, b::Builder) = move_ops!(ir, first_op(ir, r), terminator(ir, r), b)
 
 # For the bulk rewrites of whole passes (the lifts, loop expansion, promotion): make every
 # operand that names a key of `subst` name what it maps to instead, following chains

@@ -150,7 +150,7 @@ function region!(S::SingleLift, entry::Int, blocks::Set{Int}, b::Builder,
             continue
         end
         r = g.blocks[current]
-        move_body!(ir, r, b)
+        move_ops!(ir, r, b)
         t = terminator(ir, r)
         k = ir.op_kind[t.id]
         if g.eh !== nothing && haskey(g.eh.tries, current)
