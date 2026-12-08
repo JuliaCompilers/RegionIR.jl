@@ -111,6 +111,8 @@ end
 
 # The summary of an operation whose own action is a transfer of control (an owner
 # entering its regions, a terminator), removable or not: its regions answer for the rest.
+# A terminator whose action is only the transfer claims removability, which `removable`
+# never gives a terminator alone but asks of those inside an owner it would erase.
 const STRUCTURAL = (; removable = false, speculatable = false, repeatable = false,
                     memory = :none)
 const STRUCTURAL_REMOVABLE = (; STRUCTURAL..., removable = true)
@@ -138,17 +140,18 @@ const K_CFG = register_kind!(:core, :cfg; operands = [Symbol("init...")], result
 
 const K_YIELD = register_kind!(:core, :yield; operands = [Symbol("values...")],
                                terminator = OWNER_DIRECTED, forwarded = 1,
-                               summary = STRUCTURAL)
+                               summary = STRUCTURAL_REMOVABLE)
 const K_BR = register_kind!(:core, :br; terminator = EXPLICIT, edges = [EDGE_BLOCK],
-                           summary = STRUCTURAL)
+                           summary = STRUCTURAL_REMOVABLE)
 const K_CONDBR = register_kind!(:core, :condbr; operands = [:cond], terminator = EXPLICIT,
-                                edges = [EDGE_BLOCK, EDGE_BLOCK], summary = STRUCTURAL)
+                                edges = [EDGE_BLOCK, EDGE_BLOCK],
+                                summary = STRUCTURAL_REMOVABLE)
 const K_CONTINUE = register_kind!(:core, :continue; terminator = EXPLICIT,
-                                  edges = [EDGE_REENTRY], summary = STRUCTURAL)
+                                  edges = [EDGE_REENTRY], summary = STRUCTURAL_REMOVABLE)
 const K_BREAK = register_kind!(:core, :break; terminator = EXPLICIT,
-                               edges = [EDGE_COMPLETION], summary = STRUCTURAL)
+                               edges = [EDGE_COMPLETION], summary = STRUCTURAL_REMOVABLE)
 const K_RETURN = register_kind!(:core, :return; operands = [:value], terminator = EXPLICIT,
-                                edges = [EDGE_EXIT], summary = STRUCTURAL)
+                                edges = [EDGE_EXIT], summary = STRUCTURAL_REMOVABLE)
 const K_UNREACHABLE = register_kind!(:core, :unreachable; terminator = EXPLICIT,
                                      summary = STRUCTURAL)
 

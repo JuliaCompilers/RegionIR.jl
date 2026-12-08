@@ -225,9 +225,15 @@ not be reordered), or `:ordered` (it reads or writes, but its order against ever
 tokens through all of its operations that may touch the same memory, so two that no
 chain of operands orders touch disjoint memory; `:ordered` operations of two dialects
 may conflict). For a kind that owns regions it answers for the operation itself,
-not for what its regions hold. The default claims nothing: not removable, not
-speculatable, not repeatable, `:write`. `removable = true` is short for a summary that
-claims only that.
+not for what its regions hold. For a terminator it answers for what it does besides
+transferring control: a plain transfer is removable (which [`removable`](@ref) never
+says of a terminator alone, but asks of those inside an owner it would erase). The
+operands a terminator passes on (an owner-directed one's from `forwarded` on, an
+explicit one's edge arguments) are used for nothing else: a pass may drop one whose slot
+nothing needs, unless evaluating it does something (see [`effects`](@ref)). An operand
+its own action uses is one it does not forward. The default claims nothing: not removable,
+not speculatable, not repeatable, `:write`. `removable = true` is short for a summary
+that claims only that.
 """
 function register_kind!(dialect::Symbol, name::Symbol;
                         operands = OperandRole[], results::Int = 0,

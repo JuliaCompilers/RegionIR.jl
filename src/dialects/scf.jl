@@ -143,7 +143,7 @@ end
 
 const K_SCF_CONDITION = register_kind!(:scf, :condition;
     operands = [:cond, Symbol("payload...")], terminator = OWNER_DIRECTED, forwarded = 2,
-    check = check_scf_condition, summary = STRUCTURAL)
+    check = check_scf_condition, summary = STRUCTURAL_REMOVABLE)
 const K_SCF_WHILE = register_kind!(:scf, :while; operands = [Symbol("init...")],
     results = -1, regions = [:before, :after], owner = SCF_WHILE_OWNER, check = check_scf_while,
     summary = STRUCTURAL)

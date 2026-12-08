@@ -5,6 +5,9 @@
 # Liveness, after cuTile's `dce_pass!`:
 # - an operation that is not removable is live, and so is every `return`, `unreachable`
 #   and explicit terminator with no edge to a target of the IR (roots);
+# - a terminator that does more than transfer (`effects`: it evaluates a binding it
+#   passes on, say) is live, and so is every slot a transfer passes an evaluated operand
+#   to: the evaluation may throw (an undefined global), which erasing either would hide;
 # - a live operation makes the owner of its region live, and its operands live (an
 #   owner, only those it does not forward into a slot; a terminator, only those it does
 #   not pass on: a `return`'s value, a `condbr`'s or `scf.condition`'s condition);
@@ -58,14 +61,19 @@ function dce!(ir::IR)
             o = target_owner(ir, tr.target)
             o === nothing || push!(get!(Vector{Op}, L.exits, o), src.op)
         end
+        isexit(tr.target) && continue
+        for (k, u) in enumerate(tr.inputs)
+            u !== nothing && evaluation(ir, word(ir, u)) !== nothing &&
+                mark_val!(L, signature(ir, tr.target)[k])
+        end
     end
     walk(ir) do op
         k = ir.op_kind[op.id]
         if isterminator(k)
-            isexplicit(ir, op) &&
-                (ir.op_nedges[op.id] == 0 ||
-                 any(e -> target_owner(ir, target(ir, e)) === nothing, edges(ir, op))) &&
-                mark_op!(L, op)
+            (isexplicit(ir, op) &&
+             (ir.op_nedges[op.id] == 0 ||
+              any(e -> target_owner(ir, target(ir, e)) === nothing, edges(ir, op))) ||
+             !effects(ir, op).removable) && mark_op!(L, op)
         elseif !effects(ir, op).removable
             mark_op!(L, op)
         end

@@ -354,7 +354,9 @@ walk(f, ir::IR) = walk(f, ir, ROOT)
 What running `op` itself does, for the passes and for a consumer's own: the `summary` its
 kind registered (see [`register_kind!`](@ref)), with what evaluating its operands adds. It
 speaks of the operation alone, not of what its regions hold (for that, see
-[`removable`](@ref), [`speculatable`](@ref), [`interferes`](@ref)).
+[`removable`](@ref), [`speculatable`](@ref), [`interferes`](@ref)), and for a terminator
+of what it does besides transferring control (a `return` is removable here, though
+`removable` never says so of a terminator).
 
 An operand that is evaluated where `op` runs (its own or on one of its edges, see
 `evaluation`) adds to that: a binding (a `GlobalRef`), which may change between two runs
@@ -396,7 +398,7 @@ end
 """
     in_place(ext, x) -> Union{Nothing, Symbol}
 
-Told by `effects`, of the layer whose data `ir.ext` is: what it does with literal
+Told by `effects` and DCE, of the layer whose data `ir.ext` is: what it does with literal
 operand `x` where an operation using it runs. `nothing`: `x` is data; `:read`: it reads
 a global (which may be undefined); `:code`: it runs `x` (Julia's expressions). The core
 evaluates no literal.
@@ -415,9 +417,11 @@ end
 
 Whether `op` may be erased when nothing uses its results: running it, operands included,
 has no effect, does not throw and terminates ([`effects`](@ref)). An operation that owns
-regions is removable only if everything nested in it is, and nothing inside leaves it
-other than to complete it or an operation inside it (no `return`, no `unreachable`, no
-exit to an enclosing operation). A terminator is not removable.
+regions is removable only if everything nested in it is, terminators included (their
+effects speak of what they do besides the transfer, such as evaluating a binding they pass
+on), and nothing inside leaves it other than to complete it or an operation inside it (no
+`return`, no `unreachable`, no exit to an enclosing operation). A terminator is not
+removable.
 """
 function removable(ir::IR, op::Op)
     checkop(ir, op)
@@ -428,8 +432,8 @@ function removable(ir::IR, op::Op)
     for r in regions(ir, op)
         walk(ir, r) do inner
             ok || return
-            ok = isterminator(ir.op_kind[inner.id]) ? stays_inside(ir, inner, op) :
-                                                       effects(ir, inner).removable
+            ok = effects(ir, inner).removable &&
+                 (!isterminator(ir.op_kind[inner.id]) || stays_inside(ir, inner, op))
         end
         ok || return false
     end
