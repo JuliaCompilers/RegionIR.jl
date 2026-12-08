@@ -81,13 +81,6 @@ function layer_problems(info::JuliaInfo, ir::IR)
     return out
 end
 
-# The `try` takes the enter's statement type and call info.
-function adopt_handler!(info::JuliaInfo, ir::IR, from::Op, to::Op)
-    v = only(results(ir, from))
-    info.stmt_type[to] = something(info.lattice[v], ir.val_type[v.id])
-    info.info[to] = info.info[from]
-end
-
 """
     prepare_handlers!(ir, cfg) -> Union{Handlers, Nothing}
 

@@ -427,8 +427,8 @@ function emit_block!(ex::Exporter, bi::Int, b::OutBlock)
         handler = length(rs) == 2 ? ex.start[entry(rs[2])] : 0
         stmt = isempty(sc) ? Core.EnterNode(handler) :
                              Core.EnterNode(handler, export_operand(ex, sc[1]))
-        i = push_stmt!(ex, stmt, info.stmt_type[op], ir.op_flags[op.id], info.info[op],
-                       ir.op_loc[op.id])
+        # (inference types an `EnterNode` `Any` and gives it no call info)
+        i = push_stmt!(ex, stmt, Any, ir.op_flags[op.id], CC.NoCallInfo(), ir.op_loc[op.id])
         @assert i == ex.opssa[op]
     elseif b.ends == END_LEAVE
         push_stmt!(ex, Expr(:leave, Any[Core.SSAValue(ex.opssa[t]) for t in b.leave]...),

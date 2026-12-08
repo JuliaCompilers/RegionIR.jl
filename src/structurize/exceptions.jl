@@ -40,14 +40,6 @@
 # try's continuation. A block of H that returns, in a loop it does not continue, has the
 # return split off, so that the return follows the loop.
 
-"""
-    adopt_handler!(ext, ir, from::Op, to::Op)
-
-Told, by a lift, that `try` `to` takes the place of the handler-installing terminator
-`from`: the layer moves what it keeps about `from` to `to`.
-"""
-adopt_handler!(@nospecialize(ext), ir::IR, from::Op, to::Op) = nothing
-
 """What the lifts know about a `cfg`'s handlers once `take_handlers!` ran."""
 mutable struct Handlers
     pops::Dict{Region, Vector{Op}}      # the handlers each block removes at its end,

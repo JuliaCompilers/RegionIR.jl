@@ -413,7 +413,6 @@ function emit_try!(S::SingleLift, x::Int, b::Builder)
     loc, flags = ir.op_loc[E.id], ir.op_flags[E.id]
     op = add!(b, K_TRY, words(ir, E)...; regions = ti.handler == 0 ? 1 : 2, loc, flags)
     S.stats.trys += 1
-    adopt_handler!(ir.ext, ir, E, op)
     retoken!(ir, g.eh.handlers, E, op)
     rs = regions(ir, op)
     push!(S.trys, TryFrame(op, K, ti.R))
