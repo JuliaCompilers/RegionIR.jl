@@ -283,19 +283,18 @@ function eh_graph(ir::IR, H::Handlers, blocks::Vector{Region}, index::BlockIndex
                                      for b in 1:n]
     plain = Dict(h => copy(body) for (h, body) in loops)
     innermost(b) = innermost_loop_body(plain, b)
-    function subtree(root)
-        s = Set{Int}()
-        w = [root]
-        while !isempty(w)
-            x = pop!(w); push!(s, x); append!(w, children[x])
-        end
-        return s
-    end
     # the trys, the innermost first (an inner try's block is deeper in the dominator
     # tree), so that the handler of an outer one holds the inner ones whole
+    # (by walking the tree: a block made by normalization comes after the blocks it
+    # dominates in number)
     ddepth = zeros(Int, n)
-    for b in 2:n
-        idom[b] == 0 || (ddepth[b] = ddepth[idom[b]] + 1)
+    w = [1]
+    while !isempty(w)
+        x = pop!(w)
+        for c in children[x]
+            ddepth[c] = ddepth[x] + 1
+            push!(w, c)
+        end
     end
     blocks_of = Dict{Int, Op}()
     for b in 1:n
