@@ -932,7 +932,7 @@ end end
     e1, e2 = edges(ir, cond)
     @test target(ir, e1) == entry(after) && target(ir, e2) == completion(wh)
     # both edges forward the same uses: the payload, not the condition
-    @test RegionIR.edge_uses(ir, e1) == RegionIR.edge_uses(ir, e2) == [Use(cond, 2), Use(cond, 3)]
+    @test RegionIR.edge_slots(ir, e1) == RegionIR.edge_slots(ir, e2) == 2:3
     @test length(incoming(ir, entry(before))) == 2
 end
 

@@ -105,7 +105,13 @@ end
 function encloses_edge(ir::IR, t::Target, r::Region)
     o = target_owner(ir, t)
     o === nothing && return !isentry(t)        # the exit, not the function's arguments
-    return any(own -> encloses(ir, own, r), regions(ir, o))
+    while r != ROOT
+        own = ir.reg_owner[r.id]
+        own == o && return true
+        r = ir.op_parent[own.id]
+        r == NO_REGION && return false
+    end
+    return false
 end
 
 # A position for an operation that is not a terminator: before the region's terminator.
@@ -376,44 +382,71 @@ struct Removal
     rows::Dict{Op, Vector{Int}}
 end
 
-function plan_removal(ir::IR, slots, dead::Set{Op})
+# `incoming`, if given, is every transfer into the targets (which a lift that has just
+# built them knows); otherwise they are found by a walk of each target's operation.
+function plan_removal(ir::IR, slots, dead::Set{Op}, incoming = nothing)
     bytarget = Dict{Target, Vector{Int}}()
     order = Target[]
+    t, n, ks = function_exit, 0, nothing     # the target of the slot before, its slots
     for s in slots
         s isa Slot || edit_error("slots must be `Slot`s, not $(repr(s))")
-        t = s.target
-        check_target(ir, t)
-        isexit(t) && edit_error("the function exit has no slots")
-        1 <= s.k <= nslots(ir, t) || edit_error("$t has $(nslots(ir, t)) slots, not $(s.k)")
-        o = isentry(t) ? owner(ir, Region(t.id)) : Op(t.id)
-        o === nothing && edit_error("the function's arguments are not edited")
-        o in dead && continue                   # it goes with its owner
-        ks = get!(bytarget, t) do
-            push!(order, t)
-            Int[]
+        if s.target != t || n == 0
+            t = s.target
+            check_target(ir, t)
+            isexit(t) && edit_error("the function exit has no slots")
+            n = nslots(ir, t)
+            o = isentry(t) ? owner(ir, Region(t.id)) : Op(t.id)
+            o === nothing && edit_error("the function's arguments are not edited")
+            # (a slot of an operation that goes goes with it)
+            if o in dead
+                ks = nothing
+            elseif haskey(bytarget, t)
+                ks = bytarget[t]
+            else
+                ks = bytarget[t] = Int[]
+                push!(order, t)
+            end
         end
-        s.k in ks && edit_error("slot $(s.k) of $t is named twice")
-        push!(ks, s.k)
+        1 <= s.k <= n || edit_error("$t has $n slots, not $(s.k)")
+        ks === nothing || push!(ks, s.k)
     end
-    rows = Dict{Op, Vector{Int}}()
     targets = Pair{Target, Vector{Int}}[]
-    for t in order
-        ks = sort!(bytarget[t])
-        push!(targets, t => ks)
+    owners = Pair{Op, Set{Target}}[]        # the targets of each operation, which one walk
+    for t in order                          # of it finds the transfers into
+        sel = sort!(bytarget[t])
+        for i in 2:length(sel)
+            sel[i] == sel[i-1] && edit_error("slot $(sel[i]) of $t is named twice")
+        end
+        push!(targets, t => sel)
         if iscompletion(t)
             ki = kindinfo(ir.op_kind[t.id])
             ki.nresults < 0 ||
                 edit_error("$(ki.kind) $(Op(t.id)) has $(ki.nresults) results, always")
         end
-        for inc in strict_incoming(ir, t)
-            src = inc.source
-            sop = src isa Op ? src : src.op
-            sop in dead && continue
-            for k in ks
-                u = inc.inputs[k]
-                u === nothing && edit_error("$(ir.op_kind[sop.id]) $sop produces slot $k of $t itself")
-                push!(get!(Vector{Int}, rows, sop), u.index)
-            end
+        incoming === nothing || continue
+        o = target_owner(ir, t)
+        i = findfirst(p -> p.first == o, owners)
+        i === nothing ? push!(owners, o => Set((t,))) : push!(owners[i].second, t)
+    end
+    rows = Dict{Op, Vector{Int}}()
+    if incoming === nothing
+        incoming = Transfer[]
+        for (o, ts) in owners
+            collect_incoming!(incoming, ir, o, in(ts), true)
+        end
+    end
+    for inc in incoming
+        src = inc.source
+        sop = src isa Op ? src : src.op
+        sop in dead && continue
+        t = inc.target
+        row = get!(Vector{Int}, rows, sop)
+        ks = bytarget[t]
+        sizehint!(row, length(row) + length(ks))
+        for k in ks
+            u = inc.inputs[k]
+            u === nothing && edit_error("$(ir.op_kind[sop.id]) $sop produces slot $k of $t itself")
+            push!(row, u.index)
         end
     end
     for (op, ps) in rows
@@ -433,41 +466,32 @@ end
 function apply_removal!(ir::IR, plan::Removal)
     for (op, ps) in plan.rows
         words = collect(all_operands(ir, op))
+        gone = falses(length(words))
+        gone[ps] .= true
         lens = edge_lens(ir, op)
-        nown = ir.op_nown[op.id]
         row = ir.op_edges[op.id]
-        for p in Iterators.reverse(ps)
-            if p > nown
-                for e in eachindex(lens)
-                    off = ir.edge_off[row + e]
-                    off < p <= off + ir.edge_len[row + e] && (lens[e] -= 1)
-                end
-            end
-            deleteat!(words, p)
+        for e in eachindex(lens)
+            off = ir.edge_off[row + e]
+            lens[e] -= count(view(gone, off+1:off+lens[e]))
         end
-        set_words!(ir, op, words, lens)
+        set_words!(ir, op, words[.!gone], lens)
     end
     for (t, ks) in plan.targets
+        vals = isentry(t) ? ir.reg_args[t.id] : collect(results(ir, Op(t.id)))
+        gone = falses(length(vals))
+        gone[ks] .= true
+        foreach(v -> ir.val_def[v.id] = 0, vals[gone])
+        keep = vals[.!gone]
         if isentry(t)
-            args = ir.reg_args[t.id]
-            for k in Iterators.reverse(ks)
-                ir.val_def[args[k].id] = 0
-                deleteat!(args, k)
-            end
-            renumber!(ir, args)
+            ir.reg_args[t.id] = keep
         else
-            op = Op(t.id)
-            base = ir.op_res[op.id]
-            keep = Value[]
-            for (k, v) in enumerate(results(ir, op))
-                k in ks ? (ir.val_def[v.id] = 0) : push!(keep, v)
-            end
+            base = ir.op_res[t.id]
             for (k, v) in enumerate(keep)
                 ir.results[base + k] = v
             end
-            ir.op_nres[op.id] = Int32(length(keep))
-            renumber!(ir, keep)
+            ir.op_nres[t.id] = Int32(length(keep))
         end
+        renumber!(ir, keep)
     end
 end
 
