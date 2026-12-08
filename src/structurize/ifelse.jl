@@ -245,7 +245,7 @@ end
 # Replace `break` `b`, which ends a region of the operation it completes, by a `yield`.
 function to_yield!(F::IfElse, b::Op)
     ir = F.ir
-    args = Any[o for o in arguments(ir, Edge(b, 1))]
+    args = Any[edge_words(ir, Edge(b, 1))...]
     r = ir.op_parent[b.id]
     loc, flags = ir.op_loc[b.id], ir.op_flags[b.id]
     discard!(ir, b)

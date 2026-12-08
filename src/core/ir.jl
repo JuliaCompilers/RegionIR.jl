@@ -123,8 +123,14 @@ nops(ir::IR) = length(ir.op_kind)
 nvalues(ir::IR) = length(ir.val_type)
 nregions(ir::IR) = length(ir.reg_owner)
 
-# An erased operation keeps its id with kind `NO_KIND`; an erased value has definition 0.
+"""
+    isalive(ir, x::Union{Op, Value, Region}) -> Bool
+
+Whether `x` exists in `ir` and was not erased. Ids are never reused, so a handle kept
+across edits can be asked.
+"""
 isalive(ir::IR, op::Op) = 1 <= op.id <= nops(ir) && @inbounds(ir.op_kind[op.id]) != NO_KIND
+# (an erased operation keeps its id with kind `NO_KIND`; an erased value has definition 0)
 isalive(ir::IR, v::Value) = 1 <= v.id <= nvalues(ir) && @inbounds(ir.val_def[v.id]) != 0
 isalive(ir::IR, r::Region) =
     1 <= r.id <= nregions(ir) && (r == ROOT || isalive(ir, @inbounds ir.reg_owner[r.id]))

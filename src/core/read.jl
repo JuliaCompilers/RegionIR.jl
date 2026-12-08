@@ -23,26 +23,93 @@ checkop(ir::IR, op::Op) =
 """The kind of `op`."""
 kind(ir::IR, op::Op) = (checkop(ir, op); @inbounds ir.op_kind[op.id])
 
-"""
-    operands(ir, op) -> AbstractVector{Operand}
-
-`op`'s own operands, excluding edge arguments (see [`arguments`](@ref)). Use
-[`unpack`](@ref) or the predicates `isvalue`, `isliteral`, `isbinding`, `isabsent` and
-`istoken` to read one.
-"""
-function operands(ir::IR, op::Op)
+# `op`'s own operand words (excluding edge arguments), and all of them (its own, then
+# each edge's arguments): the packed form, for this package's own loops.
+function words(ir::IR, op::Op)
     checkop(ir, op)
     return ReadView(ir.operands, ir.op_opnd[op.id], ir.op_nown[op.id])
 end
-
-"""Every operand word of `op`: its own operands, then each edge's arguments."""
-function all_operands(ir::IR, op::Op)
+function all_words(ir::IR, op::Op)
     checkop(ir, op)
     return ReadView(ir.operands, ir.op_opnd[op.id], ir.op_nopnd[op.id])
 end
+word(ir::IR, u::Use) = all_words(ir, u.op)[u.index]
 
-"""The operand at `use`."""
-operand(ir::IR, u::Use) = all_operands(ir, u.op)[u.index]
+"""
+    OperandView
+
+A read-only view of operands in their public spelling: each element is a `Value`, a
+[`Literal`](@ref), a `GlobalRef` (a binding read), [`Absent`](@ref) or a
+[`Token`](@ref), decoded when it is indexed. What it gives can be handed back to an edit
+or a builder as it is. Like the other views, it expires when its operation is edited.
+"""
+struct OperandView <: AbstractVector{OperandSpec}
+    ir::IR
+    offset::Int32
+    len::Int32
+end
+Base.size(v::OperandView) = (Int(v.len),)
+Base.@propagate_inbounds function Base.getindex(v::OperandView, i::Int)
+    @boundscheck checkbounds(v, i)
+    return unpack(v.ir, @inbounds v.ir.operands[v.offset + i])
+end
+Base.IndexStyle(::Type{OperandView}) = IndexLinear()
+
+"""
+    operands(ir, op) -> AbstractVector
+
+`op`'s own operands, excluding edge arguments (see [`arguments`](@ref)), each a `Value`,
+a [`Literal`](@ref), a `GlobalRef` (a binding read), [`Absent`](@ref) or a
+[`Token`](@ref): the forms [`insert!`](@ref), the builder and the other edits take.
+"""
+function operands(ir::IR, op::Op)
+    checkop(ir, op)
+    return OperandView(ir, ir.op_opnd[op.id], ir.op_nown[op.id])
+end
+
+"""The operand at `use`, as [`operands`](@ref) gives it."""
+operand(ir::IR, u::Use) = unpack(ir, word(ir, u))
+
+# The index of the operand role `name` of `op`'s kind, and the role.
+function role_index(ir::IR, op::Op, name::Symbol)
+    roles = kindinfo(ir.op_kind[op.id]).operands
+    for i in eachindex(roles)
+        @inbounds roles[i].name === name && return i, roles[i]
+    end
+    throw(ArgumentError("$(ir.op_kind[op.id]) has no operand role `$name`"))
+end
+
+"""
+    operand(ir, op, name::Symbol)
+
+The operand of `op` in the role its kind names `name` (see [`register_kind!`](@ref)):
+`operand(ir, iff, :cond)`, `operand(ir, fo, :upper)`. Throws for a name the kind does not
+have and for a variadic role, whose operands [`operands(ir, op, name)`](@ref operands)
+gives.
+"""
+function operand(ir::IR, op::Op, name::Symbol)
+    checkop(ir, op)
+    i, role = role_index(ir, op, name)
+    role.variadic &&
+        throw(ArgumentError("`$name` of $(ir.op_kind[op.id]) is variadic: ask `operands`"))
+    return operands(ir, op)[i]
+end
+
+"""
+    operands(ir, op, name::Symbol) -> AbstractVector
+
+The operands of `op` in its kind's variadic role `name`, which comes last: the initial
+values of a loop, `operands(ir, lp, :init)`. A view, possibly empty, like
+[`operands(ir, op)`](@ref operands). Throws for a name the kind does not have and for a
+role of one operand, which [`operand(ir, op, name)`](@ref operand) gives.
+"""
+function operands(ir::IR, op::Op, name::Symbol)
+    checkop(ir, op)
+    i, role = role_index(ir, op, name)
+    role.variadic ||
+        throw(ArgumentError("`$name` of $(ir.op_kind[op.id]) is one operand: ask `operand`"))
+    return OperandView(ir, ir.op_opnd[op.id] + Int32(i - 1), ir.op_nown[op.id] - Int32(i - 1))
+end
 
 """The results of `op`, in order."""
 function results(ir::IR, op::Op)
@@ -60,6 +127,21 @@ function regions(ir::IR, op::Op)
     i == 0 && return ReadView(EMPTY_REGIONS, Int32(0), Int32(0))
     rs = ir.region_lists[i]
     return ReadView(rs, Int32(0), Int32(length(rs)))
+end
+
+"""
+    region(ir, op, name::Symbol) -> Region
+
+The region of `op` its kind names `name`: `region(ir, iff, :then)`,
+`region(ir, wh, :after)`. Throws for a name the kind does not have.
+"""
+function region(ir::IR, op::Op, name::Symbol)
+    checkop(ir, op)
+    names = kindinfo(ir.op_kind[op.id]).region_names
+    for i in eachindex(names)
+        @inbounds names[i] === name && return regions(ir, op)[i]
+    end
+    throw(ArgumentError("$(ir.op_kind[op.id]) has no region `$name`"))
 end
 
 """The region `op` sits in, or `NO_REGION` if it is not placed."""
@@ -147,6 +229,19 @@ function def(ir::IR, v::Value)
     return d > 0 ? ResultOf(Op(d), k) : ArgumentOf(Region(-d), k)
 end
 
+"""
+    defining_op(ir, x) -> Union{Op, Nothing}
+
+The operation whose result operand `x` is; `nothing` for a region's argument and for an
+operand that is not a `Value`.
+"""
+function defining_op(ir::IR, x::Value)
+    isalive(ir, x) || throw(ArgumentError("$x does not exist or was erased"))
+    d = @inbounds ir.val_def[x.id]
+    return d > 0 ? Op(d) : nothing
+end
+defining_op(::IR, @nospecialize(x)) = nothing
+
 """The region in which `v` is defined."""
 function def_region(ir::IR, v::Value)
     d = ir.val_def[v.id]
@@ -163,38 +258,36 @@ flags(ir::IR, op::Op) = (checkop(ir, op); ir.op_flags[op.id])
 """The source location of `op`."""
 location(ir::IR, op::Op) = (checkop(ir, op); ir.op_loc[op.id])
 
-"""The object a literal operand stands for. Throws if `o` is not a literal."""
+# The object a literal operand word stands for.
 function literal(ir::IR, o::Operand)
     isliteral(o) || throw(ArgumentError("operand is not a literal"))
     return ir.literals[payload(o)]
 end
 
-"""The binding a binding-reference operand names. Throws if `o` is not one."""
+# The binding a binding-reference operand word names.
 function globalref(ir::IR, o::Operand)
     isbinding(o) || throw(ArgumentError("operand is not a binding reference"))
     return ir.bindings[payload(o)]
 end
 
-"""The operation a token operand refers to."""
+# The operation a token operand word refers to.
 function token(o::Operand)
     istoken(o) || throw(ArgumentError("operand is not a token"))
     return Op(payload(o))
 end
 
-"""
-    unpack(ir, o) -> Value | Literal | GlobalRef | Absent | Token
-
-An operand in its public spelling, the same one the builder and `insert!` accept.
-"""
-function unpack(ir::IR, o::Operand)
+# An operand word in its public spelling.
+# (a word's pool index is valid by construction: interning appends, nothing removes)
+@inline function unpack(ir::IR, o::Operand)
     t = tag(o)
     t == TAG_VALUE && return Value(payload(o))
-    t == TAG_LITERAL && return Literal(ir.literals[payload(o)])
-    t == TAG_BINDING && return ir.bindings[payload(o)]
+    t == TAG_LITERAL && return Literal(@inbounds ir.literals[payload(o)])
+    t == TAG_BINDING && return @inbounds ir.bindings[payload(o)]
     t == TAG_ABSENT && return Absent()
     t == TAG_TOKEN && return Token(Op(payload(o)))
-    error("corrupt operand word")
+    corrupt_word()
 end
+@noinline corrupt_word() = error("corrupt operand word")
 
 """Whether region `a` is `b` or encloses it."""
 function encloses(ir::IR, a::Region, b::Region)
@@ -205,7 +298,17 @@ function encloses(ir::IR, a::Region, b::Region)
     return false
 end
 
-"""Every operation nested in `r`, in preorder (an operation before its regions' contents)."""
+"""
+    walk(f, ir[, r])
+
+Call `f(op)` for every operation nested in region `r` (by default the function's root
+region), in preorder: an operation before the contents of its regions. `f` may erase the
+operation it is given, and then what was nested in it is not visited. Like
+[`ops`](@ref), the walk holds on to the operation after the current one: erasing or
+moving that one or an enclosing operation is not allowed, and an operation inserted
+right after the current one may be skipped. To edit more freely, collect the operations
+first and ask [`isalive`](@ref) before each.
+"""
 function walk(f, ir::IR, r::Region)
     # With a stack of its own, so that how deeply the IR nests is not limited by Julia's.
     # A frame per operation whose regions are being walked: the operation to resume with
@@ -217,7 +320,7 @@ function walk(f, ir::IR, r::Region)
             op = cur
             cur = ir.op_next[op]
             f(Op(op))
-            checkop(ir, Op(op))
+            isalive(ir, Op(op)) || continue
             i = ir.op_regions[op]
             if i != 0
                 push!(stack, (cur, ir.region_lists[i], 1))

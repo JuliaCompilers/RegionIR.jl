@@ -81,31 +81,73 @@ end
 """
     known_constant(ir, x) -> Union{Some, Nothing}
 
-The value an operand (or `Value`) is known to have: a literal (unquoted), a binding that
-holds the same constant in every world of the IR's `valid_worlds`, or a value inference
-typed as a constant or a singleton. `nothing` if it is not known.
+The value operand `x` (a `Value`, `Literal`, `GlobalRef`, `Absent` or `Token`) is known to
+have, as `Some(value)`, or `nothing` if it is not known: a literal's object (a quoted one
+unquoted; an expression is not a value), a binding that holds the same constant in every
+world of the IR's `valid_worlds` (or, without them, in the current world), or a value
+inference typed as a constant or a singleton. `Some(nothing)` is the constant `nothing`.
 """
-function known_constant(ir::IR, o::Operand)
-    if isliteral(o)
-        x = literal(ir, o)
-        x isa QuoteNode && return Some(x.value)
-        x isa Expr && return nothing            # an unevaluated field, not a value
-        l = partition_element(x)
-        l === nothing || return l isa Core.Const ? Some(l.val) : nothing
-        return Some(x)
-    elseif isbinding(o)
-        worlds = julia_info(ir).valid_worlds
-        if worlds === nothing
-            w = Base.get_world_counter()
-            worlds = (; min_world = w, max_world = w)
-        end
-        return binding_constant(globalref(ir, o), worlds)
-    elseif isvalue(o)
-        return known_constant(ir, value(o))
-    end
-    return nothing
+function known_constant(ir::IR, l::Literal)
+    x = l.value
+    x isa QuoteNode && return Some(x.value)
+    x isa Expr && return nothing                # an unevaluated field, not a value
+    p = partition_element(x)
+    p === nothing || return p isa Core.Const ? Some(p.val) : nothing
+    return Some(x)
+end
+function known_constant(ir::IR, g::GlobalRef)
+    id = get(ir.binding_ids, g, Int32(0))
+    id == 0 || return binding_known(ir, id)
+    worlds = julia_info(ir).valid_worlds
+    return binding_constant(g, worlds === nothing ? current_worlds() : worlds)
 end
 known_constant(ir::IR, v::Value) = const_of(lattice(ir, v))
+known_constant(::IR, ::Union{Absent, Token}) = nothing
+known_constant(ir::IR, o::Operand) =
+    isbinding(o) ? binding_known(ir, payload(o)) : known_constant(ir, unpack(ir, o))
+
+current_worlds() = (w = Base.get_world_counter(); (; min_world = w, max_world = w))
+
+struct Unseen end
+const UNSEEN = Unseen()
+
+# The constant binding `id` of the pool holds. Over the IR's worlds the answer is kept
+# for as long as no new world exists (a range open at the top reaches worlds a later
+# definition creates) and the worlds are the same; without worlds of its own the IR
+# answers in the current world, asked anew.
+function binding_known(ir::IR, id::Int32)
+    info = julia_info(ir)
+    worlds = info.valid_worlds
+    worlds === nothing && return binding_constant(ir.bindings[id], current_worlds())
+    memo = info.constants
+    at = (worlds, Base.get_world_counter())     # (read before resolving)
+    if info.constants_at != at
+        empty!(memo)
+        info.constants_at = at
+    end
+    if id > length(memo)
+        n = length(memo)
+        resize!(memo, length(ir.bindings))
+        fill!(view(memo, n+1:length(memo)), UNSEEN)
+    end
+    c = memo[id]
+    c === UNSEEN || return c::Union{Nothing, Some}
+    return memo[id] = binding_constant(ir.bindings[id], worlds)
+end
+
+"""
+    operand_type(ir, x) -> Type
+
+The type of what operand `x` evaluates to: a value's [`type`](@ref), otherwise the type of
+its [`known_constant`](@ref) (`Core.Typeof`, so a type object `T` gives `Type{T}`). `Any`
+when it is not known: an absent operand, a token, a binding that is not a constant over
+the IR's worlds, an unevaluated expression.
+"""
+operand_type(ir::IR, v::Value) = type(ir, v)
+function operand_type(ir::IR, @nospecialize(x))
+    c = known_constant(ir, x)
+    return c === nothing ? Any : Core.Typeof(something(c))
+end
 
 # Whether operand `o` stands for the same value wherever the operation runs: not a
 # binding, which another operation may assign, and not something Julia evaluates where
@@ -126,7 +168,7 @@ The function a `julia.call` or `julia.invoke` calls, if it is known (see
 function callee(ir::IR, op::Op)
     k = kind(ir, op)
     k == K_JL_CALL || k == K_JL_INVOKE || k == K_JL_INVOKE_MODIFY || return nothing
-    ops = operands(ir, op)
+    ops = words(ir, op)
     isempty(ops) && return nothing
     return known_constant(ir, ops[1])
 end
@@ -184,7 +226,7 @@ function source_location(ir::IR, op::Op)
 end
 
 # The operand as the statements of the default `statement` hold it: a literal's object
-# (quoted as it was found), everything else as `unpack` gives it.
+# (quoted as it was found), everything else as `operands` gives it.
 julia_operand(@nospecialize(x)) = x isa Literal ? x.value : x
 
 """
@@ -192,7 +234,7 @@ julia_operand(@nospecialize(x)) = x isa Literal ? x.value : x
     statement(ir, op)
 
 The Julia IR statement `op`, an operation of the `julia` dialect, stands for: what an
-emitter written for `IRCode` statements takes. Each operand `x`, as [`unpack`](@ref) gives
+emitter written for `IRCode` statements takes. Each operand `x`, as [`operands`](@ref) gives
 it (a `Value`, a `Literal`, a `GlobalRef` for a binding reference, `Absent()`, or a
 `Token`), is replaced by `f(x)`, in order. Without `f`, a literal is replaced by the
 object it holds (quoted as it was found) and every other operand stays as it is, so the
@@ -224,7 +266,7 @@ function statement(f, ir::IR, op::Op)
            get(HEAD_OF, k, nothing)
     head === nothing && !(k in (K_JL_VALUE, K_JL_PI, K_JL_UPSILON, K_JL_PHIC)) &&
         throw(ArgumentError("$k does not stand for a Julia statement"))
-    args = Any[f(unpack(ir, o)) for o in operands(ir, op)]
+    args = Any[f(o) for o in operands(ir, op)]
     if k == K_JL_VALUE
         return only(args)
     elseif k == K_JL_PI

@@ -7,30 +7,30 @@ push!(BUILTIN_DIALECTS, :core)
 
 # `if %c`: dispatches into one of its two arms; an arm that yields completes the `if`.
 const IF_OWNER = RegionOwner(
-    entry_successors = (ir, op) -> [entry(r) for r in regions(ir, op)],
-    region_successors = (ir, op, r) -> [completion(op)])
+    entry_successors = (ir, op) -> (entry(region(ir, op, :then)), entry(region(ir, op, :else))),
+    region_successors = (ir, op, r) -> (completion(op),))
 
 # `loop %init...`: enters its body with the initial values as the body's arguments;
 # `continue` runs the body again, `break` completes the loop. The body cannot yield.
 const LOOP_OWNER = RegionOwner(
-    entry_successors = (ir, op) -> [entry(only(regions(ir, op)))],
+    entry_successors = (ir, op) -> (entry(only(regions(ir, op))),),
     entry_operands = (ir, op, t) -> 1:length(operands(ir, op)),
-    reentry = (ir, op) -> [only(regions(ir, op))],
+    reentry = (ir, op) -> (only(regions(ir, op)),),
     grow_entry = (ir, op, t, o) -> push!(collect(operands(ir, op)), o))
 
 # `block`: a label. Entering runs its body once; a `yield` from the body or a `break`
 # from anywhere inside completes it.
 const BLOCK_OWNER = RegionOwner(
-    entry_successors = (ir, op) -> [entry(only(regions(ir, op)))],
-    region_successors = (ir, op, r) -> [completion(op)])
+    entry_successors = (ir, op) -> (entry(only(regions(ir, op))),),
+    region_successors = (ir, op, r) -> (completion(op),))
 
 # `cfg %init...`: an unstructured island. Its regions are basic blocks; the first is
 # entered with the island's operands as its arguments, the others are reached by
 # branches between them. A block that yields completes the island.
 const CFG_OWNER = RegionOwner(
-    entry_successors = (ir, op) -> [entry(first(regions(ir, op)))],
+    entry_successors = (ir, op) -> (entry(first(regions(ir, op))),),
     entry_operands = (ir, op, t) -> 1:length(operands(ir, op)),
-    region_successors = (ir, op, r) -> [completion(op)],
+    region_successors = (ir, op, r) -> (completion(op),),
     grow_entry = (ir, op, t, o) -> push!(collect(operands(ir, op)), o))
 
 # `try %scope...`: runs its protected body, and if an operation in it throws, its handler
@@ -43,8 +43,8 @@ const CFG_OWNER = RegionOwner(
 # is an operand the layer interprets (Julia: the dynamic scope a `ScopedValue` reads);
 # none means the try leaves the scope as it is.
 const TRY_OWNER = RegionOwner(
-    entry_successors = (ir, op) -> [entry(r) for r in regions(ir, op)],
-    region_successors = (ir, op, r) -> [completion(op)])
+    entry_successors = (ir, op) -> (rs = regions(ir, op); ntuple(i -> entry(rs[i]), length(rs))),
+    region_successors = (ir, op, r) -> (completion(op),))
 
 function check_try(ir::IR, op::Op)
     problems = String[]
@@ -55,7 +55,7 @@ function check_try(ir::IR, op::Op)
     end
     os = operands(ir, op)
     length(os) <= 1 || push!(problems, "a try has at most one scope operand, not $(length(os))")
-    any(isabsent, os) && push!(problems, "the scope operand is absent")
+    any(o -> o isa Absent, os) && push!(problems, "the scope operand is absent")
     return problems
 end
 
@@ -78,7 +78,7 @@ cell_content(@nospecialize(C)) = C isa DataType && C <: Cell && !isempty(C.param
 # nothing about them may be assumed: their default flags claim nothing.
 # (a kind check reads its operands' types, not the operations defining them: that the
 # cell operand is a `cell`'s result is the verifier's to check, with its uses)
-is_cell(ir::IR, o::Operand) = isvalue(o) && (C = type(ir, value(o)); C isa DataType && C <: Cell)
+is_cell(ir::IR, @nospecialize(o)) = o isa Value && (C = type(ir, o); C isa DataType && C <: Cell)
 
 function check_cell(ir::IR, op::Op)
     C = type(ir, only(results(ir, op)))
@@ -96,14 +96,14 @@ function check_cell_access(ir::IR, op::Op)
     problems = String[]
     is_cell(ir, os[1]) || return ["the first operand is not of a `Cell` type"]
     if ir.op_kind[op.id] == K_CELL_GET
-        T = cell_content(type(ir, value(os[1])))
+        T = cell_content(type(ir, os[1]))
         R = type(ir, only(results(ir, op)))
         R isa Type && T isa Type && R <: T ||
             push!(problems, "a cell_get of a `Cell{$T}` gives a `$R`")
     end
     if ir.op_kind[op.id] == K_CELL_SET
         length(os) <= 2 || push!(problems, "a cell_set stores at most one value")
-        length(os) == 2 && isabsent(os[2]) &&
+        length(os) == 2 && os[2] isa Absent &&
             push!(problems, "a cell_set stores an absent value; leave it out to unassign")
     end
     return problems
@@ -126,7 +126,8 @@ const K_CELL_GET = register_kind!(:core, :cell_get; operands = [:cell], results 
 
 # (an `if` never throws: that its condition is a truth value is the layer's rule, and the
 # Julia importer checks a condition that might not be a `Bool` before the branch)
-const K_IF = register_kind!(:core, :if; operands = [:cond], results = -1, regions = 2,
+const K_IF = register_kind!(:core, :if; operands = [:cond], results = -1,
+                            regions = [:then, :else],
                             owner = IF_OWNER, summary = STRUCTURAL_REMOVABLE)
 const K_LOOP = register_kind!(:core, :loop; operands = [Symbol("init...")], results = -1,
                               regions = 1, owner = LOOP_OWNER, summary = STRUCTURAL)
@@ -171,7 +172,7 @@ fills the body (`op` is the loop, for `continue` and `break`). `types` are the r
 """
 function loop!(f, b::Builder, @nospecialize(init...); types = (), carry_types = nothing)
     carry_types = carry_types === nothing ?
-                  Any[operand_type(b.ir, x) for x in anyvec(init)] : anyvec(carry_types)
+                  Any[init_type(b.ir, x) for x in anyvec(init)] : anyvec(carry_types)
     return build!(b, K_LOOP, init...; types, regions = 1, region_args = (carry_types,)) do op
         body = only(regions(b.ir, op))
         f(only(region_builders(b, op)), collect(arguments(b.ir, body)), op)
@@ -200,9 +201,9 @@ function cfg!(f, b::Builder, block_args, @nospecialize(init...); types = ())
                   regions = length(block_args), region_args = block_args)
 end
 
-operand_type(ir::IR, v::Value) = type(ir, v)
-operand_type(ir::IR, l::Literal) = Core.Typeof(l.value)
-operand_type(ir::IR, @nospecialize(x)) = Any
+init_type(ir::IR, v::Value) = type(ir, v)
+init_type(ir::IR, l::Literal) = Core.Typeof(l.value)
+init_type(ir::IR, @nospecialize(x)) = Any
 
 """Insert `yield values...`."""
 yield!(b::Builder, @nospecialize(values...)) = add!(b, K_YIELD, values...)

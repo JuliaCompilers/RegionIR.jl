@@ -6,7 +6,7 @@ using Random
 using RegionIR: IR, Op, Value, Region, Use, Edge, Slot, Literal, Absent, Token, Builder,
                 add!, value!, if!, loop!, block!, cfg!, yield!, br!, condbr!, continue!,
                 break!, return!, unreachable!, verify, ROOT, arguments, operands,
-                all_operands, results, regions, kind, ops, terminator, def, ResultOf, type,
+                results, regions, kind, ops, terminator, def, ResultOf, type,
                 unpack, edges, target, entry, completion, signature, binding, incoming,
                 before, after, at_start, uses, users, nuses, setoperand!, replace_uses!,
                 replace!, replace_terminator!, erase!, move!, redirect!, add_input!, settype!,
@@ -54,14 +54,14 @@ const EXT_TWIN = RegionIR.register_kind!(:ext, :twin; operands = [Symbol("init..
 # `choose %arm, %x`: enters the region `%arm` (a literal) names; only the first takes `%x`.
 const EXT_CHOOSE = RegionIR.register_kind!(:ext, :choose; operands = [:arm, :x], regions = 2,
     owner = RegionIR.RegionOwner(
-        entry_successors = (ir, op) -> [entry(regions(ir, op)[unpack(ir, operands(ir, op)[1]).value])],
+        entry_successors = (ir, op) -> [entry(regions(ir, op)[operands(ir, op)[1].value])],
         entry_operands = (ir, op, t) -> [2],
         region_successors = (ir, op, r) -> [completion(op)]))
 # `reloop %again`: a block that its body may re-enter while `%again` (a literal) is true.
 const EXT_RELOOP = RegionIR.register_kind!(:ext, :reloop; operands = [:again], regions = 1,
     owner = RegionIR.RegionOwner(entry_successors = (ir, op) -> [entry(only(regions(ir, op)))],
                                  region_successors = (ir, op, r) -> [completion(op)],
-                                 reentry = (ir, op) -> unpack(ir, operands(ir, op)[1]).value ?
+                                 reentry = (ir, op) -> operands(ir, op)[1].value ?
                                                        [only(regions(ir, op))] : Region[]))
 # `pick %x`: enters the region its `arm` attribute names; only the first takes `%x`.
 const EXT_PICK = RegionIR.register_kind!(:ext, :pick; operands = [:x], regions = 2,
@@ -72,7 +72,7 @@ const EXT_PICK = RegionIR.register_kind!(:ext, :pick; operands = [:x], regions =
         region_successors = (ir, op, r) -> [completion(op)]))
 # `needs_value %x`: its check asks for a value, not a literal.
 const EXT_NEEDS_VALUE = RegionIR.register_kind!(:ext, :needs_value; operands = [:x],
-    check = (ir, op) -> RegionIR.isvalue(operands(ir, op)[1]) ? String[] : ["needs a value"])
+    check = (ir, op) -> operands(ir, op)[1] isa Value ? String[] : ["needs a value"])
 # `argloop %init...`: a loop that its body may re-enter only while the body has at least
 # two arguments.
 const EXT_ARGLOOP = RegionIR.register_kind!(:ext, :argloop; operands = [Symbol("init...")],
@@ -98,7 +98,7 @@ const EXT_YIELD1 = RegionIR.register_kind!(:ext, :yield1; operands = [Symbol("va
     check = (ir, op) -> length(operands(ir, op)) <= 1 ? String[] : ["yields more than one value"])
 # `not_bool %x`: its check refuses a `Bool` operand.
 const EXT_NOT_BOOL = RegionIR.register_kind!(:ext, :not_bool; operands = [:x],
-    check = (ir, op) -> RegionIR.operand_type(ir, unpack(ir, operands(ir, op)[1])) === Bool ?
+    check = (ir, op) -> RegionIR.operand_type(ir, operands(ir, op)[1]) === Bool ?
                         ["a Bool"] : String[])
 # `exits`: a block that something inside must leave by an explicit terminator.
 function holds_explicit(ir, op)
@@ -120,7 +120,7 @@ const EXT_INTS = RegionIR.register_kind!(:ext, :ints; results = -1, regions = 1,
 # `br1`: a branch between the blocks of a cfg that passes at most one value.
 const EXT_BR1 = RegionIR.register_kind!(:ext, :br1; terminator = RegionIR.EXPLICIT,
     edges = [RegionIR.EDGE_BLOCK],
-    check = (ir, op) -> length(all_operands(ir, op)) <= 1 ? String[] : ["passes more than one value"])
+    check = (ir, op) -> length(RegionIR.all_words(ir, op)) <= 1 ? String[] : ["passes more than one value"])
 
 # A call info inference could have given.
 struct EditTestInfo <: CC.CallInfo end
@@ -195,15 +195,15 @@ function random_edit!(rng, ir, root)
             erase!(ir, rand(rng, plain))
         elseif choice == 3                               # set an operand
             op = rand(rng, live)
-            n = length(all_operands(ir, op))
+            n = length(RegionIR.all_words(ir, op))
             n == 0 && return choice => :skipped
             k = rand(rng, 1:n)
-            RegionIR.istoken(all_operands(ir, op)[k]) && return choice => :skipped
+            RegionIR.istoken(RegionIR.all_words(ir, op)[k]) && return choice => :skipped
             setoperand!(ir, Use(op, k), pick())
         elseif choice == 4                               # move what only uses the root
             movable = filter(plain) do op
                 isempty(regions(ir, op)) && all(v -> nuses(ir, v) == 0, results(ir, op)) &&
-                    all(o -> !RegionIR.isvalue(o) || unpack(ir, o) == root, operands(ir, op))
+                    all(o -> !(o isa Value) || o == root, operands(ir, op))
             end
             isempty(movable) && return choice => :skipped
             move!(ir, rand(rng, movable), before(rand(rng, live)))
@@ -212,8 +212,8 @@ function random_edit!(rng, ir, root)
         elseif choice == 6 && !isempty(plain)            # replace an add by a multiply
             op = rand(rng, plain)
             kind(ir, op) in (K_TEST_ADD, K_TEST_MUL) || return choice => :skipped
-            a = rand(rng, Bool) ? unpack(ir, operands(ir, op)[1]) : pick()
-            replace!(ir, op, K_TEST_MUL, a, unpack(ir, operands(ir, op)[2]))
+            a = rand(rng, Bool) ? operands(ir, op)[1] : pick()
+            replace!(ir, op, K_TEST_MUL, a, operands(ir, op)[2])
         elseif choice == 7                               # grow or shrink a loop's carries
             lps = filter(op -> kind(ir, op) == K_LOOP, live)
             isempty(lps) && return choice => :skipped
@@ -222,7 +222,7 @@ function random_edit!(rng, ir, root)
             if rand(rng, Bool) || length(args) == 1
                 add_input!(ir, entry(body), Int; value = src -> pick())
             else
-                erase!(ir, RegionIR.Op[]; slots = [Slot(entry(body), length(args))])
+                RegionIR.erase_slots!(ir, RegionIR.Op[], [Slot(entry(body), length(args))])
             end
         elseif choice == 8                               # feed a branch other values
             brs = filter(op -> kind(ir, op) in (K_BR, K_CONDBR), live)
@@ -238,13 +238,13 @@ function random_edit!(rng, ir, root)
             if rand(rng, Bool) || isempty(args)
                 add_input!(ir, entry(r), Int; value = src -> pick())
             else
-                erase!(ir, RegionIR.Op[]; slots = [Slot(entry(r), rand(rng, 1:length(args)))])
+                RegionIR.erase_slots!(ir, RegionIR.Op[], [Slot(entry(r), rand(rng, 1:length(args)))])
             end
         elseif choice == 10                              # a loop, keeping its body
             lps = filter(op -> kind(ir, op) == K_LOOP, live)
             isempty(lps) && return choice => :skipped
             lp = rand(rng, lps)
-            replace!(ir, lp, K_LOOP, (unpack(ir, o) for o in operands(ir, lp))...;
+            replace!(ir, lp, K_LOOP, (o for o in operands(ir, lp))...;
                      regions = :keep)
         else
             return choice => :skipped
@@ -275,7 +275,7 @@ end
     # replacing all uses replaces both occurrences in one operation
     @test replace_uses!(ir, s.y => s.x) == 3
     @test nuses(ir, s.y) == 0 && well_formed(ir)
-    @test unpack.(Ref(ir), operands(ir, mul)) == [s.x, s.x]
+    @test operands(ir, mul) == [s.x, s.x]
     ir.useindex = nothing
     @test ir.useindex === nothing && nuses(ir, s.x) == 5 && index_ok(ir)
 end
@@ -321,8 +321,9 @@ end
     body = only(regions(ir, s.lp))
     inc = only(filter(o -> kind(ir, o) == K_TEST_ADD && RegionIR.parent(ir, o) != ROOT, all_ops(ir)))
     @test refused(() -> erase!(ir, inc), ir)
-    @test refused(() -> erase!(ir, RegionIR.Op[]; slots = [Slot(entry(body), 1)]), ir)
-    @test refused(() -> erase!(ir, [inc]; slots = [Slot(entry(body), 1)]), ir)
+    @test refused(() -> erase!(ir, RegionIR.Op[]; inputs = [arguments(ir, body)[1]]), ir)
+    @test refused(() -> erase!(ir, RegionIR.Op[]; inputs = [Literal(1)]), ir)
+    @test refused(() -> RegionIR.erase_slots!(ir, [inc], [Slot(entry(body), 1)]), ir)
     # a slot fed by a fixed operand, or of the function's arguments, cannot go, nor can
     # a slot named twice
     ir = IR([Int])
@@ -334,9 +335,9 @@ end
     return!(b, x)
     verify(ir)
     arm = regions(ir, pk)[1]
-    @test refused(() -> erase!(ir, RegionIR.Op[]; slots = [Slot(entry(arm), 1)]), ir)
-    @test refused(() -> erase!(ir, RegionIR.Op[]; slots = [Slot(entry(ROOT), 1)]), ir)
-    @test refused(() -> erase!(ir, Op[]; slots = [Slot(entry(arm), 1), Slot(entry(arm), 1)]), ir)
+    @test refused(() -> RegionIR.erase_slots!(ir, RegionIR.Op[], [Slot(entry(arm), 1)]), ir)
+    @test refused(() -> RegionIR.erase_slots!(ir, RegionIR.Op[], [Slot(entry(ROOT), 1)]), ir)
+    @test refused(() -> RegionIR.erase_slots!(ir, Op[], [Slot(entry(arm), 1), Slot(entry(arm), 1)]), ir)
     # a malformed transfer into the target refuses the edit: `grow` enters its body
     # with two values for one argument
     ir = unchecked() do
@@ -350,7 +351,7 @@ end
     end
     g = first(ops(ir, ROOT))
     before_ = printed(ir)
-    @test_throws ArgumentError erase!(ir, RegionIR.Op[]; slots = [Slot(entry(only(regions(ir, g))), 1)])
+    @test_throws ArgumentError RegionIR.erase_slots!(ir, RegionIR.Op[], [Slot(entry(only(regions(ir, g))), 1)])
     @test printed(ir) == before_
     # a block's results, fed by its yield and by a break from inside an `if`: the second
     # goes with the additions that feed it
@@ -368,7 +369,7 @@ end
                         RegionIR.encloses(ir, only(regions(ir, blk)), RegionIR.parent(ir, op)),
                   all_ops(ir))
     @test length(adds) == 2
-    erase!(ir, adds; slots = [Slot(completion(blk), 2)])
+    RegionIR.erase_slots!(ir, adds, [Slot(completion(blk), 2)])
     @test length(results(ir, blk)) == 1 && well_formed(ir)
     @test length(incoming(ir, completion(blk))) == 2 &&
           all(t -> length(t.inputs) == 1, incoming(ir, completion(blk)))
@@ -448,13 +449,23 @@ end
     end
     @test terminator(ir, else_r) in seen && terminator(ir, ROOT) in seen
     @test well_formed(ir)
+    # erasing the visited operation skips what was nested in it
+    ir, s = sample()
+    inner = Set(op for r in regions(ir, s.ifop) for op in RegionIR.ops(ir, r))
+    seen = Op[]
+    walk(ir) do op
+        push!(seen, op)
+        op == s.ifop && (RegionIR.replace_uses!(ir, s.z => s.x); RegionIR.erase!(ir, op))
+    end
+    @test s.ifop in seen && isempty(intersect(seen, inner))
+    @test terminator(ir, ROOT) in seen
 end
 
 @testset "operands, types and attributes" begin
     ir, s = sample()
     yop = def(ir, s.y).op
     setoperand!(ir, Use(yop, 2), Literal(5))
-    @test unpack(ir, operands(ir, yop)[2]) == Literal(5) && well_formed(ir)
+    @test operands(ir, yop)[2] == Literal(5) && well_formed(ir)
     # a value that does not exist, a token where a value goes, an operand out of range
     @test refused(() -> setoperand!(ir, Use(yop, 1), Value(Int32(10_000))), ir)
     @test refused(() -> setoperand!(ir, Use(yop, 1), Token(yop)), ir)
@@ -508,9 +519,9 @@ end
     @test arguments(ir, body)[2] == j
     @test length(operands(ir, s.lp)) == 2
     cont = only(filter(o -> kind(ir, o) == RegionIR.K_CONTINUE, all_ops(ir)))
-    @test unpack(ir, all_operands(ir, cont)[2]) == s.x
+    @test unpack(ir, RegionIR.all_words(ir, cont)[2]) == s.x
     @test well_formed(ir)
-    erase!(ir, RegionIR.Op[]; slots = [Slot(entry(body), 2)])
+    RegionIR.erase_slots!(ir, RegionIR.Op[], [Slot(entry(body), 2)])
     @test length(arguments(ir, body)) == 1 && length(operands(ir, s.lp)) == 1
     @test well_formed(ir)
 
@@ -519,7 +530,7 @@ end
     @test results(ir, s.ifop)[2] == r && well_formed(ir)
     # a used slot cannot go
     RegionIR.insert!(ir, before(terminator(ir, ROOT)), K_TEST_EFFECT, r)
-    @test refused(() -> erase!(ir, RegionIR.Op[]; slots = [Slot(completion(s.ifop), 2)]), ir)
+    @test refused(() -> RegionIR.erase_slots!(ir, RegionIR.Op[], [Slot(completion(s.ifop), 2)]), ir)
 
     # a throwing callback leaves everything as it was
     @test_throws ErrorException add_input!(ir, entry(body), Int;
@@ -549,7 +560,7 @@ end
     body = only(regions(ir, g))
     add_input!(ir, entry(body), Int; value = src -> x)
     @test length(operands(ir, g)) == 2 && well_formed(ir)
-    erase!(ir, RegionIR.Op[]; slots = [Slot(entry(body), 1)])
+    RegionIR.erase_slots!(ir, RegionIR.Op[], [Slot(entry(body), 1)])
     @test length(operands(ir, g)) == 1 && length(arguments(ir, body)) == 1 && well_formed(ir)
 end
 
@@ -581,12 +592,12 @@ end
     add_input!(ir, entry(r3), Int; value = src -> x)
     @test ir.op_opnd[cb.id] != old
     @test well_formed(ir)
-    @test [unpack(ir, o) for o in RegionIR.arguments(ir, edges(ir, cb)[1])] == [x, x]
+    @test [o for o in RegionIR.arguments(ir, edges(ir, cb)[1])] == [x, x]
     # the words left behind are not uses
     @test nuses(ir, x) == 3
-    erase!(ir, RegionIR.Op[]; slots = [Slot(entry(r3), 2)])
+    RegionIR.erase_slots!(ir, RegionIR.Op[], [Slot(entry(r3), 2)])
     @test well_formed(ir)
-    @test refused(() -> erase!(ir, RegionIR.Op[]; slots = [Slot(entry(r3), 1)]), ir)   # yielded
+    @test refused(() -> RegionIR.erase_slots!(ir, RegionIR.Op[], [Slot(entry(r3), 1)]), ir)   # yielded
 end
 
 @testset "eager checks change nothing" begin
@@ -624,7 +635,7 @@ end
     add = RegionIR.def(ir, value!(b, K_TEST_ADD, p, q; type = Int)).op
     return!(b, p)
     @test replace_uses!(ir, p => q, q => p) == 3
-    @test [unpack(ir, o) for o in operands(ir, add)] == [q, p]
+    @test [o for o in operands(ir, add)] == [q, p]
     @test well_formed(ir)
 end
 
@@ -637,8 +648,8 @@ end
     erase!(ir, gone)
     @test refused(() -> add_input!(ir, completion(gone), Int; value = _ -> s.x), ir)
     @test refused(() -> add_input!(ir, entry(Region(Int32(999))), Int; value = _ -> s.x), ir)
-    @test refused(() -> erase!(ir, RegionIR.Op[]; slots = [Slot(entry(ROOT), 7)]), ir)
-    @test refused(() -> erase!(ir, RegionIR.Op[]; slots = [Slot(RegionIR.function_exit, 1)]), ir)
+    @test refused(() -> RegionIR.erase_slots!(ir, RegionIR.Op[], [Slot(entry(ROOT), 7)]), ir)
+    @test refused(() -> RegionIR.erase_slots!(ir, RegionIR.Op[], [Slot(RegionIR.function_exit, 1)]), ir)
     @test refused(() -> replace_uses!(ir, Value(Int32(999)) => s.x), ir)
     @test refused(() -> replace_uses!(ir, Value(Int32(0)) => s.x), ir)
     @test refused(() -> replace_uses!(ir, only(results(ir, gone)) => s.x), ir)
@@ -649,7 +660,7 @@ end
     # a loop replaced together with its body
     replace!(ir, s.lp, K_TEST_ADD, s.z, s.z)
     @test refused(() -> add_input!(ir, entry(body), Int; value = _ -> s.x), ir)
-    @test refused(() -> erase!(ir, RegionIR.Op[]; slots = [Slot(entry(body), 1)]), ir)
+    @test refused(() -> RegionIR.erase_slots!(ir, RegionIR.Op[], [Slot(entry(body), 1)]), ir)
     @test refused(() -> add_input!(ir, completion(s.lp), Int; value = _ -> s.x), ir)
 
     ir, s = sample_cfg()
@@ -792,7 +803,7 @@ end
     unreachable!(bb)
     return!(b, x)
     verify(ir)
-    @test has(problems_after(() -> erase!(ir, RegionIR.Op[]; slots = [Slot(entry(body), 2)]), ir),
+    @test has(problems_after(() -> RegionIR.erase_slots!(ir, RegionIR.Op[], [Slot(entry(body), 2)]), ir),
               "re-enter an enclosing loop")
     ir = IR([Int])
     x = only(arguments(ir, ROOT))
@@ -888,7 +899,7 @@ end
         yop = def(ir, s.y).op
         i = only(arguments(ir, only(regions(ir, s.lp))))
         @test_throws VerifierError setoperand!(ir, Use(yop, 1), i)
-        @test unpack(ir, operands(ir, yop)[1]) == i
+        @test operands(ir, yop)[1] == i
         # a batch waits until it is done: here, an edit in two steps
         ir, s = sample()
         yop = def(ir, s.y).op
@@ -912,7 +923,7 @@ end
             setoperand!(ir, Use(yop, 1), i)
             error("abandoned")
         end
-        @test ir.depth == 0 && unpack(ir, operands(ir, yop)[1]) == i
+        @test ir.depth == 0 && operands(ir, yop)[1] == i
     end
     # building is not editing: a builder never verifies, even with the switch on
     Base.ScopedValues.with(RegionIR.DEBUG => true) do
@@ -974,7 +985,7 @@ end
 # index, if there was one, still matches a scan (tokens included) and keeps up with later
 # edits; an IR without one stays without.
 @testset "compacting the pools" begin
-    snapshot(ir) = [(op, kind(ir, op), collect(all_operands(ir, op)), collect(results(ir, op)))
+    snapshot(ir) = [(op, kind(ir, op), collect(RegionIR.all_words(ir, op)), collect(results(ir, op)))
                     for op in all_ops(ir)]
     nlive(f, ir) = sum(id -> isalive(ir, Op(Int32(id))) ? length(f(ir, Op(Int32(id)))) : 0,
                        1:RegionIR.nops(ir))
@@ -991,13 +1002,13 @@ end
                                  types = (Int,))
         RegionIR.unlink!(ir, loose)
         warm || (ir.useindex = nothing)
-        text, snap = printed(ir), [snapshot(ir); (loose, K_TEST_ADD, collect(all_operands(ir, loose)), collect(results(ir, loose)))]
+        text, snap = printed(ir), [snapshot(ir); (loose, K_TEST_ADD, collect(RegionIR.all_words(ir, loose)), collect(results(ir, loose)))]
         vals = Value[v for (_, _, _, res) in snap for v in res]
         before_uses = warm ? [Set(uses(ir, v)) for v in vals] : nothing
         RegionIR.compact!(ir)
         @test printed(ir) == text &&
-              [snapshot(ir); (loose, K_TEST_ADD, collect(all_operands(ir, loose)), collect(results(ir, loose)))] == snap
-        @test length(ir.operands) == nlive(all_operands, ir)
+              [snapshot(ir); (loose, K_TEST_ADD, collect(RegionIR.all_words(ir, loose)), collect(results(ir, loose)))] == snap
+        @test length(ir.operands) == nlive(RegionIR.all_words, ir)
         @test length(ir.results) == nlive(results, ir)
         @test (ir.useindex !== nothing) == warm
         if warm
@@ -1044,7 +1055,7 @@ end
     r = IR(current_worlds(code))
     call, res = parts(r)
     new = replace!(r, call, K_JL_CALL, GlobalRef(Base, :add_int),
-                   unpack(r, operands(r, call)[2]), Literal(2))
+                   operands(r, call)[2], Literal(2))
     @test def(r, res) == ResultOf(new, 1) && type(r, res) === Int
     @test lattice(r, res) === Int && known_constant(r, res) === nothing
     @test julia_info(r).info[new] === CC.NoCallInfo()
@@ -1091,7 +1102,7 @@ end
     back = CC.IRCode(r)
     CC.verify_ir(back)
     @test back.stmts.flag[1] & RegionIR.UNUSED_FLAG == 0 && execute(back, 5) == 6
-    replace!(r, call, K_JL_CALL, (unpack(r, o) for o in operands(r, call))...;
+    replace!(r, call, K_JL_CALL, (o for o in operands(r, call))...;
              flags = RegionIR.UNUSED_FLAG | UInt32(CC.IR_FLAGS_EFFECTS))
     @test CC.IRCode(r).stmts.flag[1] & RegionIR.UNUSED_FLAG == 0
 end

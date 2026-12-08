@@ -145,7 +145,7 @@ end
     MatchResult
 
 What a rule's left-hand side bound, as given to its guard and rewrite function:
-`match.bindings` (by name: an operand as [`unpack`](@ref) gives it, a `Vector` of them for
+`match.bindings` (by name: an operand as [`operands`](@ref) gives it, a `Vector` of them for
 `~x...`), and `match.ops`, the operations it matched: the root first, then the nested
 ones of the pattern in the order they are written.
 """
@@ -169,7 +169,7 @@ function head(d::RewriteDriver, op::Op)
     if f === UNRESOLVED
         # without Julia's facts (a bare IR) only a literal callee is known
         os = operands(d.ir, op)
-        c = d.ir.ext isa JuliaInfo || !isempty(os) && isliteral(os[1]) ? callee(d.ir, op) :
+        c = d.ir.ext isa JuliaInfo || !isempty(os) && os[1] isa Literal ? callee(d.ir, op) :
             nothing
         f = d.heads[op] = c === nothing ? UNKNOWN : something(c)
     end
@@ -180,10 +180,10 @@ const UNRESOLVED = Unresolved()             # not looked up yet
 struct Unknown end
 const UNKNOWN = Unknown()
 
-# The arguments of `op` as a rule sees them, as `unpack` gives them: a call's operands
-# after the callee, any other operation's operands.
+# The arguments of `op` as a rule sees them: a call's operands after the callee, any
+# other operation's operands.
 rule_arguments(d::RewriteDriver, op::Op) =
-    Any[unpack(d.ir, o) for o in @view operands(d.ir, op)[(iscall(d.ir, op) ? 2 : 1):end]]
+    Any[o for o in @view operands(d.ir, op)[(iscall(d.ir, op) ? 2 : 1):end]]
 
 # A new operation of head `h` (a kind, or the function a call calls) with `args`.
 new_operands(@nospecialize(h), args) =
@@ -211,14 +211,14 @@ requeue_users!(d::RewriteDriver, v::Value) = foreach(op -> requeue!(d, op), user
 
 # The values `op` uses, to queue with `dropped!` once it no longer does.
 used_values(d::RewriteDriver, op::Op) =
-    Value[value(o) for o in operands(d.ir, op) if isvalue(o)]
+    Value[o for o in operands(d.ir, op) if o isa Value]
 
 # Queue what may match now that the values in `vs` lost a use: their definitions (which
 # may be dead) and their other users (a `one_use` operand may now be one).
 function dropped!(d::RewriteDriver, vs)
     for v in vs
         isalive(d.ir, v) || continue
-        x = defining_op(d, v)
+        x = matched_def(d, v)
         x === nothing || requeue!(d, x)
         requeue_users!(d, v)
     end
@@ -232,7 +232,7 @@ unused(d::RewriteDriver, op::Op) =
 """
     insert!(driver, pos, h, args...; type) -> Value
 
-An operation of kind `h`, or a call of the function `h`, with `args` (as `unpack` gives
+An operation of kind `h`, or a call of the function `h`, with `args` (as [`operands`](@ref) gives
 operands; any other object is a literal), whose result has type `type`, made at `pos` and
 queued.
 """
@@ -307,15 +307,13 @@ function merge_bindings!(dest::Dict{Symbol, Any}, src::Dict{Symbol, Any})
 end
 
 # The operation that defines `x`, if `x` is the result of one the driver matches.
-function defining_op(d::RewriteDriver, @nospecialize(x))
-    x isa Value || return nothing
-    dx = def(d.ir, x)
-    dx isa ResultOf && matchable(d.ir, dx.op) || return nothing
-    return dx.op
+function matched_def(d::RewriteDriver, @nospecialize(x))
+    op = defining_op(d.ir, x)
+    return op !== nothing && matchable(d.ir, op) ? op : nothing
 end
 
 function pattern_match(d::RewriteDriver, @nospecialize(x), pat::PCall)
-    op = defining_op(d, x)
+    op = matched_def(d, x)
     op === nothing && return nothing
     return match_call(d, op, pat)
 end

@@ -163,12 +163,25 @@ const JL_TRUE = true
     call = first(ops_of(ir, K_JL_CALL))
     g, z, x = operands(ir, call)
     # a binding reference, or the binding partition Julia 1.14 resolves it to
-    @test isbinding(g) ? globalref(ir, g) == GlobalRef(Base, :slt_int) : isliteral(g)
-    @test isliteral(z) && literal(ir, z) === 0
-    @test isvalue(x) && unpack(ir, x) == arguments(ir, ROOT)[2]
+    @test g isa GlobalRef ? g == GlobalRef(Base, :slt_int) : g isa Literal
+    @test z isa Literal && z.value === 0
+    @test x isa Value && x == arguments(ir, ROOT)[2]
     @test something(callee(ir, call)) === Base.slt_int
     @test known_constant(ir, z) == Some(0)
     @test known_constant(ir, x) === nothing
+    # over the public spelling of operands, and the type each evaluates to
+    @test known_constant(ir, z) == Some(0)
+    @test known_constant(ir, GlobalRef(Base, :slt_int)) == Some(Base.slt_int)
+    @test known_constant(ir, Literal(QuoteNode(:s))) == Some(:s)
+    @test known_constant(ir, Literal(:(f(x)))) === nothing
+    @test known_constant(ir, Absent()) === nothing
+    @test RegionIR.operand_type(ir, z) === Int
+    @test RegionIR.operand_type(ir, x) === RegionIR.type(ir, x)
+    @test RegionIR.operand_type(ir, Literal(Int)) === Core.Typeof(Int)   # `Type{Int}` before 1.15
+    @test RegionIR.operand_type(ir, Absent()) === Any
+    @test RegionIR.defining_op(ir, x) === nothing
+    @test RegionIR.defining_op(ir, only(results(ir, call))) == call
+    @test RegionIR.defining_op(ir, z) === nothing
     # the lattice element is kept beside the widened type
     code = build_ir([
         (stmts = [(Expr(:call, GlobalRef(Core, :tuple), 1, Argument(2)), Core.Const((1, 2))),
@@ -194,6 +207,30 @@ const JL_TRUE = true
     end
     nir.ext = fresh_info(Any[Any, Union{Int, Nothing}])
     @test lattice(nir, p) === Nothing && known_constant(nir, p) == Some(nothing)
+    # a binding: over the IR's worlds the answer is fixed; without worlds of its own the
+    # IR answers in the current world, so a constant defined later is known then
+    m = Module()
+    g = GlobalRef(m, :later)
+    RegionIR.intern_binding!(nir, g)
+    @test known_constant(nir, g) === nothing
+    nir.ext.valid_worlds = nothing
+    Core.eval(m, :(const later = 3))
+    @test known_constant(nir, g) == Some(3)
+    @test known_constant(nir, GlobalRef(m, :elsewhere)) === nothing
+    @static if VERSION >= v"1.12-"
+        # a range open at the top: a redefinition makes the binding not a constant over it
+        Core.eval(m, :(const again = 1))
+        h = GlobalRef(m, :again)
+        RegionIR.intern_binding!(nir, h)
+        nir.ext.valid_worlds = CC.WorldRange(Base.get_world_counter(), typemax(UInt))
+        @test known_constant(nir, h) == Some(1)
+        Core.eval(m, :(const again = 2))
+        @test known_constant(nir, h) === nothing
+        # other worlds, another answer: the one world after the redefinition
+        w = Base.get_world_counter()
+        nir.ext.valid_worlds = CC.WorldRange(w, w)
+        @test known_constant(nir, h) == Some(2)
+    end
     back = CC.IRCode(ir)
     @test back.stmts.type[1] === Core.Const((1, 2)) && back.argtypes[2] === Core.Const(2)
 end
@@ -352,7 +389,7 @@ end
     r = IR(ir)
     cfg = first(ops(r, ROOT))
     @test length(regions(r, cfg)) == 3
-    @test [unpack(r, o) for o in operands(r, cfg)] == [Literal(0)]
+    @test [o for o in operands(r, cfg)] == [Literal(0)]
     @test isempty(verify(r; throw = false))
     back = CC.IRCode(r)
     CC.verify_ir(back)
@@ -459,7 +496,7 @@ end
     r = IR(ir)
     verify(r)
     b2 = regions(r, first(ops(r, ROOT)))[2]
-    @test all(o -> unpack(r, o) == Absent(), arguments(r, only(edges(r, terminator(r, b2)))))
+    @test all(o -> o == Absent(), arguments(r, only(edges(r, terminator(r, b2)))))
     back = CC.IRCode(r)
     CC.verify_ir(back)
     p1, p2 = back.stmts.stmt[3], back.stmts.stmt[4]
@@ -501,12 +538,12 @@ end
     r = IR(ir)
     call = only(ops_of(r, K_JL_CALL))
     f, g, q, s, e = operands(r, call)
-    @test isbinding(f) && isbinding(g)
-    @test isliteral(q) && literal(r, q) == QuoteNode(GlobalRef(Base, :pi))
-    @test isliteral(s) && literal(r, s) == QuoteNode(SSAValue(1))
-    @test isliteral(e)
+    @test f isa GlobalRef && g isa GlobalRef
+    @test q isa Literal && q.value == QuoteNode(GlobalRef(Base, :pi))
+    @test s isa Literal && s.value == QuoteNode(SSAValue(1))
+    @test e isa Literal
     # none of them is a use
-    @test !any(isvalue, operands(r, call))
+    @test !any(Base.Fix2(isa, Value), operands(r, call))
     back = CC.IRCode(r)
     @test back.stmts.stmt[1] == ir.stmts.stmt[1]
     t = execute(back)
@@ -537,7 +574,7 @@ end
     r = IR(code)
     verify(r)
     phic = only(ops_of(r, K_JL_PHIC))
-    ups = [token(o) for o in operands(r, phic)]
+    ups = [o.op for o in operands(r, phic)]
     @test all(u -> kind(r, u) == K_JL_UPSILON, ups)
     @test length(ups) >= 2
     back = CC.IRCode(r)
@@ -552,7 +589,7 @@ end
                                ups), all_ops(r)))
     skip = edges(r, br)[2]
     RegionIR.replace_terminator!(r, RegionIR.parent(r, br), K_BR;
-                                 edges = ((target(r, skip), [unpack(r, o) for o in arguments(r, skip)]),))
+                                 edges = ((target(r, skip), [o for o in arguments(r, skip)]),))
     verify(r; profile = :cfg)
     back = CC.IRCode(r)
     CC.verify_ir(back)
@@ -646,7 +683,7 @@ end
     r = IR(ir)
     @test isempty(verify(r; throw = false))
     enter = ops_of(r, K_JL_ENTER)[2]
-    @test unpack(r, only(arguments(r, edges(r, enter)[1]))) == only(results(r, enter))
+    @test (only(arguments(r, edges(r, enter)[1]))) == only(results(r, enter))
     back = CC.IRCode(r)
     @test isempty(differences(ir, back))
     @test execute(back, 5) == 5
@@ -786,12 +823,12 @@ end
     for profile in (:exits, :single_exit)
         lifted = structurize(code; profile)
         add = only(op for op in ops_of(lifted, K_JL_CALL)
-                   if globalref(lifted, operands(lifted, op)[1]) == GlobalRef(Base, :add_int))
+                   if operands(lifted, op)[1] == GlobalRef(Base, :add_int))
         @test imported_statement(lifted, add) == 2
         @test imported_statement(lifted, only(results(lifted, add))) == 2
         ret = only(ops_of(lifted, K_RETURN))
         @test imported_statement(lifted, ret) == 6
-        @test imported_statement(lifted, unpack(lifted, operands(lifted, ret)[1])) == 5
+        @test imported_statement(lifted, operands(lifted, ret)[1]) == 5
         @test execute(CC.IRCode(lifted), true, 1) == 2
     end
 end

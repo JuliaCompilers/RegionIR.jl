@@ -53,20 +53,26 @@ end
     RegionOwner(; entry_successors, region_successors, entry_operands, produced, reentry)
 
 The region-owner interface: the transfers into and between an operation's regions that no
-terminator shows. Generic passes and the verifier use only this.
+terminator shows, which a dialect whose kinds own regions describes when it registers
+them. Generic passes and the verifier derive everything from it ([`transfers`](@ref),
+[`incoming`](@ref), [`edges`](@ref) of a `yield`); it is not what a pass calls. Each
+function answers with an indexable collection that has a length (a tuple, a range, a
+vector or a view), which is read and not kept: a tuple or a range allocates least.
 
-- `entry_successors(ir, op) -> Vector{Target}`: where control can go when `op` is reached.
-- `entry_operands(ir, op, target) -> Vector{Int}`: which of `op`'s operands are forwarded
-  when it transfers to `target`, in order, binding the slots of `target` that `op` does
-  not produce itself.
-- `region_successors(ir, op, r) -> Vector{Target}`: where control can go when the
-  owner-directed terminator (`yield`) of region `r` runs. Empty if `r` cannot yield. The
-  terminator forwards the same operands to every successor.
-- `produced(ir, op, target) -> Vector{Int}`: the slots of `target` that `op` produces
-  itself rather than receiving them by forwarding (a counted loop's induction variable).
-- `reentry(ir, op) -> Vector{Region}`: the regions a `continue` may re-enter.
-- `grow_entry(ir, op, target, operand)`: `op`'s own operands after adding one forwarded
-  to `target` (after the others), for [`add_input!`](@ref). An owner without it cannot
+- `entry_successors(ir, op)`: the `Target`s control can go to when `op` is reached.
+- `entry_operands(ir, op, target)`: the indices of `op`'s operands forwarded when it
+  transfers to `target`, in order, binding the slots of `target` that `op` does not
+  produce itself.
+- `region_successors(ir, op, r)`: the `Target`s control can go to when the owner-directed
+  terminator (`yield`) of region `r` runs. Empty if `r` cannot yield. The terminator
+  forwards the same operands to every successor.
+- `produced(ir, op, target)`: the slots (indices into its signature) of `target` that `op`
+  produces itself rather than receiving them by forwarding (a counted loop's induction
+  variable).
+- `reentry(ir, op)`: the `Region`s a `continue` may re-enter.
+- `grow_entry(ir, op, target, operand)`: `op`'s own operands after adding `operand`,
+  forwarded to `target` (after the others), for [`add_input!`](@ref); operands as
+  [`operands`](@ref) gives them. An owner without it cannot
   have the signatures of its entry successors grown generically; its dialect supplies
   the edit instead. (Removing a slot removes the operand that feeds it.)
 """
@@ -79,10 +85,10 @@ struct RegionOwner
     grow_entry::Any
 end
 RegionOwner(; entry_successors,
-            entry_operands = (ir, op, t) -> Int[],
-            region_successors = (ir, op, r) -> Target[],
-            produced = (ir, op, t) -> Int[],
-            reentry = (ir, op) -> Region[],
+            entry_operands = (ir, op, t) -> (),
+            region_successors = (ir, op, r) -> (),
+            produced = (ir, op, t) -> (),
+            reentry = (ir, op) -> (),
             grow_entry = nothing) =
     RegionOwner(entry_successors, entry_operands, region_successors, produced, reentry,
                 grow_entry)
@@ -101,6 +107,7 @@ struct KindInfo
     nresults::Int                       # -1: any number, fixed at creation
     attributes::Vector{Pair{Symbol, Type}}
     nregions::Int                       # -1: any number, fixed at creation
+    region_names::Vector{Symbol}        # empty, or one name per region
     terminator::TerminatorClass
     edges::Vector{EdgeClass}            # EXPLICIT: the class of each edge
     min_edges::Int                      # EXPLICIT: trailing edges beyond this are optional
@@ -118,7 +125,7 @@ end
 # Registration copies the table (doubling it when it would be more than half full) and
 # publishes the copy, so lookups take no lock.
 const NO_KINDINFO = KindInfo(NO_KIND, :none, :none, OperandRole[], 0, Pair{Symbol, Type}[],
-                             0, NOT_TERMINATOR, EdgeClass[], 0, 1, UInt32(0), nothing,
+                             0, Symbol[], NOT_TERMINATOR, EdgeClass[], 0, 1, UInt32(0), nothing,
                              nothing, nothing, nothing)
 mutable struct KindTable
     @atomic slots::Vector{KindInfo}
@@ -191,7 +198,10 @@ mean something (compare, describe) only once it has: two kinds whose numbers col
 cannot both be registered, so a registered kind's number is its name.
 
 Operands are `OperandRole`s or symbols; a name ending in `...` is variadic. `results` and
-`regions` are counts, or `-1` for a count fixed when the operation is created.
+`regions` are counts, or `-1` for a count fixed when the operation is created; `regions`
+may instead name each region (`[:then, :else]`). The names of the operand roles and
+regions are how a pass reads the parts of an operation ([`operand`](@ref),
+[`operands`](@ref), [`region`](@ref)); within each list they must differ.
 `attributes` lists the names and types of the kind's attributes. `check(ir, op)`, if
 given, returns the problems with `op` that the description cannot express (which
 terminator ends each region, operand relations), as strings; the verifier reports them.
@@ -217,7 +227,7 @@ claims only that.
 """
 function register_kind!(dialect::Symbol, name::Symbol;
                         operands = OperandRole[], results::Int = 0,
-                        attributes = Pair{Symbol, Type}[], regions::Int = 0,
+                        attributes = Pair{Symbol, Type}[], regions = 0,
                         terminator::TerminatorClass = NOT_TERMINATOR,
                         edges = EdgeClass[], min_edges::Int = length(edges),
                         forwarded::Int = 1, effects::Integer = 0,
@@ -225,6 +235,10 @@ function register_kind!(dialect::Symbol, name::Symbol;
                         printer = nothing, check = nothing, removable::Bool = false,
                         summary = nothing)
     roles = OperandRole[r isa OperandRole ? r : _role(r) for r in operands]
+    allunique(r.name for r in roles) || error("$dialect.$name: two operand roles have the same name")
+    region_names = regions isa Integer ? Symbol[] : Symbol[r for r in regions]
+    allunique(region_names) || error("$dialect.$name: two regions have the same name")
+    regions = regions isa Integer ? Int(regions) : length(region_names)
     for (i, r) in enumerate(roles)
         r.variadic && i != length(roles) &&
             error("$dialect.$name: variadic operand role `$(r.name)` must come last")
@@ -272,6 +286,7 @@ function register_kind!(dialect::Symbol, name::Symbol;
                 error("kinds $dialect.$name and $(old.dialect).$(old.name) have the same number")
             same = old.operands == roles && old.nresults == results &&
                    old.attributes == attrs && old.nregions == regions &&
+                   old.region_names == region_names &&
                    old.terminator == terminator && old.edges == edges &&
                    old.min_edges == min_edges && old.forwarded == forwarded &&
                    old.effects == effects && old.owner === owner &&
@@ -289,7 +304,8 @@ function register_kind!(dialect::Symbol, name::Symbol;
         else
             new = copy(slots)
         end
-        new[i] = KindInfo(k, dialect, name, roles, results, attrs, regions, terminator,
+        new[i] = KindInfo(k, dialect, name, roles, results, attrs, regions, region_names,
+                          terminator,
                           edges, min_edges, forwarded, effects, owner, printer,
                           check, summary)
         @atomic :release KINDS.slots = new

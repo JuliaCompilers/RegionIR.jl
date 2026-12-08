@@ -37,7 +37,7 @@ end
 # statement, stands for one the optimizer removed.
 function left_enters(ir::IR, op::Op)
     out = Op[]
-    for o in operands(ir, op)
+    for o in words(ir, op)
         if isliteral(o) && literal(ir, o) === nothing
             continue
         elseif isvalue(o)
@@ -45,7 +45,7 @@ function left_enters(ir::IR, op::Op)
             if d > 0 && ir.op_kind[d] == K_JL_ENTER
                 push!(out, Op(d))
                 continue
-            elseif d > 0 && ir.op_kind[d] == K_JL_VALUE && is_nothing(ir, operands(ir, Op(d))[1])
+            elseif d > 0 && ir.op_kind[d] == K_JL_VALUE && is_nothing(ir, words(ir, Op(d))[1])
                 continue
             end
         end
@@ -112,7 +112,7 @@ function phics_and_upsilons(ir::IR, cfg::Op)
         k == K_JL_UPSILON && push!(upsilons, op)
     end
     named = Dict{Op, Op}()          # upsilon => its phic
-    for p in phics, o in operands(ir, p)
+    for p in phics, o in words(ir, p)
         u = token(o)
         haskey(named, u) &&
             throw(LiftError(ir, :exceptions, "an upsilon feeds two phics", u))
@@ -147,7 +147,7 @@ function phics_to_cells!(ir::IR, cfg::Op, phics, upsilons, named)
         p = get(named, u, nothing)
         if p !== nothing
             s = emit!(Builder(ir, before(u); loc = ir.op_loc[u.id]), K_CELL_SET,
-                      Any[cells[p], operands(ir, u)...])
+                      Any[cells[p], words(ir, u)...])
             info.stmt_type[s] = value_type_of(info, ir, v)
         end
         # an upsilon no phic names stores what nothing reads
@@ -192,10 +192,10 @@ function hoist_pops_over_leaves!(ir::IR, cfg::Op, enters::Set{Op}, leaves)
                 k = ir.op_kind[op.id]
                 if k == K_JL_POP_EXCEPTION
                     # (a prefix of them: two pops do not commute)
-                    h = token(only(operands(ir, op)))
+                    h = token(only(words(ir, op)))
                     get(enter_depth, h, depth) > depth || break
                     push!(pops, op)
-                elseif !(k == K_JL_VALUE && is_nothing(ir, operands(ir, op)[1]))
+                elseif !(k == K_JL_VALUE && is_nothing(ir, words(ir, op)[1]))
                     break
                 end
             end
@@ -214,7 +214,7 @@ function hoist_pops_over_leaves!(ir::IR, cfg::Op, enters::Set{Op}, leaves)
                         move!(ir, p, before(leave))
                     else
                         q = emit!(Builder(ir, before(leave); loc = ir.op_loc[p.id]),
-                                  K_JL_POP_EXCEPTION, Any[only(operands(ir, p))],
+                                  K_JL_POP_EXCEPTION, Any[only(words(ir, p))],
                                   Any[type(ir, v) for v in results(ir, p)];
                                   flags = ir.op_flags[p.id])
                         info = julia_info(ir)

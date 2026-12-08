@@ -73,12 +73,16 @@ end
 issue!(v::Verifier, op::Op, msg) = (push!(v.issues, VerifierIssue(op, msg)); nothing)
 
 """
-    layer_problems(ext, ir) -> Vector{Pair{Op, String}}
+    layer_problems(rules, ir) -> Vector{Pair{Op, String}}
 
-Asked by [`verify`](@ref), of the layer whose data `ir.ext` is, once the IR is well formed:
-what is wrong with it by the layer's own rules that a kind check cannot see, because it
-depends on other operations than the one checked (see [`register_kind!`](@ref)). Edits do
-not ask; `verify` does. The core has no rules of its own here.
+The extension point for a layer's verifier rules: what is wrong with `ir` by the rules of
+the layer `rules` stands for, as pairs of the operation at fault and a message.
+[`verify`](@ref) asks it of `ir`'s layer once the IR is well formed, so a method may read
+whatever it needs; edits do not ask. These are the rules a kind check cannot express,
+because they relate operations (see [`register_kind!`](@ref)), or because they are about
+types, which the core does not interpret. A consumer that converts the IR to its own types
+adds a method for the `rules` it gives [`setlayer!`](@ref). The core has no rules of its
+own here.
 """
 layer_problems(@nospecialize(ext), ir::IR) = Pair{Op, String}[]
 
@@ -184,7 +188,7 @@ function verify_one!(v::Verifier, op::Op, pending::Union{Nothing, Vector{Region}
             issue!(v, op, "result $k ($res) does not record its definition")
     end
 
-    words = all_operands(ir, op)
+    words = all_words(ir, op)
     nown = ir.op_nown[op.id]
     for (i, o) in enumerate(words)
         if i <= nown
@@ -298,7 +302,7 @@ function verify_owner!(v::Verifier, op::Op)
         end
         check_produced!(v, op, t) || continue
         idx = entry_operands(ir, op, t)
-        bad = filter(i -> !(1 <= i <= nown) || istoken(operands(ir, op)[i]), idx)
+        bad = Int[i for i in idx if !(1 <= i <= nown) || istoken(words(ir, op)[i])]
         if !isempty(bad)
             issue!(v, op, "forwards operands $bad to $t, which are not its own value operands")
             continue

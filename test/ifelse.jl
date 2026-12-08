@@ -185,7 +185,7 @@ end
     ok, ir, n = ifelse_matches(ie_undef, Tuple{Int}, [(a,) for a in -1:7])
     @test ok && n == 1
     # the arm where `y` is undefined yields an absent value
-    ys = filter(op -> kind(ir, op) == K_YIELD && any(RegionIR.isabsent, operands(ir, op)), ie_ops(ir))
+    ys = filter(op -> kind(ir, op) == K_YIELD && any(Base.Fix2(isa, Absent), operands(ir, op)), ie_ops(ir))
     @test length(ys) == 1
 end
 

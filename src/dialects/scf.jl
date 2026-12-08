@@ -65,10 +65,10 @@ end
 # this dialect does not read types.
 
 const SCF_FOR_OWNER = RegionOwner(
-    entry_successors = (ir, op) -> [entry(only(regions(ir, op))), completion(op)],
+    entry_successors = (ir, op) -> (entry(only(regions(ir, op))), completion(op)),
     entry_operands = (ir, op, t) -> 4:length(operands(ir, op)),
-    produced = (ir, op, t) -> isentry(t) ? [1] : Int[],
-    region_successors = (ir, op, r) -> [entry(r), completion(op)])
+    produced = (ir, op, t) -> isentry(t) ? (1,) : (),
+    region_successors = (ir, op, r) -> (entry(r), completion(op)))
 
 function check_scf_for(ir::IR, op::Op)
     problems = String[]
@@ -76,19 +76,19 @@ function check_scf_for(ir::IR, op::Op)
     args = arguments(ir, body)
     isempty(args) && return ["its body has no induction variable"]
     append!(problems, region_ends(ir, body, K_YIELD, "its body"))
-    for (name, o) in zip((:lower, :upper, :step), operands(ir, op))
-        isabsent(o) && push!(problems, "`$name` is absent")
+    for name in (:lower, :upper, :step)
+        operand(ir, op, name) isa Absent && push!(problems, "`$name` is absent")
     end
-    st = operands(ir, op)[3]
-    if isliteral(st)
-        s = literal(ir, st)
+    st = operand(ir, op, :step)
+    if st isa Literal
+        s = st.value
         s isa Integer && s <= 0 && push!(problems, "the step $s is not positive")
     end
     # constant bounds the range cannot have: an inclusive end off the step grid, an
     # exclusive range whose last increment wraps
-    lits = operands(ir, op)[1:3]
-    if all(isliteral, lits)
-        lo, up, s = (literal(ir, o) for o in lits)
+    lits = (operand(ir, op, :lower), operand(ir, op, :upper), st)
+    if all(o -> o isa Literal, lits)
+        lo, up, s = (o.value for o in lits)
         if lo isa Base.BitInteger && typeof(up) == typeof(s) == typeof(lo) && s > 0
             lo, up, s, top = big(lo), big(up), big(s), big(typemax(typeof(lo)))
             if attributes(ir, op).inclusive
@@ -117,14 +117,14 @@ const K_SCF_FOR = register_kind!(:scf, :for;
 # holds and otherwise completes the loop with it; `after` yields the next arguments of
 # `before`. The two regions' signatures may differ (MLIR's `scf.while`).
 const SCF_WHILE_OWNER = RegionOwner(
-    entry_successors = (ir, op) -> [entry(regions(ir, op)[1])],
+    entry_successors = (ir, op) -> (entry(region(ir, op, :before)),),
     entry_operands = (ir, op, t) -> 1:length(operands(ir, op)),
-    region_successors = (ir, op, r) -> r == regions(ir, op)[1] ?
-        [entry(regions(ir, op)[2]), completion(op)] : [entry(regions(ir, op)[1])],
+    region_successors = (ir, op, r) -> r == region(ir, op, :before) ?
+        (entry(region(ir, op, :after)), completion(op)) : (entry(region(ir, op, :before)),),
     grow_entry = (ir, op, t, o) -> push!(collect(operands(ir, op)), o))
 
 function check_scf_while(ir::IR, op::Op)
-    before, after = regions(ir, op)
+    before, after = region(ir, op, :before), region(ir, op, :after)
     problems = region_ends(ir, before, K_SCF_CONDITION, "its before region")
     append!(problems, region_ends(ir, after, K_YIELD, "its after region"))
     for t in leaves(ir, op)
@@ -145,7 +145,7 @@ const K_SCF_CONDITION = register_kind!(:scf, :condition;
     operands = [:cond, Symbol("payload...")], terminator = OWNER_DIRECTED, forwarded = 2,
     check = check_scf_condition, summary = STRUCTURAL)
 const K_SCF_WHILE = register_kind!(:scf, :while; operands = [Symbol("init...")],
-    results = -1, regions = 2, owner = SCF_WHILE_OWNER, check = check_scf_while,
+    results = -1, regions = [:before, :after], owner = SCF_WHILE_OWNER, check = check_scf_while,
     summary = STRUCTURAL)
 
 
@@ -206,7 +206,7 @@ function remove_carry!(ir::IR, fo::Op, k::Integer)
     check_loop(ir, fo, K_SCF_FOR)
     body = only(regions(ir, fo))
     1 <= k < length(arguments(ir, body)) || throw(BoundsError(results(ir, fo), k))
-    erase!(ir, Op[]; slots = Slot[Slot(entry(body), k + 1), Slot(completion(fo), k)])
+    erase!(ir, Op[]; inputs = (arguments(ir, body)[k + 1], results(ir, fo)[k]))
 end
 
 """
@@ -240,5 +240,5 @@ function remove_payload!(ir::IR, wh::Op, k::Integer)
     check_loop(ir, wh, K_SCF_WHILE)
     before_r, after_r = regions(ir, wh)
     1 <= k <= length(results(ir, wh)) || throw(BoundsError(results(ir, wh), k))
-    erase!(ir, Op[]; slots = Slot[Slot(entry(after_r), k), Slot(completion(wh), k)])
+    erase!(ir, Op[]; inputs = (arguments(ir, after_r)[k], results(ir, wh)[k]))
 end

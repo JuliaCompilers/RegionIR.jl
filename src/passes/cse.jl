@@ -61,7 +61,7 @@ function cse_key(ir::IR, op::Op)
     isterminator(k) && return nothing
     s = effect_summary(ir, op)
     s.removable && s.repeatable && s.memory === :none || return nothing
-    os = operands(ir, op)
+    os = words(ir, op)
     all(o -> evaluated_once(ir, o), os) || return nothing
     return Same((k, Tuple(os), ir.op_attrs[op.id], Tuple(type(ir, v) for v in results(ir, op))))
 end

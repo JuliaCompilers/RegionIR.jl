@@ -92,7 +92,7 @@ eh_ops(ir, r::RegionIR.Region, k) = (out = RegionIR.Op[]; walk(op -> kind(ir, op
 body(ir, t) = regions(ir, t)[1]
 handler(ir, t) = regions(ir, t)[2]
 # The `try` a `pop_exception` names.
-popped(ir, p) = token(only(operands(ir, p)))
+popped(ir, p) = (only(operands(ir, p))).op
 
 #----------------------------------------------------------------------------- shapes
 
@@ -1051,7 +1051,7 @@ end
     @test count(s -> encloses(r, body(r, t), RegionIR.parent(r, s)), sets) == length(sets) - 1
     # the handler returns what it read
     @test only(eh_ops(r, handler(r, t), K_RETURN)) |> ret ->
-        RegionIR.unpack(r, only(operands(r, ret))) == only(results(r, get_))
+        (only(operands(r, ret))) == only(results(r, get_))
 end
 
 @testset "exits of a protected body break to its try" begin
@@ -1133,7 +1133,7 @@ end
 @testset "scoped values" begin
     r = eh_lifted(eh_scoped)
     t = only(eh_trys(r))
-    @test length(operands(r, t)) == 1 && RegionIR.isvalue(only(operands(r, t)))
+    @test length(operands(r, t)) == 1 && (only(operands(r, t))) isa Value
     @test length(regions(r, t)) == 2
     # a body that cannot throw keeps only the scope: no handler
     ir = first(only(code_ircode(eh_scope_only, (Int,))))
@@ -1149,7 +1149,7 @@ end
         r = eh_lifted(ir)
         t = only(eh_trys(r))
         @test length(operands(r, t)) == scoped
-        scoped && @test literal(r, only(operands(r, t))) === nothing
+        scoped && @test (only(operands(r, t))).value === nothing
         orig = CC.copy(ir)
         @static if VERSION >= v"1.12-"
             orig.debuginfo.def = Symbol("hand_built")

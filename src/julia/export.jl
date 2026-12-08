@@ -97,9 +97,9 @@ function Exporter(ir::IR, info::JuliaInfo)
     walk(ir) do op
         k = ir.op_kind[op.id]
         if k == K_CELL_SET
-            push!(get!(Vector{Op}, sets, value(operands(ir, op)[1])), op)
+            push!(get!(Vector{Op}, sets, value(words(ir, op)[1])), op)
         elseif k == K_CELL_GET
-            c = value(operands(ir, op)[1])
+            c = value(words(ir, op)[1])
             (gets[c] = get(gets, c, 0) + 1) > 1 &&
                 throw(ArgumentError("cell $c is read twice: Julia IR has one phic per cell"))
         end
@@ -203,7 +203,7 @@ function layout_owner!(ex::Exporter, op::Op, cur::Int)
         then_r, else_r = rs
         b = ex.blocks[cur]
         b.ends = END_COND
-        b.cond = operands(ir, op)[1]
+        b.cond = words(ir, op)[1]
         b.dest = entry(else_r)
         b.op = op
         fold_check!(ex, b)
@@ -212,7 +212,7 @@ function layout_owner!(ex::Exporter, op::Op, cur::Int)
     elseif k == K_LOOP
         body = only(rs)
         goto!(ex, cur, entry(body), op)
-        transfer!(ex, cur, entry(body), operands(ir, op))
+        transfer!(ex, cur, entry(body), words(ir, op))
         layout_entry!(ex, body)
     elseif k == K_BLOCK
         layout_region!(ex, only(rs), cur)
@@ -225,11 +225,11 @@ function layout_owner!(ex::Exporter, op::Op, cur::Int)
             # the function enters it, and nothing else enters the function's first block
             append!(b.phis, arguments(ir, first_r))
             ex.start[entry(first_r)] = cur
-            transfer!(ex, 0, entry(first_r), operands(ir, op))
+            transfer!(ex, 0, entry(first_r), words(ir, op))
             layout_cfg_block!(ex, first_r, next(1), cur)
         else
             goto!(ex, cur, entry(first_r), op)
-            transfer!(ex, cur, entry(first_r), operands(ir, op))
+            transfer!(ex, cur, entry(first_r), words(ir, op))
             layout_cfg_block!(ex, first_r, next(1), new_block!(ex, arguments(ir, first_r)))
         end
         for i in 2:length(live)
@@ -301,27 +301,27 @@ function layout_terminator!(ex::Exporter, t::Op, cur::Int, next::Region)
         e = only(edges(ir, t))
         tg = target(ir, e)
         goto!(ex, cur, tg, t; explicit = k == K_BR && ex.info.goto[t])
-        transfer!(ex, cur, tg, arguments(ir, e))
+        transfer!(ex, cur, tg, edge_words(ir, e))
     elseif k == K_YIELD
         e = edges(ir, t)
         isempty(e) && throw(ArgumentError("$t yields to an operation that cannot complete"))
         tg = target(ir, first(e))
         goto!(ex, cur, tg, t)
-        transfer!(ex, cur, tg, arguments(ir, first(e)))
+        transfer!(ex, cur, tg, edge_words(ir, first(e)))
     elseif k == K_CONDBR || k == K_JL_ENTER
         es = edges(ir, t)
         fall = target(ir, es[1])
         both = length(es) == 2 && target(ir, es[2]) == fall
         if k == K_CONDBR
             b.ends = END_COND
-            b.cond = operands(ir, t)[1]
+            b.cond = words(ir, t)[1]
             b.dest = target(ir, es[2])
             b.op = t
             fold_check!(ex, b)
         else
             # Julia reaches a handler through a block of its own, so a phi there cannot
             # take a value on that edge: values cross it through upsilons and phics
-            length(es) == 2 && !all(isabsent, arguments(ir, es[2])) &&
+            length(es) == 2 && !all(isabsent, edge_words(ir, es[2])) &&
                 throw(ArgumentError("$t: the handler edge of an enter cannot carry values to Julia IR"))
             b.ends = END_STMT
             b.op = t
@@ -330,11 +330,11 @@ function layout_terminator!(ex::Exporter, t::Op, cur::Int, next::Region)
             tb = new_block!(ex, Value[])
             goto!(ex, tb, fall, t; explicit = true)
             ex.blocks[tb].trampoline = true
-            transfer!(ex, tb, fall, arguments(ir, es[1]))
+            transfer!(ex, tb, fall, edge_words(ir, es[1]))
         else
-            transfer!(ex, cur, fall, arguments(ir, es[1]))
+            transfer!(ex, cur, fall, edge_words(ir, es[1]))
         end
-        k == K_CONDBR && transfer!(ex, cur, b.dest, arguments(ir, es[2]))
+        k == K_CONDBR && transfer!(ex, cur, b.dest, edge_words(ir, es[2]))
     elseif k == K_RETURN || k == K_UNREACHABLE
         b.ends = END_STMT
         b.op = t
@@ -428,7 +428,7 @@ function emit_block!(ex::Exporter, bi::Int, b::OutBlock)
     end
     op = b.op
     if b.ends == END_ENTER
-        sc = operands(ir, op)
+        sc = words(ir, op)
         rs = regions(ir, op)
         handler = length(rs) == 2 ? ex.start[entry(rs[2])] : 0
         stmt = isempty(sc) ? Core.EnterNode(handler) :
@@ -450,13 +450,13 @@ function emit_block!(ex::Exporter, bi::Int, b::OutBlock)
     elseif b.ends == END_STMT
         k = ir.op_kind[op.id]
         stmt = if k == K_RETURN
-            Core.ReturnNode(export_operand(ex, operands(ir, op)[1]))
+            Core.ReturnNode(export_operand(ex, words(ir, op)[1]))
         elseif k == K_UNREACHABLE
             Core.ReturnNode()
         else # K_JL_ENTER
             es = edges(ir, op)
             handler = length(es) == 2 ? ex.start[target(ir, es[2])] : 0
-            sc = operands(ir, op)
+            sc = words(ir, op)
             isempty(sc) ? Core.EnterNode(handler) :
                           Core.EnterNode(handler, export_operand(ex, sc[1]))
         end
@@ -492,7 +492,7 @@ function fold_check!(ex::Exporter, b::OutBlock)
     ir.op_kind[check.id] == K_JL_CHECK_BOOL && only(results(ir, check)) == value(c) &&
         nuses(ir, value(c)) == 1 && ir.op_loc[check.id] == ir.op_loc[b.op.id] || return
     pop!(b.ops)
-    b.cond = operands(ir, check)[1]
+    b.cond = words(ir, check)[1]
     return
 end
 
@@ -503,24 +503,24 @@ function export_stmt(ex::Exporter, op::Op, k::Kind)
         throw(ArgumentError("cannot export $op, a check of a branch condition that is not " *
                             "the only use of its result right before the branch, to Julia IR"))
     elseif k == K_JL_POP_EXCEPTION
-        h = token(only(operands(ir, op)))
+        h = token(only(words(ir, op)))
         return Expr(:pop_exception, Core.SSAValue(ir.op_kind[h.id] == K_TRY ? ex.opssa[h] :
                                                   ex.ssa[only(results(ir, h))]))
     elseif k == K_CELL_SET
-        os = operands(ir, op)
+        os = words(ir, op)
         return length(os) == 1 ? Core.UpsilonNode() : Core.UpsilonNode(export_operand(ex, os[2]))
     elseif k == K_CELL
         return Core.UpsilonNode()
     elseif k == K_CELL_GET
         # the sets in code that is not exported never run
-        c = value(only(operands(ir, op)))
+        c = value(only(words(ir, op)))
         ss = sort!([ex.opssa[s] for s in get(ex.sets, c, Op[]) if haskey(ex.opssa, s)])
         haskey(ex.ssa, c) && push!(ss, ex.ssa[c])
         sort!(ss)
         return Core.PhiCNode(Any[Core.SSAValue(i) for i in ss])
     elseif k == K_JL_PHIC
         # an upsilon in code that is not exported never runs
-        vals = Any[Core.SSAValue(ex.ssa[v]) for o in operands(ir, op)
+        vals = Any[Core.SSAValue(ex.ssa[v]) for o in words(ir, op)
                    for v in (only(results(ir, token(o))),) if haskey(ex.ssa, v)]
         return Core.PhiCNode(vals)
     end

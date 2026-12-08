@@ -54,7 +54,7 @@ function julia_call_summary(ir::IR, op::Op)
     removable = julia_removable(ir, op)
     # (a callee or argument read from a binding, or evaluated in place, is read where
     # the call runs, and may fail)
-    speculatable = all(o -> evaluated_once(ir, o), operands(ir, op)) && movable(ir, op)
+    speculatable = all(o -> evaluated_once(ir, o), words(ir, op)) && movable(ir, op)
     repeatable = ir.op_flags[op.id] & STABLE == STABLE
     memory = speculatable || repeatable && removable ? :none : :write
     return (; removable, speculatable, repeatable, memory)
@@ -64,7 +64,7 @@ end
 # refinement rests on where it is). A value statement reads its global, if it names one.
 pi_summary(ir::IR, op::Op) = (; julia_summary(ir, op)..., memory = :none)
 value_summary(ir::IR, op::Op) =
-    (; julia_summary(ir, op)..., memory = isbinding(operands(ir, op)[1]) ? :read : :none)
+    (; julia_summary(ir, op)..., memory = isbinding(words(ir, op)[1]) ? :read : :none)
 
 function register_head!(head::Symbol, class::CodecClass; name::Symbol = head,
                         summary = julia_summary)
@@ -115,7 +115,7 @@ const K_JL_VALUE = register_kind!(:julia, :value; operands = [:value], results =
 
 check_bool_summary(ir::IR, op::Op) =
     (; removable = false, speculatable = false, repeatable = true,
-     memory = evaluated_once(ir, operands(ir, op)[1]) ? :none : :read)
+     memory = evaluated_once(ir, words(ir, op)[1]) ? :none : :read)
 
 # `check_bool %c`: `c`, which must be a `Bool`; otherwise it throws the `TypeError` a
 # Julia branch on `c` throws. The importer puts it in front of a `GotoIfNot` whose
@@ -148,7 +148,7 @@ function condition_problems(ir::IR, op::Op)
         T === Bool && return String[]
         return ["a check of a branch condition gives a $T, not a Bool"]
     end
-    c = unpack(ir, operands(ir, op)[1])
+    c = operand(ir, op, :cond)
     is_bool_condition(ir, c) && return String[]
     what = c isa Value ? "a $(type(ir, c))" : repr(c)
     return ["a branch on $what, not a Bool, may throw (`julia.check_bool` checks it first)"]
@@ -175,8 +175,8 @@ const K_JL_PHIC = register_kind!(:julia, :phic;
 function pop_problems(ir::IR, op::Op,
                       doms::Dict{Op, Dict{Region, Region}} = Dict{Op, Dict{Region, Region}}())
     os = operands(ir, op)
-    length(os) == 1 && istoken(os[1]) || return ["it names no enter or try"]
-    t = token(os[1])
+    length(os) == 1 && os[1] isa Token || return ["it names no enter or try"]
+    t = os[1].op
     isalive(ir, t) || return String[]       # the structural verifier reports it
     k = ir.op_kind[t.id]
     if k == K_JL_ENTER
