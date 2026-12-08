@@ -188,7 +188,7 @@ function verify_one!(v::Verifier, op::Op, pending::Union{Nothing, Vector{Region}
             issue!(v, op, "result $k ($res) does not record its definition")
     end
 
-    words = all_operands(ir, op)
+    words = all_words(ir, op)
     nown = ir.op_nown[op.id]
     for (i, o) in enumerate(words)
         if i <= nown
@@ -302,7 +302,7 @@ function verify_owner!(v::Verifier, op::Op)
         end
         check_produced!(v, op, t) || continue
         idx = entry_operands(ir, op, t)
-        bad = filter(i -> !(1 <= i <= nown) || istoken(operands(ir, op)[i]), idx)
+        bad = filter(i -> !(1 <= i <= nown) || istoken(words(ir, op)[i]), idx)
         if !isempty(bad)
             issue!(v, op, "forwards operands $bad to $t, which are not its own value operands")
             continue

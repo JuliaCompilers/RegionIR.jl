@@ -158,7 +158,7 @@ function check_useindex(ir::IR)
     for id in Int32(1):Int32(nops(ir))
         ir.op_kind[id] == NO_KIND && continue
         op = Op(id)
-        for (k, o) in enumerate(all_operands(ir, op))
+        for (k, o) in enumerate(all_words(ir, op))
             if isvalue(o)
                 push!(get!(Set{Use}, fresh, value(o)), Use(op, k))
             elseif istoken(o)

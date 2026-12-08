@@ -23,26 +23,52 @@ checkop(ir::IR, op::Op) =
 """The kind of `op`."""
 kind(ir::IR, op::Op) = (checkop(ir, op); @inbounds ir.op_kind[op.id])
 
-"""
-    operands(ir, op) -> AbstractVector{Operand}
-
-`op`'s own operands, excluding edge arguments (see [`arguments`](@ref)). Use
-[`unpack`](@ref) or the predicates `isvalue`, `isliteral`, `isbinding`, `isabsent` and
-`istoken` to read one.
-"""
-function operands(ir::IR, op::Op)
+# `op`'s own operand words (excluding edge arguments), and all of them (its own, then
+# each edge's arguments): the packed form, for this package's own loops.
+function words(ir::IR, op::Op)
     checkop(ir, op)
     return ReadView(ir.operands, ir.op_opnd[op.id], ir.op_nown[op.id])
 end
-
-"""Every operand word of `op`: its own operands, then each edge's arguments."""
-function all_operands(ir::IR, op::Op)
+function all_words(ir::IR, op::Op)
     checkop(ir, op)
     return ReadView(ir.operands, ir.op_opnd[op.id], ir.op_nopnd[op.id])
 end
+word(ir::IR, u::Use) = all_words(ir, u.op)[u.index]
 
-"""The operand at `use`."""
-operand(ir::IR, u::Use) = all_operands(ir, u.op)[u.index]
+"""
+    OperandView
+
+A read-only view of operands in their public spelling: each element is a `Value`, a
+[`Literal`](@ref), a `GlobalRef` (a binding read), [`Absent`](@ref) or a
+[`Token`](@ref), decoded when it is indexed. What it gives can be handed back to an edit
+or a builder as it is. Like the other views, it expires when its operation is edited.
+"""
+struct OperandView <: AbstractVector{OperandSpec}
+    ir::IR
+    offset::Int32
+    len::Int32
+end
+Base.size(v::OperandView) = (Int(v.len),)
+Base.@propagate_inbounds function Base.getindex(v::OperandView, i::Int)
+    @boundscheck checkbounds(v, i)
+    return unpack(v.ir, @inbounds v.ir.operands[v.offset + i])
+end
+Base.IndexStyle(::Type{OperandView}) = IndexLinear()
+
+"""
+    operands(ir, op) -> AbstractVector
+
+`op`'s own operands, excluding edge arguments (see [`arguments`](@ref)), each a `Value`,
+a [`Literal`](@ref), a `GlobalRef` (a binding read), [`Absent`](@ref) or a
+[`Token`](@ref): the forms [`insert!`](@ref), the builder and the other edits take.
+"""
+function operands(ir::IR, op::Op)
+    checkop(ir, op)
+    return OperandView(ir, ir.op_opnd[op.id], ir.op_nown[op.id])
+end
+
+"""The operand at `use`, as [`operands`](@ref) gives it."""
+operand(ir::IR, u::Use) = unpack(ir, word(ir, u))
 
 """The results of `op`, in order."""
 function results(ir::IR, op::Op)
@@ -176,38 +202,36 @@ flags(ir::IR, op::Op) = (checkop(ir, op); ir.op_flags[op.id])
 """The source location of `op`."""
 location(ir::IR, op::Op) = (checkop(ir, op); ir.op_loc[op.id])
 
-"""The object a literal operand stands for. Throws if `o` is not a literal."""
+# The object a literal operand word stands for.
 function literal(ir::IR, o::Operand)
     isliteral(o) || throw(ArgumentError("operand is not a literal"))
     return ir.literals[payload(o)]
 end
 
-"""The binding a binding-reference operand names. Throws if `o` is not one."""
+# The binding a binding-reference operand word names.
 function globalref(ir::IR, o::Operand)
     isbinding(o) || throw(ArgumentError("operand is not a binding reference"))
     return ir.bindings[payload(o)]
 end
 
-"""The operation a token operand refers to."""
+# The operation a token operand word refers to.
 function token(o::Operand)
     istoken(o) || throw(ArgumentError("operand is not a token"))
     return Op(payload(o))
 end
 
-"""
-    unpack(ir, o) -> Value | Literal | GlobalRef | Absent | Token
-
-An operand in its public spelling, the same one the builder and `insert!` accept.
-"""
-function unpack(ir::IR, o::Operand)
+# An operand word in its public spelling.
+# (a word's pool index is valid by construction: interning appends, nothing removes)
+@inline function unpack(ir::IR, o::Operand)
     t = tag(o)
     t == TAG_VALUE && return Value(payload(o))
-    t == TAG_LITERAL && return Literal(ir.literals[payload(o)])
-    t == TAG_BINDING && return ir.bindings[payload(o)]
+    t == TAG_LITERAL && return Literal(@inbounds ir.literals[payload(o)])
+    t == TAG_BINDING && return @inbounds ir.bindings[payload(o)]
     t == TAG_ABSENT && return Absent()
     t == TAG_TOKEN && return Token(Op(payload(o)))
-    error("corrupt operand word")
+    corrupt_word()
 end
+@noinline corrupt_word() = error("corrupt operand word")
 
 """Whether region `a` is `b` or encloses it."""
 function encloses(ir::IR, a::Region, b::Region)

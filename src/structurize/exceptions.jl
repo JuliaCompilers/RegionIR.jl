@@ -500,7 +500,7 @@ function normalize_trys!(ir::IR, cfg::Op, H::Handlers; once::Bool = false)
             add!(Builder(ir, at_end(K); loc = ir.op_loc[exits[1].op.id]), K_BR;
                  edges = ((entry(T), collect(arguments(ir, K))),))
             for e in exits
-                redirect!(ir, e, entry(K), Any[unpack(ir, o) for o in arguments(ir, e)])
+                redirect!(ir, e, entry(K), Any[arguments(ir, e)...])
             end
         else
             m = single_entry_mux!(ir, cfg, exits)
@@ -572,7 +572,7 @@ function reduce_try!(ir::IR, cfg::Op, H::Handlers, enter::Op)
     end
     isempty(escaping) && return
     into = [(src, e) for src in 1:length(g.blocks) for (e, s) in zip(g.edges[src], g.succs[src]) if s == K]
-    newargs = [Any[unpack(ir, o) for o in arguments(ir, e)] for (_, e) in into]
+    newargs = [Any[arguments(ir, e)...] for (_, e) in into]
     kr = g.blocks[K]
     newarg = Dict{Value, Value}()
     for v in escaping

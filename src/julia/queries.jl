@@ -140,7 +140,7 @@ The function a `julia.call` or `julia.invoke` calls, if it is known (see
 function callee(ir::IR, op::Op)
     k = kind(ir, op)
     k == K_JL_CALL || k == K_JL_INVOKE || k == K_JL_INVOKE_MODIFY || return nothing
-    ops = operands(ir, op)
+    ops = words(ir, op)
     isempty(ops) && return nothing
     return known_constant(ir, ops[1])
 end
@@ -198,7 +198,7 @@ function source_location(ir::IR, op::Op)
 end
 
 # The operand as the statements of the default `statement` hold it: a literal's object
-# (quoted as it was found), everything else as `unpack` gives it.
+# (quoted as it was found), everything else as `operands` gives it.
 julia_operand(@nospecialize(x)) = x isa Literal ? x.value : x
 
 """
@@ -206,7 +206,7 @@ julia_operand(@nospecialize(x)) = x isa Literal ? x.value : x
     statement(ir, op)
 
 The Julia IR statement `op`, an operation of the `julia` dialect, stands for: what an
-emitter written for `IRCode` statements takes. Each operand `x`, as [`unpack`](@ref) gives
+emitter written for `IRCode` statements takes. Each operand `x`, as [`operands`](@ref) gives
 it (a `Value`, a `Literal`, a `GlobalRef` for a binding reference, `Absent()`, or a
 `Token`), is replaced by `f(x)`, in order. Without `f`, a literal is replaced by the
 object it holds (quoted as it was found) and every other operand stays as it is, so the
@@ -238,7 +238,7 @@ function statement(f, ir::IR, op::Op)
            get(HEAD_OF, k, nothing)
     head === nothing && !(k in (K_JL_VALUE, K_JL_PI, K_JL_UPSILON, K_JL_PHIC)) &&
         throw(ArgumentError("$k does not stand for a Julia statement"))
-    args = Any[f(unpack(ir, o)) for o in operands(ir, op)]
+    args = Any[f(o) for o in operands(ir, op)]
     if k == K_JL_VALUE
         return only(args)
     elseif k == K_JL_PI

@@ -61,7 +61,7 @@ end
 function used_values(ir::IR)
     used = falses(nvalues(ir))
     walk(ir) do op
-        for o in all_operands(ir, op)
+        for o in all_words(ir, op)
             if isvalue(o)
                 used[value(o).id] = true
             elseif istoken(o) && ir.op_kind[token(o).id] == K_JL_UPSILON
@@ -100,7 +100,7 @@ function rematerializable(info::JuliaInfo, ir::IR, v::Value)
     d = ir.val_def[v.id]
     d > 0 && ir.op_kind[d] == K_JL_GC_PRESERVE_BEGIN || return false
     return all(o -> isvalue(o) || isbinding(o) || isliteral(o) && evaluable(ir, o),
-               operands(ir, Op(d)))
+               words(ir, Op(d)))
 end
 
 # A literal operand that is data, or an expression that a statement of its own can
@@ -117,7 +117,7 @@ function rematerialize!(info::JuliaInfo, b::Builder, v::Value)
     rematerializable(info, ir, v) || return nothing
     d = ir.val_def[v.id]
     def = Op(d)
-    os = collect(operands(ir, def))
+    os = collect(words(ir, def))
     for (i, o) in enumerate(os)
         before_def = Builder(ir, before(def); loc = ir.op_loc[d])
         if isbinding(o) && known_constant(ir, o) === nothing

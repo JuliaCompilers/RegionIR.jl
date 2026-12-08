@@ -54,7 +54,7 @@ function create_mux!(ir::IR, cfg::Op, entry_list, es::Vector{Edge}; absorb::Bool
     entries = unique(entry_list)
     m = add_block!(ir, cfg)
     live = Set{Tuple{Region, Int}}()
-    absorb || for e in es, (k, o) in enumerate(arguments(ir, e))
+    absorb || for e in es, (k, o) in enumerate(edge_words(ir, e))
         isabsent(o) || push!(live, (entry_region(target(ir, e)), k))
     end
     pos = Dict{Region, Vector{Int}}()
@@ -97,7 +97,7 @@ end
 """Route edge `e`, whose target is an entry of `m`, through `m`."""
 function redirect_edge!(ir::IR, m::Mux, e::Edge; extra = ())
     t = entry_region(target(ir, e))
-    redirect!(ir, e, entry(m.block), mux_args(ir, m, t, collect(arguments(ir, e)), extra))
+    redirect!(ir, e, entry(m.block), mux_args(ir, m, t, collect(edge_words(ir, e)), extra))
 end
 
 # What the dispatch passes to entry `e`: its arguments from the multiplexer's, absent

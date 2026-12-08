@@ -1,6 +1,6 @@
 # Operands are tagged 64-bit words in a pool shared by all operations. The tag sits in the
 # top bits; the payload is a value id, an index into the literal or binding pool, or an
-# operation id. The encoding is private: the public view is `unpack`.
+# operation id. The encoding is private: the public spelling is what `operands` gives.
 
 struct Operand
     bits::UInt64
@@ -17,8 +17,9 @@ const TAG_TOKEN = 0x5
 
 @inline Operand(tag::UInt8, payload::Integer) =
     Operand((UInt64(tag) << TAG_SHIFT) | (UInt64(payload) & PAYLOAD_MASK))
-@inline tag(o::Operand) = UInt8(o.bits >> TAG_SHIFT)
-@inline payload(o::Operand) = Int32(o.bits & PAYLOAD_MASK)
+# (unchecked: a payload is an id or a pool index, which fits in 32 bits)
+@inline tag(o::Operand) = (o.bits >> TAG_SHIFT) % UInt8
+@inline payload(o::Operand) = (o.bits & PAYLOAD_MASK) % Int32
 
 isvalue(o::Operand) = tag(o) == TAG_VALUE
 isliteral(o::Operand) = tag(o) == TAG_LITERAL

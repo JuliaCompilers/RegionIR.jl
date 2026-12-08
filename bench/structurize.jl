@@ -131,8 +131,8 @@ function new_count((ir, st, slots, args))
                    New.arguments(ir, only(New.edges(ir, op)))
             for o in vals
                 exit_values += 1
-                New.isabsent(o) && (absent += 1)
-                New.isliteral(o) && New.literal(ir, o) isa Integer && (discrim += 1)
+                o isa New.Absent && (absent += 1)
+                o isa New.Literal && o.value isa Integer && (discrim += 1)
             end
         end
         if k == New.K_LOOP
@@ -140,16 +140,16 @@ function new_count((ir, st, slots, args))
             prev = New.prev_op(ir, op)
             if prev !== nothing && New.kind(ir, prev) == New.K_BLOCK
                 rs = New.results(ir, prev)
-                forwarded += count(o -> New.isvalue(o) && New.value(o) in rs &&
-                                        !(New.value(o) in argset), New.operands(ir, op))
+                forwarded += count(o -> o isa New.Value && o in rs &&
+                                        !(o in argset), New.operands(ir, op))
             end
         end
         New.isterminator(k) && return
         ops += 1
         if k == New.K_JL_CALL && New.callee(ir, op) == Some(getfield)
             x = New.operands(ir, op)[2]
-            if New.isvalue(x)
-                d = New.def(ir, New.value(x))
+            if x isa New.Value
+                d = New.def(ir, x)
                 d isa New.ResultOf && New.ownsregions(New.kind(ir, d.op)) && (extracts += 1)
             end
         end
@@ -179,16 +179,16 @@ function single_count(ir)
                    New.arguments(ir, only(New.edges(ir, op)))
             for o in vals
                 exit_values += 1
-                New.isabsent(o) && (absent += 1)
-                New.isliteral(o) && New.literal(ir, o) isa Integer && (discrim += 1)
+                o isa New.Absent && (absent += 1)
+                o isa New.Literal && o.value isa Integer && (discrim += 1)
             end
         end
         New.isterminator(k) && return
         ops += 1
         if k == New.K_JL_CALL && New.callee(ir, op) == Some(getfield)
             x = New.operands(ir, op)[2]
-            if New.isvalue(x)
-                d = New.def(ir, New.value(x))
+            if x isa New.Value
+                d = New.def(ir, x)
                 d isa New.ResultOf && New.ownsregions(New.kind(ir, d.op)) && (extracts += 1)
             end
         end

@@ -22,10 +22,10 @@ calls(ir, op, f::Symbol) = kind(ir, op) == K_JL_CALL &&
 function call_with(ir, f::Symbol, x)
     only(op for op in acc_ops(ir, K_JL_CALL)
          if calls(ir, op, f) &&
-            any(o -> RegionIR.isliteral(o) && RegionIR.literal(ir, o) === x,
+            any(o -> o isa Literal && o.value === x,
                 operands(ir, op)[2:end]))
 end
-arg_of(ir, op, i) = RegionIR.value(operands(ir, op)[i + 1])
+arg_of(ir, op, i) = operands(ir, op)[i + 1]
 
 # Every transfer into a target of `ts` carries as many values as the target has slots.
 rows_fit(ir, ts) = all(tr -> !(tr.target in ts) || length(tr.inputs) == length(signature(ir, tr.target)),
@@ -61,16 +61,16 @@ function RegionIR.layer_problems(::TileLayer, ir::IR)
     for op in acc_ops(ir)
         if kind(ir, op) == K_SCF_FOR
             iv = first(arguments(ir, only(regions(ir, op))))
-            Ts = Any[RegionIR.type(ir, iv); [RegionIR.isvalue(o) ? RegionIR.type(ir, RegionIR.value(o)) : nothing
+            Ts = Any[RegionIR.type(ir, iv); [o isa Value ? RegionIR.type(ir, o) : nothing
                                             for o in operands(ir, op)[1:3]]]
             all(T -> T == Tile{Int32, Tuple{}}, Ts) ||
                 push!(out, op => "a counted loop of $(Ts): not 0-d Int32 tiles")
         elseif kind(ir, op) == K_JL_CALL && RegionIR.callee(ir, op) == Some(AccTiles.addi)
-            shapes = [tile_shape(RegionIR.type(ir, RegionIR.value(o))) for o in operands(ir, op)[2:end]]
+            shapes = [tile_shape(RegionIR.type(ir, o)) for o in operands(ir, op)[2:end]]
             allequal(shapes) && shapes[1] !== nothing ||
                 push!(out, op => "tile shapes $shapes do not agree")
         elseif kind(ir, op) == K_IF
-            c = unpack(ir, operands(ir, op)[1])
+            c = operands(ir, op)[1]
             c isa Literal && c.value isa Bool ||
                 c isa Value && RegionIR.type(ir, c) <: Union{Bool, Tile{Bool}} ||
                 push!(out, op => "a branch on $c, not a Bool or a Bool tile")
@@ -131,7 +131,7 @@ end
     d_after = arg_of(ir, add3, 1)
     j = findfirst(==(d_after), arguments(ir, aft))
     cond = terminator(ir, bef)
-    d_before = RegionIR.value(operands(ir, cond)[1 + j])
+    d_before = operands(ir, cond)[1 + j]
     i = findfirst(==(d_before), arguments(ir, bef))
     @test nuses(ir, results(ir, wh)[j]) == 0
     slots = [Slot(entry(bef), i), Slot(entry(aft), j), Slot(completion(wh), j)]
@@ -149,7 +149,7 @@ end
     mul = call_with(ir, :mul_int, 2)
     add1 = only(op for op in acc_ops(ir, K_JL_CALL)
                 if calls(ir, op, :add_int) &&
-                   unpack(ir, operands(ir, op)[3]) == Literal(1) &&
+                   operands(ir, op)[3] == Literal(1) &&
                    arg_of(ir, op, 1) == arg_of(ir, mul, 1))
     d = arg_of(ir, mul, 1)
     k = findfirst(==(d), arguments(ir, body))
@@ -176,7 +176,7 @@ end
             @test isempty(verify(ir; profile, throw = false))
             # nothing that adds 3 is left
             @test !any(op -> kind(ir, op) == K_JL_CALL &&
-                             any(o -> RegionIR.isliteral(o) && RegionIR.literal(ir, o) === 3,
+                             any(o -> o isa Literal && o.value === 3,
                                  operands(ir, op)), acc_ops(ir))
             @test runs_as(f, ir, inputs)
         end
@@ -258,7 +258,7 @@ end
         for i in 1:3
             o = operands(ir, fo)[i]
             t = RegionIR.insert!(ir, RegionIR.before(fo), K_JL_CALL,
-                                 GlobalRef(AccTiles, :totile), unpack(ir, o); types = (T0,))
+                                 GlobalRef(AccTiles, :totile), o; types = (T0,))
             setoperand!(ir, Use(fo, i), only(results(ir, t)))
         end
         # every scalar in the loop: its arguments, results and the additions
@@ -266,13 +266,13 @@ end
         foreach(v -> settype!(ir, v, T0), results(ir, fo))
         for op in collect(RegionIR.ops(ir, body))
             kind(ir, op) == K_JL_CALL || continue
-            a, b = (unpack(ir, o) for o in operands(ir, op)[2:end])
+            a, b = (o for o in operands(ir, op)[2:end])
             push!(adds, replace!(ir, op, K_JL_CALL, Literal(AccTiles.addi), a, b;
                                  types = (T0,)))
         end
         # the initial carry, a literal, becomes a tile too
         init = RegionIR.insert!(ir, RegionIR.before(fo), K_JL_CALL,
-                                GlobalRef(AccTiles, :totile), unpack(ir, operands(ir, fo)[4]);
+                                GlobalRef(AccTiles, :totile), operands(ir, fo)[4];
                                 types = (T0,))
         setoperand!(ir, Use(fo, 4), only(results(ir, init)))
     end

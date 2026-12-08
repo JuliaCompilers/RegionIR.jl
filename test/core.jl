@@ -124,12 +124,17 @@ end
     @test kind(ir, terminator(ir, body)) === k"core.unreachable"
     # operands in their public spelling
     init = operands(ir, lp)
-    @test all(isliteral, init)
-    @test unpack(ir, init[1]) == Literal(0)
-    @test literal(ir, init[2]) === 0
-    @test_throws ArgumentError value(init[1])
+    @test all(Base.Fix2(isa, Literal), init)
+    @test init[1] == Literal(0)
+    @test init[2].value === 0
     ret = terminator(ir, ROOT)
-    @test unpack(ir, only(operands(ir, ret))) == only(results(ir, lp))
+    @test only(operands(ir, ret)) == only(results(ir, lp))
+    @test RegionIR.operand(ir, Use(ret, 1)) == only(results(ir, lp))
+    # one closed union, inferred; what is read can be handed back to an edit
+    @test eltype(init) == Union{Value, Literal, GlobalRef, Absent, Token}
+    @test (@inferred Union{Value, Literal, GlobalRef, Absent, Token} init[2]) == Literal(0)
+    @test operands(ir, RegionIR.insert!(ir, RegionIR.before(lp), K_TEST_ADD, init...;
+                                        types = (Int,))) == init
 
     # literals are interned by ===, never confused with values or each other
     ir = IR([Int])
@@ -141,13 +146,13 @@ end
     return!(b, u)
     @test isempty(problems(ir))
     a1, a2 = operands(ir, def(ir, s).op)
-    @test literal(ir, a1) === 1 && literal(ir, a2) === 1.0
+    @test a1.value === 1 && a2.value === 1.0
     q1, q2 = operands(ir, def(ir, t).op)
-    @test isliteral(q1) && literal(ir, q1) === Core.SSAValue(1)
-    @test isliteral(q2) && literal(ir, q2) === GlobalRef(Base, :sin)
+    @test q1 isa Literal && q1.value === Core.SSAValue(1)
+    @test q2 isa Literal && q2.value === GlobalRef(Base, :sin)
     g, ab = operands(ir, def(ir, u).op)
-    @test isbinding(g) && globalref(ir, g) === GlobalRef(Base, :sin)
-    @test isabsent(ab)
+    @test g isa GlobalRef && g === GlobalRef(Base, :sin)
+    @test ab isa Absent
     # a stray SSAValue is not silently taken as a literal
     @test_throws ArgumentError add!(b, K_TEST_ADD, Core.SSAValue(1), x; types = (Int,))
     @test_throws ArgumentError add!(b, K_TEST_ADD, 1, x; types = (Int,))
@@ -217,8 +222,8 @@ end
     b = Builder(ir)
     e = add!(b, K_TEST_EFFECT, x)
     r = add!(b, K_TEST_REF, Token(e))
-    @test istoken(only(operands(ir, r)))
-    @test unpack(ir, only(operands(ir, r))) == Token(e)
+    @test only(operands(ir, r)) isa Token
+    @test only(operands(ir, r)) == Token(e)
     return!(b, x)
     @test isempty(problems(ir))
     @test_throws ArgumentError add!(b, K_TEST_REF, x)

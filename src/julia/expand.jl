@@ -33,8 +33,8 @@ function for_problems(ir::IR, op::Op)
     counted_type(T) ||
         push!(problems, "the induction variable's type $T is not a fixed-width integer")
     for (name, o) in zip((:lower, :upper, :step), operands(ir, op))
-        isabsent(o) && continue
-        S = operand_type(ir, unpack(ir, o))
+        o isa Absent && continue
+        S = operand_type(ir, o)
         S isa Type && T isa Type && S !== Any && T !== Any && S != T &&
             push!(problems, "`$name` has type $S, the induction variable $T")
     end
@@ -65,7 +65,7 @@ end
 function token_targets(ir::IR)
     named = Set{Op}()
     walk(ir) do op
-        for o in all_operands(ir, op)
+        for o in all_words(ir, op)
             istoken(o) && push!(named, token(o))
         end
     end
@@ -109,7 +109,7 @@ function expand_while!(ir::IR, wh::Op, subst::Dict{Value, Operand})
     b = Builder(ir, before(wh); loc)
     args = collect(arguments(ir, test_r))
     nres = length(results(ir, wh))
-    lp = add!(b, K_LOOP, operands(ir, wh)...; types = Any[type(ir, v) for v in results(ir, wh)],
+    lp = add!(b, K_LOOP, words(ir, wh)...; types = Any[type(ir, v) for v in results(ir, wh)],
               regions = 1, region_args = (Any[type(ir, v) for v in args],))
     swap_bindings!(ir, completion(wh), 1:nres, completion(lp), 1:nres)
     body = only(regions(ir, lp))
@@ -118,8 +118,8 @@ function expand_while!(ir::IR, wh::Op, subst::Dict{Value, Operand})
     move_body!(ir, test_r, bb)
     cond = terminator(ir, test_r)
     cloc = ir.op_loc[cond.id]
-    payload = collect(operands(ir, cond))[2:end]
-    iff = add!(bb, K_IF, operands(ir, cond)[1]; regions = 2, loc = cloc)
+    payload = collect(words(ir, cond))[2:end]
+    iff = add!(bb, K_IF, words(ir, cond)[1]; regions = 2, loc = cloc)
     then_r, else_r = regions(ir, iff)
     add!(Builder(ir, at_end(then_r)), K_YIELD; loc = cloc)
     add!(Builder(ir, at_end(else_r)), K_BREAK; edges = ((completion(lp), payload),), loc = cloc)
@@ -137,14 +137,14 @@ function expand_while!(ir::IR, wh::Op, subst::Dict{Value, Operand})
     end
     move_body!(ir, after, bb)
     y = terminator(ir, after)
-    add!(bb, K_CONTINUE; edges = ((entry(body), collect(operands(ir, y))),),
+    add!(bb, K_CONTINUE; edges = ((entry(body), collect(words(ir, y))),),
          loc = ir.op_loc[y.id])
     discard!(ir, wh)
 end
 
 function expand_for!(ir::IR, fo::Op)
-    lower, upper, step = operands(ir, fo)[1:3]
-    init = collect(operands(ir, fo))[4:end]
+    lower, upper, step = words(ir, fo)[1:3]
+    init = collect(words(ir, fo))[4:end]
     body = only(regions(ir, fo))
     args = collect(arguments(ir, body))
     iv = first(args)
@@ -154,7 +154,7 @@ function expand_for!(ir::IR, fo::Op)
     loc = ir.op_loc[fo.id]
     b = Builder(ir, before(fo); loc)
     y = terminator(ir, body)
-    next = collect(operands(ir, y))
+    next = collect(words(ir, y))
     yloc = ir.op_loc[y.id]
 
     # the loop over the body, from `b`; `test!` adds the exit test at a builder

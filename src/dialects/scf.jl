@@ -77,18 +77,18 @@ function check_scf_for(ir::IR, op::Op)
     isempty(args) && return ["its body has no induction variable"]
     append!(problems, region_ends(ir, body, K_YIELD, "its body"))
     for (name, o) in zip((:lower, :upper, :step), operands(ir, op))
-        isabsent(o) && push!(problems, "`$name` is absent")
+        o isa Absent && push!(problems, "`$name` is absent")
     end
     st = operands(ir, op)[3]
-    if isliteral(st)
-        s = literal(ir, st)
+    if st isa Literal
+        s = st.value
         s isa Integer && s <= 0 && push!(problems, "the step $s is not positive")
     end
     # constant bounds the range cannot have: an inclusive end off the step grid, an
     # exclusive range whose last increment wraps
     lits = operands(ir, op)[1:3]
-    if all(isliteral, lits)
-        lo, up, s = (literal(ir, o) for o in lits)
+    if all(o -> o isa Literal, lits)
+        lo, up, s = (o.value for o in lits)
         if lo isa Base.BitInteger && typeof(up) == typeof(s) == typeof(lo) && s > 0
             lo, up, s, top = big(lo), big(up), big(s), big(typemax(typeof(lo)))
             if attributes(ir, op).inclusive

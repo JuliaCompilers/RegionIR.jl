@@ -2,14 +2,13 @@ module RegionIR
 
 # Nothing is exported: names such as `kind`, `type` and `entry` are too generic to put in
 # a user's namespace. The public API is declared below.
-public IR, Op, Value, Region, Use, Edge, Target, Slot, Kind, Operand,
+public IR, Op, Value, Region, Use, Edge, Target, Slot, Kind,
        Literal, Absent, Token, OpMap, ValueMap,
        entry, completion, function_exit, isentry, iscompletion, isexit,
        entry_region, completed_op,
-       kind, operands, all_operands, operand, results, attributes, regions, owner,
+       kind, operands, operand, results, attributes, regions, owner,
        parent_region, arguments, ops, terminator, def, ResultOf, ArgumentOf, type, flags,
-       location, literal, globalref, token, unpack, isvalue, isliteral, isbinding,
-       isabsent, istoken, value, encloses, walk, isalive, defining_op, next_op, prev_op, first_op, last_op,
+       location, encloses, walk, isalive, defining_op, next_op, prev_op, first_op, last_op,
        edges, target, signature, binding, incoming, transfers, Transfer, entry_successors,
        region_successors, entry_operands, produced, reentry_regions, transfer_inputs,
        left_trys,

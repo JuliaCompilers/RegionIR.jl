@@ -65,8 +65,9 @@ terminator shows. Generic passes and the verifier use only this.
 - `produced(ir, op, target) -> Vector{Int}`: the slots of `target` that `op` produces
   itself rather than receiving them by forwarding (a counted loop's induction variable).
 - `reentry(ir, op) -> Vector{Region}`: the regions a `continue` may re-enter.
-- `grow_entry(ir, op, target, operand)`: `op`'s own operands after adding one forwarded
-  to `target` (after the others), for [`add_input!`](@ref). An owner without it cannot
+- `grow_entry(ir, op, target, operand)`: `op`'s own operands after adding `operand`,
+  forwarded to `target` (after the others), for [`add_input!`](@ref); operands as
+  [`operands`](@ref) gives them. An owner without it cannot
   have the signatures of its entry successors grown generically; its dialect supplies
   the edit instead. (Removing a slot removes the operand that feeds it.)
 """

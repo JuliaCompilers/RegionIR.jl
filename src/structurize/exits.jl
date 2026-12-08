@@ -181,7 +181,7 @@ function lift_exits!(ir::IR, cfg::Op)
             foreach(op -> discard!(ir, op), collect_after(ir, cfg))
             b = Builder(ir, at_end(ir.op_parent[cfg.id]); loc)
         end
-        init = Operand[o for o in operands(ir, cfg)]
+        init = Operand[o for o in words(ir, cfg)]
         if L.header[1]
             L.stats.init_slots += length(init)
             L.stats.absent += count(isabsent, init)
@@ -357,7 +357,7 @@ function terminator!(L::Lift, x::Int, b::Builder)
     elseif k == K_CONDBR
         nest = nested_edge(L, x)
         loc, flags = ir.op_loc[t.id], ir.op_flags[t.id]
-        iff = emit!(b, K_IF, Any[operands(ir, t)[1]]; regions = 2, loc, flags)
+        iff = emit!(b, K_IF, Any[words(ir, t)[1]]; regions = 2, loc, flags)
         L.stats.ifs += 1
         then_r, else_r = regions(ir, iff)
         arm, empty_arm = nest == 1 ? (then_r, else_r) : (else_r, then_r)
@@ -366,7 +366,7 @@ function terminator!(L::Lift, x::Int, b::Builder)
         return branch_step(x, 3 - nest, b)
     elseif k == K_YIELD
         # the `cfg` completes
-        args = collect(operands(ir, t))
+        args = collect(words(ir, t))
         transfer!(L, b, completion(L.wrap), args, ir.op_loc[t.id], ir.op_flags[t.id];
                   owner = L.wrap)
     else
@@ -396,7 +396,7 @@ ismerge(L::Lift, y::Int) = L.nforward[y] >= 2
 function branch!(L::Lift, x::Int, k::Int, b::Builder)
     ir, a = L.ir, L.a
     e, y = a.edges[x][k], a.succs[x][k]
-    args = collect(arguments(ir, e))
+    args = collect(edge_words(ir, e))
     t = e.op
     loc, flags = ir.op_loc[t.id], ir.op_flags[t.id]
     if isretreating(a, x, y)

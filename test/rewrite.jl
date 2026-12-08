@@ -93,7 +93,7 @@ const RW_ORDER = RegionIR.register_kind!(:rwtest, :order;
     a = only(op for op in (out = Op[]; walk(op -> push!(out, op), ir); out)
              if kind(ir, op) == K_JL_CALL &&
                 something(RegionIR.callee(ir, op), nothing) === Base.mul_int &&
-                RegionIR.unpack(ir, RegionIR.operands(ir, op)[3]) == RegionIR.Literal(1))
+                RegionIR.operands(ir, op)[3] == RegionIR.Literal(1))
     RegionIR.insert!(ir, RegionIR.after(a), RW_ORDER, RegionIR.Token(a))
     @test rewrite!(ir, RW_RULES[1:1]; result_type = RW_TYPE) == 0
     RegionIR.replace_uses!(ir, only(RegionIR.results(ir, a)) => RegionIR.Literal(0))
@@ -124,7 +124,7 @@ const RW_ORDER = RegionIR.register_kind!(:rwtest, :order;
     kinds = RewriteRule[@rewrite RegionIR.K_TEST_MUL(~x, $(1)) => ~x]
     @test rewrite!(ir, kinds; result_type = RW_TYPE) == 1
     add = RegionIR.def(ir, a).op
-    @test [RegionIR.unpack(ir, o) for o in RegionIR.operands(ir, add)] == [x, x]
+    @test [o for o in RegionIR.operands(ir, add)] == [x, x]
     @test !RegionIR.isalive(ir, m)
 
     # a Julia call rewritten to kinds, with a nested operation on the right

@@ -164,7 +164,7 @@ end
 # as a lift leaves them.
 function packed(ir)
     live = [RegionIR.Op(Int32(id)) for id in 1:RegionIR.nops(ir) if RegionIR.isalive(ir, RegionIR.Op(Int32(id)))]
-    return length(ir.operands) == sum(op -> length(RegionIR.all_operands(ir, op)), live) &&
+    return length(ir.operands) == sum(op -> length(RegionIR.all_words(ir, op)), live) &&
            length(ir.results) == sum(op -> length(RegionIR.results(ir, op)), live)
 end
 

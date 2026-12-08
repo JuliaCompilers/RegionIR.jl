@@ -219,7 +219,7 @@ Base.@nospecializeinfer function create!(
     loc = loc === nothing ? anchor_loc(ir, pos) : loc
     op = new_op!(ir, k, operands, edges, types, attributes, regions, loc, flags)
     try
-        check_alive(ir, check ? all_operands(ir, op) : Iterators.filter(isvalue, all_operands(ir, op)))
+        check_alive(ir, check ? all_words(ir, op) : Iterators.filter(isvalue, all_words(ir, op)))
     catch
         kill!(ir, op)
         rethrow()
@@ -471,7 +471,7 @@ end
 
 # Remove the operand words at positions `ps` of `op`, its own operands or edge arguments.
 function drop_words!(ir::IR, op::Op, ps)
-    words = collect(all_operands(ir, op))
+    words = collect(all_words(ir, op))
     gone = falses(length(words))
     gone[ps] .= true
     lens = edge_lens(ir, op)
@@ -517,7 +517,7 @@ mutable struct Staged
     nown::Int
 end
 staged!(st::Dict{Op, Staged}, ir::IR, op::Op) = get!(st, op) do
-    Staged(collect(all_operands(ir, op)), edge_lens(ir, op), ir.op_nown[op.id])
+    Staged(collect(all_words(ir, op)), edge_lens(ir, op), ir.op_nown[op.id])
 end
 
 """
@@ -553,7 +553,7 @@ function add_input!(ir::IR, t::Target, @nospecialize(T); value)
             grow = owner_interface(ir, src).grow_entry
             grow === nothing &&
                 edit_error("$(ir.op_kind[src.id]) $src enters $t itself and has no edit for its signature")
-            own = collect(Operand, grow(ir, src, t, x))
+            own = Operand[encode!(ir, y) for y in grow(ir, src, t, unpack(ir, x))]
             check_alive(ir, own)
             s = staged!(st, ir, src)
             s.words = [own; s.words[s.nown+1:end]]
@@ -755,7 +755,7 @@ Base.@nospecializeinfer function replace_op!(
     new = new_op!(ir, k, operands, edges, types, attributes, nreg, loc, flags)
     try
         # the replacement may not use what the edit erases
-        check_alive(ir, all_operands(ir, new), x -> x isa Op ? x in dead : x in gone)
+        check_alive(ir, all_words(ir, new), x -> x isa Op ? x in dead : x in gone)
     catch
         kill!(ir, new)
         rethrow()
@@ -821,7 +821,7 @@ function redirect!(ir::IR, e::Edge, t::Target, args)
     newargs = Operand[encode!(ir, x) for x in args]
     any(istoken, newargs) && edit_error("an edge argument cannot be a token")
     check_alive(ir, newargs)
-    old = all_operands(ir, op)
+    old = all_words(ir, op)
     slots = edge_slots(ir, e)
     words = sizehint!(Operand[], length(old) - length(slots) + length(newargs))
     append!(words, view(old, 1:first(slots)-1), newargs, view(old, last(slots)+1:length(old)))
@@ -978,7 +978,7 @@ end
 
 # Append operand `o` to the own operands of `op` (before the arguments of its edges).
 function push_operand!(ir::IR, op::Op, o::Operand)
-    words = collect(all_operands(ir, op))
+    words = collect(all_words(ir, op))
     insert!(words, ir.op_nown[op.id] + 1, o)
     set_words!(ir, op, words, edge_lens(ir, op))
 end

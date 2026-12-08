@@ -110,7 +110,7 @@ function visit_op!(L::Liveness, op::Op)
     o === nothing || mark_op!(L, o)
     k = ir.op_kind[op.id]
     ki = kindinfo(k)
-    own = operands(ir, op)
+    own = words(ir, op)
     if isterminator(k)
         # what it does not pass on
         n = ki.terminator == OWNER_DIRECTED ? ki.forwarded - 1 : length(own)
@@ -154,7 +154,7 @@ function visit_val!(L::Liveness, v::Value)
     end
     for tr in get(L.into, t, Transfer[])
         u = tr.inputs[d.k]
-        u === nothing || mark_operand!(L, operand(ir, u))
+        u === nothing || mark_operand!(L, word(ir, u))
     end
 end
 

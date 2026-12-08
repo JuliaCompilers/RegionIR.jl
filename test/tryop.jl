@@ -193,7 +193,7 @@ tryop_of(ir) = (out = RegionIR.Op[]; walk(op -> kind(ir, op) == K_TRY && push!(o
     t = only(tryop_of(ir))
     @test length(regions(ir, t)) == 1
     @test entry_successors(ir, t) == [entry(only(regions(ir, t)))]
-    @test RegionIR.unpack(ir, only(operands(ir, t))) == Literal(nothing)
+    @test only(operands(ir, t)) == Literal(nothing)
     ir = tryop_scope(false)
     @test isempty(operands(ir, only(tryop_of(ir))))
 end

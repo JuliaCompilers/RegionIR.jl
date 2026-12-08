@@ -57,7 +57,7 @@ function forwarded(ir, args)
         prev = RegionIR.prev_op(ir, lp)
         (prev === nothing || kind(ir, prev) != K_BLOCK) && continue
         rs = results(ir, prev)
-        n += count(o -> isvalue(o) && unpack(ir, o) in rs && !(unpack(ir, o) in args),
+        n += count(o -> o isa Value && o in rs && !(o in args),
                    operands(ir, lp))
     end
     return n
@@ -577,7 +577,7 @@ end
         ir = fresh()
         brk = first(filter(op -> length(RegionIR.arguments(ir, only(edges(ir, op)))) > 0,
                            st_ops(ir, K_BREAK)))
-        words = collect(RegionIR.all_operands(ir, brk))
+        words = collect(RegionIR.all_words(ir, brk))
         RegionIR.set_words!(ir, brk, words[1:end-1], [length(words) - 1])
         @test has(ir, "carries")
         # a value of the loop's body used after the loop

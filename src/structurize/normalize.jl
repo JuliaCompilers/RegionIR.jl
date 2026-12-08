@@ -211,7 +211,7 @@ function reduce_loop!(ir::IR, g0::BlockGraph, body::Set{Int}, latch::Region,
         reach[t0] = seen
     end
     into = [(src, e) for src in 1:length(g.blocks) for (e, s) in zip(g.edges[src], g.succs[src]) if s == lb]
-    newargs = [Any[unpack(ir, o) for o in arguments(ir, e)] for (_, e) in into]
+    newargs = [Any[arguments(ir, e)...] for (_, e) in into]
     newarg = Dict{Value, Value}()
     for v in escaping
         newarg[v] = add_slot!(ir, entry(latch), type(ir, v))
@@ -392,8 +392,8 @@ function drop_absent_args!(ir::IR, cfg::Op)
         args = arguments(ir, r)
         isempty(args) && continue
         into = Edge[e for p in unique(g.preds[b]) for e in edges_between(g, p, b)]
-        inputs = [arguments(ir, e) for e in into]
-        b == 1 && push!(inputs, operands(ir, cfg))
+        inputs = [edge_words(ir, e) for e in into]
+        b == 1 && push!(inputs, words(ir, cfg))
         for k in eachindex(args)
             args[k] in used || any(xs -> !isabsent(xs[k]), inputs) || push!(dead, Slot(entry(r), k))
         end

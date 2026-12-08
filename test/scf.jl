@@ -465,7 +465,7 @@ end
     # a carry continued with a given value, removed again by an index of another
     # integer type
     a2, r2 = add_carry!(ir, fo, Int; init = Literal(1), next = first(arguments(ir, body)))
-    @test operands(ir, terminator(ir, body))[3] == RegionIR.Operand(first(arguments(ir, body)))
+    @test operands(ir, terminator(ir, body))[3] == first(arguments(ir, body))
     remove_carry!(ir, fo, Int32(3))
     @test length(results(ir, fo)) == 2 && isempty(check_useindex(ir))
     @test run_expanded(ir) == (5, 12)

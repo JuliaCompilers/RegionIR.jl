@@ -16,9 +16,9 @@
 # Times are the minimum of five runs, after a warm-up.
 
 using RegionIR
-using RegionIR: IR, Op, Value, Literal, Builder, value!, return!, walk, all_operands,
-                isvalue, results, operands, kind, uses, nuses, replace_uses!, erase!,
-                replace!, unpack, useindex!, K_TEST_ADD,
+using RegionIR: IR, Op, Value, Literal, Builder, value!, return!, walk,
+                results, operands, kind, uses, nuses, replace_uses!, erase!,
+                replace!, useindex!, K_TEST_ADD,
                 K_TEST_MUL, K_JL_CALL, ROOT
 
 const CC = Base.Compiler
@@ -74,8 +74,8 @@ end
 function read_walk(ir::IR)
     n = 0
     walk(ir) do op
-        for o in all_operands(ir, op)
-            isvalue(o) && (n += 1)
+        for o in RegionIR.all_words(ir, op)
+            RegionIR.isvalue(o) && (n += 1)
         end
     end
     return n
@@ -103,12 +103,12 @@ function fold_zeros!(ir::IR)
         op = pop!(work)
         RegionIR.isalive(ir, op) && kind(ir, op) == K_TEST_ADD || continue
         a, z = operands(ir, op)
-        RegionIR.isliteral(z) && RegionIR.literal(ir, z) === 0 || continue
+        z isa Literal && z.value === 0 || continue
         res = only(results(ir, op))
         for u in uses(ir, res)
             push!(work, u.op)
         end
-        replace_uses!(ir, res => unpack(ir, a))
+        replace_uses!(ir, res => a)
         erase!(ir, op)
         n += 1
     end
@@ -121,7 +121,7 @@ function rebuild_calls!(ir::IR)
     calls = Op[]
     walk(op -> kind(ir, op) == K_JL_CALL && push!(calls, op), ir)
     for op in calls
-        replace!(ir, op, K_JL_CALL, (unpack(ir, o) for o in operands(ir, op))...)
+        replace!(ir, op, K_JL_CALL, (o for o in operands(ir, op))...)
     end
     return length(calls)
 end

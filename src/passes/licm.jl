@@ -65,7 +65,7 @@ function invariant(ir::IR, op::Op, lp::Op)
     ir.op_regions[op.id] == 0 || return false
     s = effect_summary(ir, op)
     s.speculatable && s.repeatable || return false
-    for o in all_operands(ir, op)
+    for o in all_words(ir, op)
         if isvalue(o)
             d = def(ir, value(o))
             r = d isa ResultOf ? ir.op_parent[d.op.id] : d.region

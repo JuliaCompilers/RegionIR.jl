@@ -165,7 +165,7 @@ function region!(S::SingleLift, entry::Int, blocks::Set{Int}, b::Builder,
             current = advance!(S, current, next, blocks, b, loop)
         elseif k == K_YIELD
             # the `cfg` completes
-            add!(b, K_BREAK; edges = ((completion(S.wrap), collect(operands(ir, t))),),
+            add!(b, K_BREAK; edges = ((completion(S.wrap), collect(words(ir, t))),),
                  loc = ir.op_loc[t.id])
             return last
         else
@@ -185,14 +185,14 @@ function advance!(S::SingleLift, src::Int, dst::Int, blocks::Set{Int}, b::Builde
     # an exit of a protected body completes its try
     if !isempty(S.trys) && (f = S.trys[end]; dst == f.cont && src in f.body)
         e = first(edges_between(g, src, dst))
-        args = collect(arguments(ir, e))
+        args = collect(edge_words(ir, e))
         transfer_to!(S, b, f.op, args, ir.op_loc[e.op.id], ir.op_flags[e.op.id])
         return nothing
     end
     if loop !== nothing
         if dst == loop.header
             e = only(edges_between(g, src, dst))
-            args = collect(arguments(ir, e))
+            args = collect(edge_words(ir, e))
             add!(b, K_CONTINUE; edges = ((entry(only(regions(ir, loop.op))), args),),
                  loc = ir.op_loc[e.op.id], flags = ir.op_flags[e.op.id])
             count_args!(S, args)
@@ -222,12 +222,12 @@ function bind_one_pred!(S::SingleLift, x::Int, b::Builder)
     (isempty(args) || x in S.bound) && return
     if x == 1
         isempty(g.preds[x]) || return
-        init = collect(operands(ir, owner(ir, r)))
+        init = collect(words(ir, owner(ir, r)))
         loc = b.loc
     else
         length(g.preds[x]) == 1 || return
         edge = only(edges_between(g, only(g.preds[x]), x))
-        init = collect(arguments(ir, edge))
+        init = collect(edge_words(ir, edge))
         loc = ir.op_loc[edge.op.id]
     end
     bind_inputs!(ir, S.subst, S.stats, r, args, init, loc, b)
@@ -249,11 +249,11 @@ function emit_loop!(S::SingleLift, h::Int, b::Builder)
     # its entry
     outside = [p for p in g.preds[h] if !(p in body_blocks)]
     if h == 1 && isempty(outside)
-        init = collect(operands(ir, owner(ir, g.blocks[h])))
+        init = collect(words(ir, owner(ir, g.blocks[h])))
     else
         length(outside) == 1 ||
             error("internal error: the loop at $(g.blocks[h]) has $(length(outside)) entry edges")
-        init = collect(arguments(ir, only(edges_between(g, only(outside), h))))
+        init = collect(edge_words(ir, only(edges_between(g, only(outside), h))))
     end
     S.stats.init_slots += length(init)
     S.stats.absent += count(isabsent, init)
@@ -268,7 +268,7 @@ function emit_loop!(S::SingleLift, h::Int, b::Builder)
             note(word(ir, op, i))
         end
     end
-    isempty(exits) || foreach(note, arguments(ir, only(exits)))
+    isempty(exits) || foreach(note, edge_words(ir, only(exits)))
     # what an enclosing loop breaks with is used after this one, too
     for f in S.frames, v in f.escapes
         haskey(defs, v) && !(v in escapes) && push!(escapes, v)
@@ -295,7 +295,7 @@ function emit_loop!(S::SingleLift, h::Int, b::Builder)
         if !isempty(exits)
             e = only(exits)
             for p in edge_slots(ir, e)
-                o = all_operands(ir, e.op)[p]
+                o = all_words(ir, e.op)[p]
                 isvalue(o) && haskey(res, value(o)) &&
                     write_word!(ir, Use(e.op, p), Operand(res[value(o)]))
             end
@@ -334,7 +334,7 @@ function emit_branch!(S::SingleLift, x::Int, blocks::Set{Int},
     loc, flags = ir.op_loc[t.id], ir.op_flags[t.id]
     # (its results come after its arms: the continuation's arguments, or those the arms
     # give a value)
-    iff = add!(b, K_IF, operands(ir, t)[1]; regions = 2, loc, flags)
+    iff = add!(b, K_IF, words(ir, t)[1]; regions = 2, loc, flags)
     S.stats.ifs += 1
     then_r, else_r = regions(ir, iff)
     arm!(S, then_r, s1, e1, x, then_b, sub, loop)
@@ -349,7 +349,7 @@ function emit_branch!(S::SingleLift, x::Int, blocks::Set{Int},
         # no arm gives a value being absent
         ys = [terminator(ir, r) for r in (then_r, else_r)
               if ir.op_kind[terminator(ir, r).id] == K_YIELD]
-        live = [any(y -> !isabsent(operands(ir, y)[k]), ys) for k in eachindex(types)]
+        live = [any(y -> !isabsent(words(ir, y)[k]), ys) for k in eachindex(types)]
         all(live) || foreach(y -> drop_words!(ir, y, findall(!, live)), ys)
         foreach(k -> add_slot!(ir, completion(iff), types[k]), findall(live))
         res = results(ir, iff)
@@ -371,7 +371,7 @@ function arm!(S::SingleLift, r::Region, dst::Int, e::Edge, x::Int, arm::Set{Int}
         # the edge itself: a loop boundary, or the continuation's values
         if loop !== nothing && (dst == loop.header || !(dst in loop.blocks))
             if dst == loop.header
-                args = collect(arguments(ir, e))
+                args = collect(edge_words(ir, e))
                 add!(b, K_CONTINUE; edges = ((entry(only(regions(ir, loop.op))), args),))
                 count_args!(S, args)
             else
@@ -380,7 +380,7 @@ function arm!(S::SingleLift, r::Region, dst::Int, e::Edge, x::Int, arm::Set{Int}
             end
             return
         end
-        vals = merge !== nothing && merge.block == dst ? collect(arguments(ir, e)) :
+        vals = merge !== nothing && merge.block == dst ? collect(edge_words(ir, e)) :
                merge !== nothing ? Any[Absent() for _ in merge.args] : Any[]
         add!(b, K_YIELD, vals...)
         count_args!(S, vals)
@@ -395,7 +395,7 @@ function arm!(S::SingleLift, r::Region, dst::Int, e::Edge, x::Int, arm::Set{Int}
     # the arm's block that branches to the continuation
     k = findfirst(y -> merge.block in g.succs[y], [last; sort!(collect(arm))])
     vals = k === nothing ? Any[Absent() for _ in merge.args] :
-        collect(arguments(ir, first(edges_between(g, [last; sort!(collect(arm))][k], merge.block))))
+        collect(edge_words(ir, first(edges_between(g, [last; sort!(collect(arm))][k], merge.block))))
     add!(b, K_YIELD, vals...)
     count_args!(S, vals)
 end
@@ -430,7 +430,7 @@ function emit_try!(S::SingleLift, x::Int, b::Builder)
     K = ti.cont
     kargs = K == 0 ? Value[] : collect(arguments(ir, g.blocks[K]))
     loc, flags = ir.op_loc[E.id], ir.op_flags[E.id]
-    op = add!(b, K_TRY, operands(ir, E)...; regions = ti.handler == 0 ? 1 : 2, loc, flags)
+    op = add!(b, K_TRY, words(ir, E)...; regions = ti.handler == 0 ? 1 : 2, loc, flags)
     S.stats.trys += 1
     adopt_handler!(ir.ext, ir, E, op)
     retoken!(ir, g.eh.handlers, E, op)
@@ -445,7 +445,7 @@ function emit_try!(S::SingleLift, x::Int, b::Builder)
         merge = K == 0 ? nothing : MergeInfo(K, kargs)
         last = region!(S, ti.handler, ti.H, hb, merge, nothing)
         if terminator(ir, rs[2]) === nothing && K != 0 && K in g.succs[last]
-            args = collect(arguments(ir, first(edges_between(g, last, K))))
+            args = collect(edge_words(ir, first(edges_between(g, last, K))))
             add!(hb, K_YIELD, args...)
             count_args!(S, args)
         end

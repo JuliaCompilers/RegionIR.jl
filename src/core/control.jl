@@ -88,10 +88,16 @@ function edge_slots(ir::IR, e::Edge)
     return fwd:Int(ir.op_nown[e.op.id])
 end
 
-"""The arguments `e` carries."""
-function arguments(ir::IR, e::Edge)
+# The operand words that carry `e`'s arguments.
+function edge_words(ir::IR, e::Edge)
     s = edge_slots(ir, e)
     return ReadView(ir.operands, ir.op_opnd[e.op.id] + Int32(first(s) - 1), Int32(length(s)))
+end
+
+"""The arguments `e` carries, as [`operands`](@ref) gives them."""
+function arguments(ir::IR, e::Edge)
+    s = edge_slots(ir, e)
+    return OperandView(ir, ir.op_opnd[e.op.id] + Int32(first(s) - 1), Int32(length(s)))
 end
 
 
@@ -237,7 +243,7 @@ function push_entry_transfers!(out::Vector{Transfer}, ir::IR, op::Op, want::F,
     for t in unique!(entry_successors(ir, op))
         want(t) || continue
         idx = entry_operands(ir, op, t)
-        own = all(i -> 1 <= i <= ir.op_nown[op.id] && !istoken(operands(ir, op)[i]), idx)
+        own = all(i -> 1 <= i <= ir.op_nown[op.id] && !istoken(words(ir, op)[i]), idx)
         inputs = own ? forward(ir, op, t, op, idx) : nothing
         inputs === nothing ? malformed(strict, op, t) : push!(out, Transfer(op, t, inputs))
     end

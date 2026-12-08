@@ -55,7 +55,7 @@ function check_try(ir::IR, op::Op)
     end
     os = operands(ir, op)
     length(os) <= 1 || push!(problems, "a try has at most one scope operand, not $(length(os))")
-    any(isabsent, os) && push!(problems, "the scope operand is absent")
+    any(o -> o isa Absent, os) && push!(problems, "the scope operand is absent")
     return problems
 end
 
@@ -78,7 +78,7 @@ cell_content(@nospecialize(C)) = C isa DataType && C <: Cell && !isempty(C.param
 # nothing about them may be assumed: their default flags claim nothing.
 # (a kind check reads its operands' types, not the operations defining them: that the
 # cell operand is a `cell`'s result is the verifier's to check, with its uses)
-is_cell(ir::IR, o::Operand) = isvalue(o) && (C = type(ir, value(o)); C isa DataType && C <: Cell)
+is_cell(ir::IR, @nospecialize(o)) = o isa Value && (C = type(ir, o); C isa DataType && C <: Cell)
 
 function check_cell(ir::IR, op::Op)
     C = type(ir, only(results(ir, op)))
@@ -96,14 +96,14 @@ function check_cell_access(ir::IR, op::Op)
     problems = String[]
     is_cell(ir, os[1]) || return ["the first operand is not of a `Cell` type"]
     if ir.op_kind[op.id] == K_CELL_GET
-        T = cell_content(type(ir, value(os[1])))
+        T = cell_content(type(ir, os[1]))
         R = type(ir, only(results(ir, op)))
         R isa Type && T isa Type && R <: T ||
             push!(problems, "a cell_get of a `Cell{$T}` gives a `$R`")
     end
     if ir.op_kind[op.id] == K_CELL_SET
         length(os) <= 2 || push!(problems, "a cell_set stores at most one value")
-        length(os) == 2 && isabsent(os[2]) &&
+        length(os) == 2 && os[2] isa Absent &&
             push!(problems, "a cell_set stores an absent value; leave it out to unassign")
     end
     return problems
