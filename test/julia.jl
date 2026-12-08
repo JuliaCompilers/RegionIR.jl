@@ -177,7 +177,7 @@ const JL_TRUE = true
     @test known_constant(ir, Absent()) === nothing
     @test RegionIR.operand_type(ir, z) === Int
     @test RegionIR.operand_type(ir, x) === RegionIR.type(ir, x)
-    @test RegionIR.operand_type(ir, Literal(Int)) === Type{Int}
+    @test RegionIR.operand_type(ir, Literal(Int)) === Core.Typeof(Int)   # `Type{Int}` before 1.15
     @test RegionIR.operand_type(ir, Absent()) === Any
     @test RegionIR.defining_op(ir, x) === nothing
     @test RegionIR.defining_op(ir, only(results(ir, call))) == call
