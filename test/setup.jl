@@ -205,8 +205,10 @@ function roundtrip(::SingleBackend, ir::CC.IRCode; kwargs...)
         SINGLE_PROMOTED[:whiles] += st.whiles
         st.muxes == 0 ? :accepted : :muxed
     catch err
+        # (the lift may have changed `r` before it failed: the island is imported again)
         err isa RegionIR.LiftError && err.reason === :exceptions || rethrow()
-        RegionIR.lift!(r; profile = :single_exit, islands = :allow)
+        r = RegionIR.IR(ir)
+        RegionIR.useindex!(r)
         err.reason
     end
     SINGLE_OUTCOMES[outcome] = get(SINGLE_OUTCOMES, outcome, 0) + 1

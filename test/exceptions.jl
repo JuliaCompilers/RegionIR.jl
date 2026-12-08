@@ -1189,6 +1189,23 @@ end
     @test stacks[RegionIR.entry_region(target(r, edges(r, outer)[2]))] == []
 end
 
+# A try whose protected body may throw (printing), with a pop of its exception in that body
+# (`body = true`) or in the block both its normal and its exceptional path reach.
+function eh_misplaced_pop(body::Bool)
+    pop = (Expr(:pop_exception, SSAValue(1)), Nothing)
+    ir = build_ir([
+        (stmts = [(Core.EnterNode(4), Any)], succs = [2, 4]),
+        (stmts = [(Expr(:call, GlobalRef(Base, :println)), Nothing),
+                  (body ? (pop,) : ())..., (Expr(:leave, SSAValue(1)), Any)], succs = [3]),
+        (stmts = [(GotoNode(5), Any)], succs = [5]),
+        (stmts = [(GotoNode(5), Any)], succs = [5]),
+        (stmts = [(body ? () : (pop,))..., (ReturnNode(7), Int)], succs = Int[]),
+    ], Any[Tuple{}, Bool])
+    entry_preds!(ir; handlers = [4])
+    ir.stmts.flag .= UInt32(0)
+    return ir
+end
+
 @testset "what the lift refuses" begin
     # a handler block also reached by ordinary control flow
     thr = (Expr(:call, Core.throw, ErrorException("a")), Union{})
@@ -1202,9 +1219,22 @@ end
     r = IR(ir)
     err = try lift!(r; profile = :single_exit); nothing catch e; e end
     @test err isa LiftError && err.reason === :exceptions
-    # unchanged, so it can stay a `cfg` island
-    @test lift!(r; profile = :single_exit, islands = :allow) === nothing
-    @test isempty(verify(r; profile = :single_exit, islands = :allow, throw = false))
+    @test_throws LiftError RegionIR.structurize(ir; profile = :single_exit)
+    # with islands allowed, it stays a `cfg` island, as imported
+    s = RegionIR.structurize(ir; profile = :single_exit, islands = :allow)
+    @test kind(s, first(RegionIR.ops(s, ROOT))) == RegionIR.K_CFG
+    @test sprint(show, s) == sprint(show, IR(ir))
+    # a pop in the protected body is refused once the lift has changed the IR: its use
+    # index is still right, and the island is the IR as imported
+    ir = eh_misplaced_pop(true)
+    r = IR(ir)
+    RegionIR.useindex!(r)
+    err = try lift!(r; profile = :single_exit); nothing catch e; e end
+    @test err isa LiftError && err.reason === :exceptions
+    @test sprint(show, r) != sprint(show, IR(ir))
+    @test r.useindex !== nothing && isempty(RegionIR.check_useindex(r))
+    s = RegionIR.structurize(ir; profile = :single_exit, islands = :allow)
+    @test sprint(show, s) == sprint(show, IR(ir))
     # unbalanced handlers: a block reached with and without one
     ir = build_ir([
         (stmts = [(GotoIfNot(Argument(2), 3), Any)], succs = [2, 3]),

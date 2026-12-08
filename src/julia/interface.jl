@@ -14,11 +14,13 @@ dispatch tests a discriminator: for `:exits` only such input gets one; `:single_
 also routes multi-entry continuations, multi-exit loops and the exits of each try
 through multiplexers. Exception handling becomes `try`s and cells (see
 src/structurize/exceptions.jl and src/julia/exceptions.jl). With `islands=:allow`,
-irreducible control flow, and exception handling the lift cannot structure, are kept as
-one `cfg` island (returning `nothing`); otherwise they are a [`LiftError`](@ref), and
-`ir` is left as it was. With `promote`, which only `:single_exit` takes, its loops then
-become `scf.while` and `scf.for` where that is proved to do the same
-([`promote_loops!`](@ref)).
+irreducible control flow, and exception handling under `:exits`, are kept as one `cfg`
+island (returning `nothing`); otherwise they are a [`LiftError`](@ref), and `ir` is left
+as it was. Exception handling the single-exit lift cannot structure is a `LiftError`
+too, found while lifting: `ir` is then partly lifted, and only good for diagnosis
+([`structurize`](@ref) imports again for its island). With `promote`, which only
+`:single_exit` takes, its loops then become `scf.while` and `scf.for` where that is
+proved to do the same ([`promote_loops!`](@ref)).
 """
 function lift!(ir::IR; profile::Symbol = :exits, islands::Symbol = :forbid,
                promote::Bool = profile === :single_exit)
@@ -37,35 +39,15 @@ function lift!(ir::IR; profile::Symbol = :exits, islands::Symbol = :forbid,
     check_terminators(ir, a; handlers = true)
     reducible = isreducible(a)
     !reducible && islands === :allow && return nothing
-    if eh !== nothing
-        if profile === :exits
-            islands === :allow && return nothing
-            throw(LiftError(ir, :exceptions, "exception handling is not lifted to :exits yet", eh))
-        end
-        # on a copy, so that a shape the lift cannot structure leaves `ir` as it was
-        # (and with `islands = :allow` one `cfg` island)
-        work = copy_ir(ir)
-        st = try
-            batch!(work) do
-                prepare_handlers!(work, cfg)
-                st = lift_single!(work, cfg)
-                check_pops(work)
-                promote && ((st.whiles, st.fors) = promote_loops!(work))
-                st
-            end
-        catch err
-            err isa LiftError && err.reason === :exceptions && islands === :allow || rethrow()
-            return nothing
-        end
-        compact!(work)
-        # (the copy has no use index: one the caller had is built again)
-        has_useindex(ir) && useindex!(work)
-        transplant!(ir, work)
-        return st
+    if eh !== nothing && profile === :exits
+        islands === :allow && return nothing
+        throw(LiftError(ir, :exceptions, "exception handling is not lifted to :exits yet", eh))
     end
     st = batch!(ir) do
         if profile === :single_exit
+            eh === nothing || prepare_handlers!(ir, cfg)
             st = lift_single!(ir, cfg)
+            eh === nothing || check_pops(ir)
             promote && ((st.whiles, st.fors) = promote_loops!(ir))
             return st
         end
@@ -105,7 +87,15 @@ function structurize(code::CC.IRCode; profile::Symbol = :exits, islands::Symbol 
                      promote::Bool = profile === :single_exit)
     check_profile_args(profile, islands, promote)
     ir = IR(code)
-    profile === :cfg || lift!(ir; profile, islands, promote)
+    if profile !== :cfg
+        try
+            lift!(ir; profile, islands, promote)
+        catch err
+            # the lift may have changed `ir` before it found what it cannot structure
+            islands === :allow && err isa LiftError && err.reason === :exceptions || rethrow()
+            ir = IR(code)
+        end
+    end
     verify(ir; profile, islands)
     return ir
 end

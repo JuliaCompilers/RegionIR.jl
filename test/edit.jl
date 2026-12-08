@@ -914,10 +914,6 @@ end
             error("abandoned")
         end
         @test ir.depth == 0 && unpack(ir, operands(ir, yop)[1]) == i
-        setoperand!(ir, Use(yop, 1), s.x)
-        # a copy keeps the switch, outside any batch
-        c = batch!(() -> RegionIR.copy_ir(ir), ir)
-        @test c.debug && c.depth == 0
     end
     # building is not editing: a builder never verifies, even with the switch on
     Base.ScopedValues.with(RegionIR.DEBUG => true) do
