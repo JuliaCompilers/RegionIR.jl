@@ -66,14 +66,13 @@ results (see the top of `src/structurize/ifelse.jl`). Nested guards, chains of g
 For consumers that print structured code in a language that leaves a nested statement
 early only by `goto` (apart from a loop's `break` and `continue`), such as C emitters: a
 `break` to a `block` or an `if` is a forward `goto` there. Others (Wasm, MLIR) should not
-run it: it nests code more deeply and gains them nothing. On a sweep of 2,062 Base
-functions (Julia 1.13) after [`extract_continuations!`](@ref), it removed 9,508 of the
-10,615 such `break`s, and the deepest nesting went from 30 to 36 regions.
+run it: it nests code more deeply and gains them nothing. On a sweep of 2,066 Base
+functions (Julia 1.13), it removed 9,597 of the 10,737 such `break`s, and the deepest
+nesting went from 30 to 36 regions.
 
 What remains needs a `goto` for a reason: a `break` out of a loop to a label outside it,
 or across another merge, which removing would need code to be duplicated for (and one
-in a guard whose other arm has code, which the lift does not make). Run it after
-[`extract_continuations!`](@ref), which decides which code follows a loop.
+in a guard whose other arm has code, which the lift does not make).
 
 Returns the number of `break`s replaced by `yield`s; 0 means `ir` is unchanged. For IR in
 the `:exits` profile, which it keeps; IR in `:single_exit` form has no `break` it could
@@ -108,6 +107,20 @@ function form_ifelse!(ir::IR)
         end
     end
     return F.converted
+end
+
+# The operations that a token operand names.
+function token_named(ir::IR)
+    named = Set{Op}()
+    for id in 1:nops(ir)
+        ir.op_kind[id] == NO_KIND && continue
+        base = ir.op_opnd[id]
+        for i in 1:ir.op_nopnd[id]
+            o = ir.operands[base + i]
+            istoken(o) && push!(named, token(o))
+        end
+    end
+    return named
 end
 
 mutable struct IfElse

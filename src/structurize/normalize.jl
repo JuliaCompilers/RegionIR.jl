@@ -236,6 +236,16 @@ function reduce_loop!(ir::IR, g0::BlockGraph, body::Set{Int}, latch::Region,
 end
 
 """
+    carriable(ext, ir, v::Value) -> Bool
+
+Asked, of the layer whose data `ir.ext` is, before a pass makes `v` reach some of its
+uses through a control transfer (as an edge argument, the uses reading the result or
+region argument it binds): whether those uses may read it that way. The core allows
+every value.
+"""
+carriable(@nospecialize(ext), ir::IR, v::Value) = true
+
+"""
     rematerialize!(ext, b::Builder, v::Value) -> Union{Value, Nothing}
 
 Asked, of the layer whose data `ir.ext` is, for a value `v` that may not reach a use
