@@ -74,11 +74,11 @@ end
 
 # A block argument with one input is replaced by it (by a lift) only where the input is a
 # value or plain data that claims no less than the argument: its lattice element is
-# below the argument's. A binding is read where it is used, and an expression Julia
-# evaluates in place of an argument (`boundscheck`, `static_parameter`) is evaluated
-# there too, so neither is.
+# below the argument's. What Julia evaluates where it is used (a binding, a binding
+# partition, an expression such as `boundscheck` or `static_parameter`) would then be
+# evaluated at every use of the argument instead of once on the edge, so it is not.
 function aliasable(info::JuliaInfo, ir::IR, arg::Value, input::Operand)
-    isvalue(input) || isliteral(input) && !(literal(ir, input) isa Expr) || return false
+    (isvalue(input) || isliteral(input)) && evaluated_once(ir, input) || return false
     input == Operand(arg) && return true
     return CC.:⊑(CC.fallback_lattice, operand_lattice(info, ir, input),
                  operand_lattice(info, ir, Operand(arg)))

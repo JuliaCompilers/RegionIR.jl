@@ -124,15 +124,10 @@ const K_CELL_SET = register_kind!(:core, :cell_set; operands = [:cell, Symbol("v
 const K_CELL_GET = register_kind!(:core, :cell_get; operands = [:cell], results = 1,
                                   check = check_cell_access)
 
-# (an `if` may go when its arms may: unless its condition might not be a `Bool`, on which
-# a Julia branch throws, and whose meaning another type system leaves open)
-bool_operand(ir::IR, o::Operand) =
-    isliteral(o) ? literal(ir, o) isa Bool : isvalue(o) && type(ir, value(o)) === Bool
-if_summary(ir::IR, op::Op) =
-    (; removable = bool_operand(ir, operands(ir, op)[1]), speculatable = false,
-     repeatable = false, memory = :none)
+# (an `if` never throws: that its condition is a truth value is the layer's rule, and the
+# Julia importer checks a condition that might not be a `Bool` before the branch)
 const K_IF = register_kind!(:core, :if; operands = [:cond], results = -1, regions = 2,
-                            owner = IF_OWNER, summary = if_summary)
+                            owner = IF_OWNER, summary = STRUCTURAL_REMOVABLE)
 const K_LOOP = register_kind!(:core, :loop; operands = [Symbol("init...")], results = -1,
                               regions = 1, owner = LOOP_OWNER, summary = STRUCTURAL)
 const K_BLOCK = register_kind!(:core, :block; results = -1, regions = 1,

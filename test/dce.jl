@@ -70,7 +70,8 @@ const DCE_TERM = RegionIR.register_kind!(:ext, :dce_term; results = 1, regions =
     @test removable(ir, exit_blk)           # its break completes it
     @test !removable(ir, lp)                # a loop may not terminate
     @test !removable(ir, RegionIR.terminator(ir, ROOT))
-    # an `if` on what may not be a `Bool` may throw
+    # an `if` never throws, whatever its condition: that it is a truth value is the
+    # layer's rule (Julia's: test/julia.jl)
     ir = IR([Any, Any])
     c = arguments(ir, ROOT)[2]
     b = Builder(ir)
@@ -79,12 +80,9 @@ const DCE_TERM = RegionIR.register_kind!(:ext, :dce_term; results = 1, regions =
         yield!(e)
     end
     return!(b, Literal(7))
-    ir.ext = fresh_info(Any[Tuple{}, Any])
     verify(ir)
-    @test !removable(ir, iff)
-    @test dce!(ir) == (; ops = 0, slots = 0)
-    @test_throws TypeError execute(CC.IRCode(ir), 1)
-    @test execute(CC.IRCode(ir), true) == 7
+    @test removable(ir, iff)
+    @test dce!(ir) == (; ops = 1, slots = 0)
 end
 
 @testset "what goes and what stays" begin

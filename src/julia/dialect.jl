@@ -113,6 +113,47 @@ const K_JL_PI = register_kind!(:julia, :pi; operands = [:value], results = 1,
 const K_JL_VALUE = register_kind!(:julia, :value; operands = [:value], results = 1,
                                   summary = value_summary)
 
+check_bool_summary(ir::IR, op::Op) =
+    (; removable = false, speculatable = false, repeatable = true,
+     memory = evaluated_once(ir, operands(ir, op)[1]) ? :none : :read)
+
+# `check_bool %c`: `c`, which must be a `Bool`; otherwise it throws the `TypeError` a
+# Julia branch on `c` throws. The importer puts it in front of a `GotoIfNot` whose
+# condition is not known to be a `Bool`, so that `core.if` and `core.condbr` never throw;
+# export folds it back into the branch (see export.jl). Checking a global, or anything
+# Julia evaluates in place, reads it.
+const K_JL_CHECK_BOOL = register_kind!(:julia, :check_bool; operands = [:value], results = 1,
+                                       summary = check_bool_summary)
+
+# Whether a branch on `cond` (an operand in its public form) cannot throw: a `Bool`
+# literal, quoted or not, or a value whose type is within `Bool` (`Union{}`: one that is
+# never computed). A global is read when the branch runs, which may throw whatever its
+# declared type.
+function is_bool_condition(ir::IR, @nospecialize(cond))
+    if cond isa Value
+        T = type(ir, cond)
+        return T isa Type && T <: Bool
+    end
+    cond isa Literal || return false
+    x = cond.value
+    return (x isa QuoteNode ? x.value : x) isa Bool
+end
+
+# The Julia layer's rule for what `core.if`, `core.condbr` and `scf.condition` assume of
+# their condition, since none of them throws (a `check_bool` before them does).
+function condition_problems(ir::IR, op::Op)
+    k = ir.op_kind[op.id]
+    if k == K_JL_CHECK_BOOL
+        T = type(ir, only(results(ir, op)))
+        T === Bool && return String[]
+        return ["a check of a branch condition gives a $T, not a Bool"]
+    end
+    c = unpack(ir, operands(ir, op)[1])
+    is_bool_condition(ir, c) && return String[]
+    what = c isa Value ? "a $(type(ir, c))" : repr(c)
+    return ["a branch on $what, not a Bool, may throw (`julia.check_bool` checks it first)"]
+end
+
 # Exception handling, in unstructured form until structured lifting replaces it.
 # `upsilon` writes the value (or nothing) that a `phic` in a handler reads; the `phic`
 # names its upsilons by token, since they need not dominate it.

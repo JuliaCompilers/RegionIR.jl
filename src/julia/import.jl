@@ -349,8 +349,11 @@ function import_block!(st::Importer, blk::Int, r::Region, rs, region_of, phis, l
     elseif stmt isa Core.GotoIfNot
         rt, at = target_args(blk + 1)
         rf, af = target_args(stmt.dest)
-        emit!(b, K_CONDBR, Any[import_operand(st, stmt.cond)];
-              edges = EdgeSpec[(entry(rt), at), (entry(rf), af)], flags)
+        cond = import_operand(st, stmt.cond)
+        if !is_bool_condition(ir, cond)
+            cond = only(results(ir, emit!(b, K_JL_CHECK_BOOL, Any[cond], Any[Bool])))
+        end
+        emit!(b, K_CONDBR, Any[cond]; edges = EdgeSpec[(entry(rt), at), (entry(rf), af)], flags)
     elseif stmt isa Core.ReturnNode
         if isdefined(stmt, :val)
             emit!(b, K_RETURN, Any[import_operand(st, stmt.val)];

@@ -8,7 +8,7 @@ using RegionIR: IR, Op, Value, Slot, Use, Literal, ROOT, walk, kind, operands, r
                 regions, arguments, terminator, entry, completion, signature, transfers,
                 incoming, erase!, setoperand!, replace_uses!, replace!,
                 settype!, verify, uses, nuses, unpack,
-                K_LOOP, K_SCF_FOR, K_SCF_WHILE, K_JL_CALL, K_BLOCK
+                K_LOOP, K_SCF_FOR, K_SCF_WHILE, K_JL_CALL, K_BLOCK, K_IF
 
 acc_ops(ir) = (out = Op[]; walk(op -> push!(out, op), ir); out)
 acc_ops(ir, k) = filter(op -> kind(ir, op) == k, acc_ops(ir))
@@ -69,12 +69,18 @@ function RegionIR.layer_problems(::TileLayer, ir::IR)
             shapes = [tile_shape(RegionIR.type(ir, RegionIR.value(o))) for o in operands(ir, op)[2:end]]
             allequal(shapes) && shapes[1] !== nothing ||
                 push!(out, op => "tile shapes $shapes do not agree")
+        elseif kind(ir, op) == K_IF
+            c = unpack(ir, operands(ir, op)[1])
+            c isa Literal && c.value isa Bool ||
+                c isa Value && RegionIR.type(ir, c) <: Union{Bool, Tile{Bool}} ||
+                push!(out, op => "a branch on $c, not a Bool or a Bool tile")
         end
     end
     return out
 end
 
 acc_kernel(n::Int32) = (s = Int32(0); for i in Int32(1):n; s += i; end; s)
+acc_branch(x::Int32, c::Bool) = c ? x : x + Int32(1)
 
 @testset "acceptance" begin
 
@@ -295,6 +301,25 @@ end
             foreach(v -> settype!(ir2, v, T0), arguments(ir2, only(regions(ir2, fo2))))
         end
     end)
+end
+
+@testset "a branch on a tile" begin
+    ir, _ = only(RegionIR.code_structured(acc_branch, (Int32, Bool); profile = :single_exit))
+    iff = only(acc_ops(ir, K_IF))
+    c = arguments(ir, ROOT)[3]
+    T0 = Tile{Bool, Tuple{}}
+    # under Julia's rules a branch condition is a `Bool`
+    @test any(contains("not a Bool"), problems_after(() -> settype!(ir, c, T0), ir))
+    # converted, the consumer's rule for conditions applies in their place
+    RegionIR.batch!(ir) do
+        RegionIR.setlayer!(ir, TileLayer())
+        settype!(ir, c, T0)
+    end
+    @test isempty(verify(ir; throw = false))
+    @test any(contains("not a Bool or a Bool tile"),
+              problems_after(() -> settype!(ir, c, Tile{Int32, Tuple{}}), ir))
+    settype!(ir, c, Tile{Bool, Tuple{16}})
+    @test isempty(verify(ir; throw = false))
 end
 
 end
