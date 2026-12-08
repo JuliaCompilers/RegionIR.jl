@@ -458,7 +458,7 @@ end
     ir, _ = only(code_structured(ie_diamond, Tuple{Int, Int}))
     RegionIR.uses(ir, first(RegionIR.arguments(ir, ROOT)))      # build the use index
     @test form_ifelse!(ir) == 3
-    @test RegionIR.has_useindex(ir)
+    @test ir.useindex !== nothing
     @test isempty(RegionIR.check_useindex(ir))
 end
 

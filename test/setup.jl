@@ -157,7 +157,7 @@ end
 # The use index of `r`, which was built before the lifts and passes ran, agrees with a
 # fresh scan.
 function check_kept_index(r)
-    RegionIR.has_useindex(r) || error("the use index was dropped")
+    (r.useindex !== nothing) || error("the use index was dropped")
     isempty(RegionIR.check_useindex(r)) || error("the use index differs from a scan")
 end
 # Whether the operand and result pools of `ir` hold only what its live operations use,

@@ -4,7 +4,7 @@ using RegionIR: IR, Op, Value, Region, Kind, Use, Edge, Slot, Literal, Absent, T
                 ROOT, NO_REGION, arguments, operands, results, regions, kind, attributes,
                 owner, ops, terminator, def, ResultOf, ArgumentOf, type, unpack, literal,
                 globalref, isvalue, isliteral, isbinding, isabsent, istoken, value,
-                edges, target, source, signature, binding, incoming, transfers, Transfer,
+                edges, target, signature, binding, incoming, transfers, Transfer,
                 entry, completion, function_exit, isentry, entry_successors, region_successors,
                 register_kind!, OperandRole, RegionOwner, EXPLICIT, OWNER_DIRECTED,
                 EDGE_BLOCK, EDGE_COMPLETION, @k_str,
@@ -234,7 +234,6 @@ end
     brk = terminator(ir, else_r)
     @test target(ir, only(edges(ir, cont))) == entry(body)
     @test target(ir, only(edges(ir, brk))) == completion(lp)
-    @test source(ir, only(edges(ir, brk))) == brk
     @test length(arguments(ir, only(edges(ir, cont)))) == 2
     @test [binding(ir, s) for s in signature(ir, entry(body))] == collect(arguments(ir, body))
     @test [binding(ir, s) for s in signature(ir, completion(lp))] == collect(results(ir, lp))

@@ -6,8 +6,8 @@
 
 using RegionIR: IR, Op, Value, Slot, Use, Literal, ROOT, walk, kind, operands, results,
                 regions, arguments, terminator, entry, completion, signature, transfers,
-                incoming, erase!, remove_input!, setoperand!, replace_uses!, replace!,
-                settype!, verify, uses, nuses, has_useindex, drop_useindex!, unpack,
+                incoming, erase!, setoperand!, replace_uses!, replace!,
+                settype!, verify, uses, nuses, unpack,
                 K_LOOP, K_SCF_FOR, K_SCF_WHILE, K_JL_CALL, K_BLOCK
 
 acc_ops(ir) = (out = Op[]; walk(op -> push!(out, op), ir); out)
@@ -90,7 +90,7 @@ acc_kernel(n::Int32) = (s = Int32(0); for i in Int32(1):n; s += i; end; s)
     k = findfirst(==(d), arguments(ir, body))
     n = length(arguments(ir, body))
     # neither part of the cycle can go first
-    @test_throws ArgumentError remove_input!(ir, Slot(entry(body), k))
+    @test_throws ArgumentError erase!(ir, RegionIR.Op[]; slots = [Slot(entry(body), k)])
     @test_throws ArgumentError erase!(ir, add3)
     erase!(ir, [add3]; slots = [Slot(entry(body), k)])
     @test length(arguments(ir, body)) == n - 1 && !RegionIR.isalive(ir, d)
@@ -193,7 +193,7 @@ end
         d = arg_of(ir, mul, 1)
         k = findfirst(==(d), arguments(ir, body))
         attempt(() -> erase!(ir, mul))                              # its result is used
-        attempt(() -> remove_input!(ir, Slot(entry(body), k)))      # the argument is used
+        attempt(() -> erase!(ir, RegionIR.Op[]; slots = [Slot(entry(body), k)]))      # the argument is used
         attempt(() -> setoperand!(ir, Use(mul, 3), Literal(4)))
         x = RegionIR.insert!(ir, RegionIR.before(mul), K_JL_CALL, GlobalRef(Base, :add_int),
                              d, Literal(7); types = (Int,))
@@ -208,7 +208,7 @@ end
     b, ob = sequence(true)
     @test oa == ob == [:refused, :refused, :done, :done, :done, :refused, :done, :done]
     @test acc_printed(a) == acc_printed(b)
-    @test has_useindex(b) && isempty(RegionIR.check_useindex(b))
+    @test b.useindex !== nothing && isempty(RegionIR.check_useindex(b))
 end
 
 # A phi whose inference result is narrower than its one input stays a block argument (a
@@ -281,7 +281,6 @@ end
     before = acc_printed(ir)
     @test_throws ArgumentError CC.IRCode(ir)
     @test_throws ArgumentError RegionIR.expand_loops!(ir)
-    @test_throws ArgumentError RegionIR.expand_loop!(ir, fo)
     @test acc_printed(ir) == before
     # the same retyping under Julia's layer does not verify: the loop's counter is not a
     # fixed-width integer there

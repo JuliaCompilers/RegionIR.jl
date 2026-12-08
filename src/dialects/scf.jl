@@ -155,7 +155,7 @@ const K_SCF_WHILE = register_kind!(:scf, :while; operands = [Symbol("init...")],
 # payload slot an operand of `scf.condition`, an argument of the after region and a
 # result. These make each as one edit (PLAN §3.6). The arguments of a while's before
 # region, which its operands and the after region's yield feed, are edited with
-# `add_input!` and `remove_input!`.
+# `add_input!` and `erase!` (its `slots`).
 
 # An operand for a new slot.
 function slot_operand(ir::IR, @nospecialize(x))

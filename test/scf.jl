@@ -402,8 +402,7 @@ end
 end
 
 
-@testset "expanding one loop" begin
-    # the counted loop inside a while stays a counted loop until it is expanded itself
+@testset "expanding a counted loop inside a while" begin
     ir = IR([Any, Int])
     x = arguments(ir, ROOT)[2]
     b = Builder(ir)
@@ -425,14 +424,9 @@ end
     yield!(ab, j1, only(results(ir, fo)))
     return!(b, last(results(ir, wh)))
     ir.ext = fresh_info(Any[Tuple{}, Int])
-    RegionIR.expand_loop!(ir, wh)
-    @test isempty(scf_problems(ir))
-    found = RegionIR.Op[]
-    RegionIR.walk(op -> kind(ir, op) in (K_SCF_FOR, K_SCF_WHILE) && push!(found, op), ir)
-    @test found == [fo]
     @test_throws ArgumentError CC.IRCode(ir)
-    @test_throws ArgumentError RegionIR.expand_loop!(ir, first(ops(ir, ROOT)))
-    RegionIR.expand_loop!(ir, fo)
+    RegionIR.expand_loops!(ir)
+    @test isempty(scf_problems(ir))
     back = CC.IRCode(ir)
     CC.verify_ir(back)
     @test rt_lower(back)(1) == 1 + 3 + 6
@@ -440,7 +434,7 @@ end
 
 @testset "editing carries" begin
     using RegionIR: add_carry!, remove_carry!, add_payload!, remove_payload!, add_input!,
-                    remove_input!, Slot, Use, uses, nuses, setoperand!, check_useindex
+                    Slot, Use, uses, nuses, setoperand!, check_useindex
     # a counted loop: add a carry that counts the iterations from 7, read it after the
     # loop, then remove the carry that kept the last induction variable
     ir = counted_ir(1, 5, 1; inclusive = true)
@@ -502,10 +496,10 @@ end
     @test isempty(scf_problems(ir))
     # a before argument goes with the operand and the yield operand that feed it, once
     # nothing reads it
-    @test_throws ArgumentError remove_input!(ir, Slot(entry(before), 2))   # passed on
+    @test_throws ArgumentError erase!(ir, RegionIR.Op[]; slots = [Slot(entry(before), 2)])   # passed on
     b = add_input!(ir, entry(before), Int; value = src -> src == wh ? Literal(0) : RegionIR.Absent())
     @test length(operands(ir, wh)) == 3 && length(operands(ir, terminator(ir, after))) == 3
-    remove_input!(ir, Slot(entry(before), 3))
+    erase!(ir, RegionIR.Op[]; slots = [Slot(entry(before), 3)])
     @test length(operands(ir, wh)) == 2 && length(operands(ir, terminator(ir, after))) == 2
     @test isempty(check_useindex(ir))
     @test run_expanded(ir, 3) == (10, 107)       # 7 runs of the after region

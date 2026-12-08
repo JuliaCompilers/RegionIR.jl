@@ -77,9 +77,6 @@ function target(ir::IR, e::Edge)
     return yield_successors(ir, e.op)[e.k]
 end
 
-"""The terminator edge `e` leaves from."""
-source(ir::IR, e::Edge) = e.op
-
 """The indices into `op`'s operand words (see [`Use`](@ref)) that carry `e`'s arguments."""
 function edge_slots(ir::IR, e::Edge)
     if isexplicit(ir, e.op)

@@ -61,21 +61,6 @@ function expand_loops!(ir::IR)
     return expand!(ir, loops)
 end
 
-"""
-    expand_loop!(ir, op) -> ir
-
-Replace `scf.for` or `scf.while` `op` alone by the `core` control flow that does exactly
-the same, as [`expand_loops!`](@ref) does for all of them; the loops inside it stay. A
-consumer that can express some counted loops natively expands the others.
-"""
-function expand_loop!(ir::IR, op::Op)
-    checkop(ir, op)
-    k = ir.op_kind[op.id]
-    k == K_SCF_FOR || k == K_SCF_WHILE ||
-        throw(ArgumentError("$op is a $k, not an scf.for or scf.while"))
-    return expand!(ir, [op])
-end
-
 # The operations that a token operand names.
 function token_targets(ir::IR)
     named = Set{Op}()

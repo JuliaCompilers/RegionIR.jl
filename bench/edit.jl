@@ -18,7 +18,7 @@
 using RegionIR
 using RegionIR: IR, Op, Value, Literal, Builder, value!, return!, walk, all_operands,
                 isvalue, results, operands, kind, uses, nuses, replace_uses!, erase!,
-                replace!, unpack, useindex!, drop_useindex!, K_TEST_ADD,
+                replace!, unpack, useindex!, K_TEST_ADD,
                 K_TEST_MUL, K_JL_CALL, ROOT
 
 const CC = Base.Compiler
@@ -144,7 +144,7 @@ function main()
         ir = IR(code)
         nops = RegionIR.nops(ir)
         twalk = best(() -> read_walk(ir))
-        tidx = best(() -> (drop_useindex!(ir); useindex!(ir)))
+        tidx = best(() -> ((ir.useindex = nothing); useindex!(ir)))
         b0 = core_bytes(ir)
         b1 = index_bytes(ir)
         nrw = 0
@@ -155,7 +155,7 @@ function main()
         ir = synthetic(n)
         nops = RegionIR.nops(ir)
         twalk = best(() -> read_walk(ir))
-        tidx = best(() -> (drop_useindex!(ir); useindex!(ir)))
+        tidx = best(() -> ((ir.useindex = nothing); useindex!(ir)))
         b0 = core_bytes(ir)
         b1 = index_bytes(ir)
         nrw = 0
