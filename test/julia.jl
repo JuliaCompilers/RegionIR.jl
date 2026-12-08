@@ -178,6 +178,17 @@ end
     a = arguments(ir, ROOT)[2]
     @test RegionIR.type(ir, a) === Int && lattice(ir, a) === Core.Const(2)
     @test known_constant(ir, a) == Some(2)
+    # a value of a singleton type is that instance, `nothing` too
+    nir = IR(Any[Any, Union{Int, Nothing}])
+    local p
+    RegionIR.batch!(nir) do
+        b = RegionIR.Builder(nir)
+        p = RegionIR.value!(b, K_JL_PI, arguments(nir, ROOT)[2]; type = Nothing,
+                            attributes = (; type = Nothing))
+        RegionIR.return!(b, p)
+    end
+    nir.ext = fresh_info(Any[Any, Union{Int, Nothing}])
+    @test lattice(nir, p) === Nothing && known_constant(nir, p) == Some(nothing)
     back = CC.IRCode(ir)
     @test back.stmts.type[1] === Core.Const((1, 2)) && back.argtypes[2] === Core.Const(2)
 end

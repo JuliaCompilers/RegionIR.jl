@@ -73,6 +73,7 @@ end
 function const_of(@nospecialize(l))
     l isa Core.Const && return Some(l.val)
     T = CC.widenconst(l)
+    T === Nothing && return Some(nothing)       # (which `singleton_type` cannot say)
     v = CC.singleton_type(T)
     return v === nothing ? nothing : Some(v)
 end
