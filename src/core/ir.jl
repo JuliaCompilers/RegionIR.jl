@@ -260,8 +260,9 @@ end
 """Flags as given (an integer), or `nothing` for none."""
 function flagword(@nospecialize(flags))
     flags === nothing && return nothing
-    flags isa Integer || throw(ArgumentError("flags must be an integer, not $(repr(flags))"))
-    return convert(UInt32, flags)::UInt32
+    flags isa UInt32 && return flags
+    flags isa Int && return UInt32(flags)
+    throw(ArgumentError(lazy"flags must be a UInt32 or an Int, not $flags::$(typeof(flags))"))
 end
 
 """Attributes as given, which must be a `NamedTuple`."""

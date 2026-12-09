@@ -28,8 +28,9 @@ end
          region_args=(), loc=b.loc, flags=nothing) -> Op
 
 Insert an operation. `types` gives its result types. `edges` pairs each target with its
-arguments, for explicit terminators. `regions` is the number of regions it owns and
-`region_args` the argument types of each.
+arguments, for explicit terminators. `regions` is the number of regions it owns (an `Int`)
+and `region_args` the argument types of each. `flags` are Julia's statement flags, a
+`UInt32` or an `Int`.
 
 A builder constructs rather than edits: it checks the kind's schema and that the values
 it is given exist, and leaves where the edges go, and how many arguments they carry, to
@@ -41,12 +42,12 @@ builder made to it must be inside that operation and carry as many arguments as 
 has slots.
 """
 function add!(b::Builder, k::Kind, @nospecialize(operands...);
-              types = (), attributes::NamedTuple = (;), edges = (), regions::Integer = 0,
+              types = (), attributes::NamedTuple = (;), edges = (), regions::Int = 0,
               region_args = (), loc::Loc = b.loc, flags = nothing)
     # the builder may hold regions that are not complete yet, so it does not check
     # visibility; `verify` does once the IR is built
     op = create!(b.ir, b.pos, k, anyvec(operands), anyvec(types), edgevec(k, edges),
-                 attributes, Int(regions), regionargvec(region_args), loc, flagword(flags),
+                 attributes, regions, regionargvec(region_args), loc, flagword(flags),
                  false)
     return advance!(b, op)
 end

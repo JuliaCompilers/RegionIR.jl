@@ -251,13 +251,14 @@ end
 Create an operation at `pos` (see [`before`](@ref), [`after`](@ref), [`at_start`](@ref),
 [`at_end`](@ref)); it cannot follow the region's terminator. The location
 defaults to that of the anchor: the operation next to `pos`, or the owner of the region.
-An operation that owns regions is built with a [`Builder`](@ref) instead.
+`flags` are Julia's statement flags, a `UInt32` or an `Int`. An operation that owns
+regions is built with a [`Builder`](@ref) instead.
 """
 Base.insert!(ir::IR, pos::Position, k::Kind, @nospecialize(operands...); types = (),
-             attributes = (;), edges = (), regions::Integer = 0,
+             attributes = (;), edges = (), regions::Int = 0,
              loc::Union{Nothing, Loc} = nothing, flags = nothing) =
     create!(ir, pos, k, anyvec(operands), anyvec(types), edgevec(k, edges),
-            attrtuple(k, attributes), Int(regions), NO_REGION_ARGS, loc, flagword(flags),
+            attrtuple(k, attributes), regions, NO_REGION_ARGS, loc, flagword(flags),
             true)
 
 # Mark `op` and everything nested in it as erased, without unlinking `op` itself; the
@@ -794,10 +795,10 @@ other surgery). If it has as many results as before, they keep their ids, with t
 `types`, and their uses follow; otherwise the old results must be unused (but by `op`'s
 own old operands) and new ones are made, and the explicit edges inside `op` that complete
 it must pass as many values as it now has results. Nothing else of what `op` was stays:
-its attributes and flags are the new ones (`flags = nothing`: none), and what the
-layer derived about it and its results goes. A terminator is replaced by a terminator.
-Refused while a token names `op`, and when the new operands use a result that goes or
-name `op` by token. Side tables and worklists keyed by `op` stay valid; a `Use` or `Edge`
+its attributes and flags are the new ones (`flags = nothing`: none; else a `UInt32` or
+an `Int`), and what the layer derived about it and its results goes. A terminator is
+replaced by a terminator. Refused while a token names `op`, and when the new operands use
+a result that goes or name `op` by token. Side tables and worklists keyed by `op` stay valid; a `Use` or `Edge`
 of it expires. As after every primitive, a failing `verify` of the debug switch leaves
 the edit made.
 """
