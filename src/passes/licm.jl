@@ -15,6 +15,12 @@
 
 Move loop-invariant operations out of loops (see the top of `src/passes/licm.jl`).
 Returns how many moved.
+
+It moves what [`effects`](@ref) says is speculatable and repeatable. Of Julia's
+statements as imported, none is speculatable once it reads a binding, and nearly every
+call names its function through one (`Base.add_int`): on unconverted Julia IR `licm!`
+moves next to nothing. It serves a consumer's own kinds, whose summaries say what may
+move (cuTile's).
 """
 function licm!(ir::IR)
     loops = Op[]

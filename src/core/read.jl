@@ -476,7 +476,11 @@ end
 
 Whether `op` may also run where it did not run before (hoisted out of a branch or a loop),
 and then gives the same result as where it did ([`effects`](@ref)). An operation that owns
-regions is not speculatable.
+regions is not speculatable. Julia's statements are speculatable only where the kind and
+the operand types prove it (total intrinsics, `===`), never from inference's flags, which
+hold where it saw the statement. It says nothing about memory order (whether moving `op`
+across another conflicts, see [`interferes`](@ref)), nor about whether its operands are
+visible where it would run, which a pass checks itself ([`def_region`](@ref)).
 """
 function speculatable(ir::IR, op::Op)
     checkop(ir, op)

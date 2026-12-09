@@ -344,4 +344,21 @@ dce_checked(x) = (x > 0 || throw(ArgumentError("not positive")); x)
     @test !removable(ir, thr)
 end
 
+dce_half(x::Int, y::Int) = (q = x ÷ 2; q + y)
+
+@testset "changing what an operation computes drops what was known of it" begin
+    # `x ÷ 2` cannot throw, and inference says so; made `x ÷ y` by `replace!`, the
+    # division is no longer removable, and an unused one stays to throw
+    ir, _ = only(RegionIR.code_structured(dce_half, (Int, Int)))
+    x, y = arguments(ir, ROOT)[2:3]
+    d = only(op for op in dce_ops(ir) if RegionIR.callee(ir, op) == Some(Base.checked_sdiv_int))
+    @test removable(ir, d)
+    RegionIR.replace!(ir, d, RegionIR.K_JL_CALL, GlobalRef(Base, :checked_sdiv_int), x, y)
+    @test !removable(ir, d)
+    RegionIR.replace_uses!(ir, only(results(ir, d)) => Literal(0))
+    dce!(ir)
+    @test RegionIR.isalive(ir, d)
+    @test_throws DivideError rt_lower(Core.Compiler.IRCode(ir))(1, 0)
+end
+
 end

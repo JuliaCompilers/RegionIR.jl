@@ -369,7 +369,19 @@ macro k_str(s)
     return Kind(kind_id(d, n))
 end
 
+"""
+    isterminator(kind) -> Bool
+
+Whether operations of `kind` end a region and transfer control ([`edges`](@ref)). Every
+region ends in exactly one terminator, which [`terminator`](@ref) gives.
+"""
 isterminator(k::Kind) = kindinfo(k).terminator != NOT_TERMINATOR
+"""
+    ownsregions(kind) -> Bool
+
+Whether operations of `kind` own regions, which they enter and leave through their
+region-owner interface (see [`RegionOwner`](@ref)): an `if`, a loop, a `try`, a `cfg`.
+"""
 ownsregions(k::Kind) = kindinfo(k).owner !== nothing
 
 

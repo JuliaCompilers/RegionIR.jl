@@ -107,6 +107,11 @@ end
     uses(ir, v) -> Vector{Use}
 
 Every occurrence of `v` as an operand, edge arguments included: `f(x, x)` uses `x` twice.
+The first query of `uses`, [`users`](@ref), [`nuses`](@ref) or [`token_uses`](@ref)
+builds the use index of `ir` by one scan; every edit keeps it up to date from then on.
+A `Use` names a position, which expires when its operation's operands change: keep the
+operation or the value, and ask again after an edit. A token naming an operation is not
+a use of a value (see [`token_uses`](@ref)).
 """
 function uses(ir::IR, v::Value)
     idx = useindex!(ir)
@@ -123,7 +128,8 @@ end
 """
     users(ir, v) -> Vector{Op}
 
-The distinct operations that use `v`.
+The distinct operations that use `v` (see [`uses`](@ref)), a terminator whose edges
+carry it included, each once.
 """
 function users(ir::IR, v::Value)
     idx = useindex!(ir)
@@ -148,14 +154,20 @@ function unique_small!(xs::Vector)
     return resize!(xs, n)
 end
 
-"""The number of uses of `v`."""
+"""The number of uses of `v`, each occurrence counted (see [`uses`](@ref))."""
 function nuses(ir::IR, v::Value)
     idx = useindex!(ir)
     grow!(idx, ir)
     return Int(idx.count[v.id])
 end
 
-"""The operand words that hold a token naming `op`."""
+"""
+    token_uses(ir, op) -> Vector{Use}
+
+The operands that name `op` by token (a `pop_exception` naming its `try`, a consumer's
+ordering token): what keeps `op` from being erased or replaced besides the uses of its
+results (see [`uses`](@ref)).
+"""
 function token_uses(ir::IR, op::Op)
     idx = useindex!(ir)
     return [use_of(ir, idx, p) for p in get(idx.tokens, op.id, Int32[])]

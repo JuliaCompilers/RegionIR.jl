@@ -707,8 +707,21 @@ end
     setoperand!(ir, use, x)
 
 Make the operand at `use` be `x` (a `Value`, `Literal`, `GlobalRef`, `Absent` or, in a
-token role, a `Token`). What the layer derived from the operation's own operands (a
-call's call info) is dropped.
+token role, a `Token`).
+
+This is a substitution that computes the same: the operation keeps what is known of it,
+its flags (Julia's effect flags, which [`effects`](@ref) and [`removable`](@ref) read)
+and the lattice elements of its results, which rest on the operands it had. The editor
+must know that they still hold. Only what the layer derived from the operand itself is
+dropped (a call's call info). To change what an operation computes, replace it, which
+keeps its id and drops what was known ([`replace!`](@ref)):
+
+    # x ÷ 2 becomes x ÷ y: inference found x ÷ 2 cannot throw, which x ÷ y can
+    setoperand!(ir, Use(d, 3), y)          # wrong: still removable, `dce!` may delete it
+    replace!(ir, d, k"julia.call", GlobalRef(Base, :checked_sdiv_int), x, y)   # right
+
+A pass that changes what a value computes also repairs the facts of the operations that
+use it, before a query, a pass or the export reads them (DESIGN §3.7).
 """
 function setoperand!(ir::IR, u::Use, @nospecialize(x))
     write_operands!(ir, [(u, operand_for(ir, u, x))])
@@ -746,6 +759,12 @@ end
 Make every use of each `v` use `x` instead; returns the number of uses replaced. The
 pairs apply at once (`a => b, b => a` swaps), and every use is checked before any is
 changed. Costs time proportional to the number of pairs and uses.
+
+As for [`setoperand!`](@ref), each `x` must compute what its `v` does wherever `v` is
+used (a value proved equal, a constant `v` is known to have): the users keep their flags
+and the lattice elements of their results. Forwarding the results of an operation and
+erasing it is `replace!(ir, op => values)`; changing what a user computes is
+[`replace!`](@ref) of the user.
 """
 function replace_uses!(ir::IR, pairs::Pair...)
     vs = Value[]
@@ -901,7 +920,14 @@ isexplicit_terminator(ir::IR, op::Op) =
 """
     redirect!(ir, edge, target, args)
 
-Send explicit `edge` to `target` with arguments `args`, as many as `target` has slots.
+Send explicit `edge` to `target` with arguments `args`, as many as `target` has slots:
+the edit of a branch in `:cfg` form (a `br` or `condbr` to another block), or of the
+target of a `break` or `continue`. The terminator keeps its id and kind; the `Use`s of
+its operands expire. It checks that the edge exists, that the edge is inside the
+operation `target` belongs to (the function exit aside), and the number of arguments;
+whether the edge's kind may go there, whether the arguments are visible at the
+terminator and whether the IR stays in its profile are for [`verify`](@ref). An owner-directed
+terminator (`yield`) has no edges of its own to redirect.
 """
 function redirect!(ir::IR, e::Edge, t::Target, args)
     op = e.op

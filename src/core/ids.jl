@@ -33,6 +33,12 @@ end
 
 const NO_OP = Op(0)
 const NO_REGION = Region(0)
+"""
+    ROOT
+
+The function's own region, which no operation owns: its arguments are the function's
+arguments, and an imported or lifted function's body starts there.
+"""
 const ROOT = Region(1)
 
 for T in (:Op, :Value, :Region)
@@ -98,8 +104,11 @@ completion(op::Op) = Target(TARGET_COMPLETION, op.id)
 """Leaving the function, through `return`."""
 const function_exit = Target(TARGET_EXIT, 0)
 
+"""Whether target `t` is the entry of a region (see [`entry_region`](@ref))."""
 isentry(t::Target) = t.tag == TARGET_ENTRY
+"""Whether target `t` is the completion of an operation (see [`completed_op`](@ref))."""
 iscompletion(t::Target) = t.tag == TARGET_COMPLETION
+"""Whether target `t` is the [`function_exit`](@ref)."""
 isexit(t::Target) = t.tag == TARGET_EXIT
 
 """The region whose entry `t` is."""
@@ -152,7 +161,21 @@ mutable struct IdMap{H, T} <: AbstractDict{H, T}
 end
 IdMap{H, T}(default) where {H, T} = IdMap{H, T}(T[], falses(0), convert(T, default))
 
+"""
+    OpMap{T}(default)
+
+A side table from operations to `T`s, for data a pass or an emitter keeps per operation:
+a dense vector that answers `default` for an operation it holds nothing for. An entry
+stays attached to its `Op` for the life of the `IR`, through every edit, since ids are
+never reused; erasing an operation does not remove its entry.
+"""
 const OpMap{T} = IdMap{Op, T}
+"""
+    ValueMap{T}(default)
+
+A side table from values to `T`s, as [`OpMap`](@ref) is for operations: what an emitter
+keeps per value (a local, a register) or an analysis per value (a lattice element).
+"""
 const ValueMap{T} = IdMap{Value, T}
 
 Base.haskey(m::IdMap{H}, h::H) where {H} = 1 <= h.id <= length(m.data) && m.set[h.id]
