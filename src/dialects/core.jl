@@ -48,9 +48,7 @@ const TRY_OWNER = RegionOwner(
 
 function check_try(ir::IR, op::Op)
     problems = String[]
-    rs = regions(ir, op)
-    1 <= length(rs) <= 2 || push!(problems, "a try has a body and at most one handler, not $(length(rs)) regions")
-    for r in rs
+    for r in regions(ir, op)
         isempty(arguments(ir, r)) || push!(problems, "region $r of a try has arguments")
     end
     os = operands(ir, op)
@@ -118,7 +116,8 @@ const STRUCTURAL = (; removable = false, speculatable = false, repeatable = fals
 const STRUCTURAL_REMOVABLE = (; STRUCTURAL..., removable = true)
 
 const K_TRY = register_kind!(:core, :try; operands = [Symbol("scope...")], results = -1,
-                             regions = -1, owner = TRY_OWNER, check = check_try,
+                             regions = [:body, :handler], min_regions = 1,
+                             owner = TRY_OWNER, check = check_try,
                              summary = STRUCTURAL_REMOVABLE)
 const K_CELL = register_kind!(:core, :cell; results = 1, check = check_cell)
 const K_CELL_SET = register_kind!(:core, :cell_set; operands = [:cell, Symbol("value...")],
@@ -132,8 +131,8 @@ const K_IF = register_kind!(:core, :if; operands = [:cond], results = -1,
                             regions = [:then, :else],
                             owner = IF_OWNER, summary = STRUCTURAL_REMOVABLE)
 const K_LOOP = register_kind!(:core, :loop; operands = [Symbol("init...")], results = -1,
-                              regions = 1, owner = LOOP_OWNER, summary = STRUCTURAL)
-const K_BLOCK = register_kind!(:core, :block; results = -1, regions = 1,
+                              regions = [:body], owner = LOOP_OWNER, summary = STRUCTURAL)
+const K_BLOCK = register_kind!(:core, :block; results = -1, regions = [:body],
                                owner = BLOCK_OWNER, summary = STRUCTURAL_REMOVABLE)
 const K_CFG = register_kind!(:core, :cfg; operands = [Symbol("init...")], results = -1,
                              regions = -1, owner = CFG_OWNER, summary = STRUCTURAL)
@@ -177,31 +176,9 @@ function loop!(f, b::Builder, @nospecialize(init...); types = (), carry_types = 
     carry_types = carry_types === nothing ?
                   Any[init_type(b.ir, x) for x in anyvec(init)] : anyvec(carry_types)
     return build!(b, K_LOOP, init...; types, regions = 1, region_args = (carry_types,)) do op
-        body = only(regions(b.ir, op))
+        body = region(b.ir, op, :body)
         f(only(region_builders(b, op)), collect(arguments(b.ir, body)), op)
     end
-end
-
-"""
-    block!(f, b; types=()) -> Op
-
-Insert a labelled block; `f(body, op)` fills it. A `yield` from the body or a `break` to the
-block from anywhere inside completes it with `types`.
-"""
-block!(f, b::Builder; types = ()) =
-    build!(op -> f(only(region_builders(b, op)), op), b, K_BLOCK; types, regions = 1)
-
-"""
-    cfg!(f, b, block_args, init...; types=()) -> Op
-
-Insert a `cfg` island with one block per entry of `block_args`, which lists each block's
-argument types; the first block is entered with `init`. `f(builders, op)` fills the
-blocks, given a vector with one builder per block.
-"""
-function cfg!(f, b::Builder, block_args, @nospecialize(init...); types = ())
-    isempty(block_args) && throw(ArgumentError("a cfg needs at least one block"))
-    return build!(op -> f(region_builders(b, op), op), b, K_CFG, init...; types,
-                  regions = length(block_args), region_args = block_args)
 end
 
 init_type(ir::IR, v::Value) = type(ir, v)
@@ -210,12 +187,6 @@ init_type(ir::IR, @nospecialize(x)) = Any
 
 """Insert `yield values...`."""
 yield!(b::Builder, @nospecialize(values...)) = add!(b, K_YIELD, values...)
-"""Insert `br` to the entry of block `r`."""
-br!(b::Builder, r::Region, @nospecialize(args...)) =
-    add!(b, K_BR; edges = EdgeSpec[(entry(r), anyvec(args))])
-"""Insert `condbr cond`, to `then_r` with `then_args` or to `else_r` with `else_args`."""
-condbr!(b::Builder, cond, (then_r, then_args)::Pair, (else_r, else_args)::Pair) =
-    add!(b, K_CONDBR, cond; edges = ((entry(then_r), then_args), (entry(else_r), else_args)))
 """Insert `continue` to loop `loop` (or to the entry of region `loop`), with `args`."""
 continue!(b::Builder, loop::Op, @nospecialize(args...)) =
     continue!(b, only(reentry_regions(b.ir, loop)), args...)
@@ -230,28 +201,6 @@ return!(b::Builder, value) = add!(b, K_RETURN, value; edges = ((function_exit, (
 unreachable!(b::Builder) = add!(b, K_UNREACHABLE)
 
 """
-    try!(f, b, scope...; types=(), handler=true) -> Op
-
-Insert a `try` with result types `types` and, if given, one scope operand;
-`f(body, handler, op)` fills the protected body and the handler through the builders it
-is given (`handler` is `nothing` without one; `op` is the try, for a `break` to it).
-"""
-function try!(f, b::Builder, scope...; types = (), handler::Bool = true)
-    length(scope) <= 1 || throw(ArgumentError("a try takes at most one scope operand"))
-    return build!(b, K_TRY, scope...; types, regions = handler ? 2 : 1) do op
-        bs = region_builders(b, op)
-        f(bs[1], handler ? bs[2] : nothing, op)
-    end
-end
-
-"""Insert `cell` for values of type `T`; returns its handle, of type `Cell{T}`."""
-cell!(b::Builder, @nospecialize(T)) = value!(b, K_CELL; type = Cell{T})
-"""Insert `cell_set c, value...`: store `value`, or with none make the cell unassigned."""
-cell_set!(b::Builder, c, value...) = add!(b, K_CELL_SET, c, value...)
-"""Insert `cell_get c`; returns the value read, of the cell's content type."""
-cell_get!(b::Builder, c::Value) = value!(b, K_CELL_GET, c; type = cell_content(type(b.ir, c)))
-
-"""
     left_trys(ir, edge) -> Vector{Op}
 
 The `try`s whose protected body the transfer `edge` leaves, innermost first: lowering
@@ -260,13 +209,13 @@ out of a handler leaves nothing of that try.
 """
 function left_trys(ir::IR, e::Edge)
     t = target(ir, e)
-    X = isentry(t) ? owner(ir, entry_region(t)) : iscompletion(t) ? completed_op(t) : nothing
+    X = owner(ir, t)
     out = Op[]
     r = ir.op_parent[e.op.id]
     while true
         o = owner(ir, r)
         o === nothing && return out
-        ir.op_kind[o.id] == K_TRY && r == first(regions(ir, o)) && push!(out, o)
+        ir.op_kind[o.id] == K_TRY && r == region(ir, o, :body) && push!(out, o)
         o == X && return out
         r = ir.op_parent[o.id]
     end

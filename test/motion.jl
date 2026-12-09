@@ -1,9 +1,9 @@
 # CSE and LICM (src/passes/cse.jl, licm.jl) over kinds that describe their effects, and
 # the effects themselves.
 
-using RegionIR: cse!, licm!, effects, speculatable, interferes, Builder, value!, add!, if!, loop!,
-                yield!, continue!, break!, return!, unreachable!, ROOT, results, operands,
-                regions, register_kind!, Literal, isalive, verify
+using RegionIR: cse!, licm!, effects, speculatable, interferes, Builder, value!, add!, if!,
+                loop!, yield!, continue!, break!, return!, unreachable!, ROOT, results,
+                operands, regions, register_kind!, Literal, isalive, verify
 
 const MT_PURE = (; removable = true, speculatable = true, repeatable = true, memory = :none)
 # a pure computation
@@ -76,7 +76,7 @@ end
         ys = [value!(b, MT_ATTR, x; type = Int, attributes = (; a)) for a in (1, 1.0, 1)]
         named = value!(b, MT_F, x; type = Int)
         twin = value!(b, MT_F, x; type = Int)
-        add!(b, RegionIR.K_TEST_REF, RegionIR.Token(RegionIR.def(ir, twin).op))
+        add!(b, K_TEST_REF, RegionIR.Token(RegionIR.def(ir, twin).op))
         return!(b, value!(b, MT_F, ys..., named, twin; type = Int))
     end
     @test cse!(ir) == 1

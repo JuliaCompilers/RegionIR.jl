@@ -59,6 +59,12 @@ end
 Promote the `core.loop`s of single-exit IR to `scf.while` and `scf.for` where they are
 proved to do the same (see the top of `src/julia/promote.jl`), innermost first, and
 return how many became each. A loop that is not proved stays as it is.
+
+The proof holds over the IR's `valid_worlds`. A rewritten loop may read the callee of a
+call where the loop did not, or not read it where the loop did, when that callee is
+Julia's own spelling of a builtin or an intrinsic that no world in the range deprecates.
+A range open at the top is trusted as inference trusted it for the types the IR holds:
+were such a binding deprecated in a later world, the promoted IR would not know.
 """
 function promote_loops!(ir::IR)
     loops = Op[]
@@ -99,19 +105,20 @@ respos(ir::IR, v::Value) = Int(ir.val_index[v.id])
 function iscall(ir::IR, op::Union{Op, Nothing}, @nospecialize(f), n::Int)
     op === nothing && return false
     ir.op_kind[op.id] == K_JL_CALL || return false
-    length(operands(ir, op)) == n + 1 || return false
+    length(operands(ir, op, :args)) == n || return false
     c = callee(ir, op)
     return c !== nothing && something(c) === f
 end
-callarg(ir::IR, op::Op, i::Int) = operands(ir, op)[i + 1]
 
 # Whether value operand `o` is defined in region `r` or a region inside it.
 inside(ir::IR, @nospecialize(o), r::Region) = o isa Value && encloses(ir, r, def_region(ir, o))
 
 # The constant `o` holds if it is one of type `T`.
-function typed_const(ir::IR, @nospecialize(o), T::Type)
+function typed_const(ir::IR, @nospecialize(o), ::Type{T}) where {T}
     c = known_constant(ir, o)
-    return c !== nothing && something(c) isa T ? something(c) : nothing
+    c === nothing && return nothing
+    x = something(c)
+    return x isa T ? x : nothing
 end
 
 # The lifts' aliasing check and substitution, which take operand words.
@@ -134,12 +141,13 @@ function total_call(ir::IR, op::Op)
     c = callee(ir, op)
     c === nothing && return false
     f = something(c)
-    nargs = length(operands(ir, op)) - 1
+    args = operands(ir, op, :args)
+    nargs = length(args)
     f === Core.:(===) && return nargs == 2
     k = findfirst(p -> p.first === f, TOTAL_INTRINSICS)
     k === nothing && return false
     nargs == TOTAL_INTRINSICS[k].second || return false
-    Ts = [operand_type(ir, o) for o in operands(ir, op)[2:end]]
+    Ts = [operand_type(ir, o) for o in args]
     T = first(Ts)
     return T isa DataType && isprimitivetype(T) && all(t -> t === T, Ts)
 end
@@ -149,8 +157,8 @@ end
 function movable(ir::IR, op::Op)
     total_call(ir, op) && return true
     iscall(ir, op, Core.getfield, 2) || return false
-    T = operand_type(ir, callarg(ir, op, 1))
-    name = known_constant(ir, callarg(ir, op, 2))
+    T = operand_type(ir, operands(ir, op, :args)[1])
+    name = known_constant(ir, operands(ir, op, :args)[2])
     T isa DataType && isconcretetype(T) && !ismutabletype(T) && name !== nothing || return false
     name = something(name)
     (name isa Int ? 1 <= name <= fieldcount(T) : name isa Symbol && hasfield(T, name)) ||
@@ -158,27 +166,96 @@ function movable(ir::IR, op::Op)
     return isbitstype(fieldtype(T, name))
 end
 
-# Whether `op` of the next arm may also run on the last iteration: a total call whose
-# results claim nothing beyond their types, since what inference knew inside the arm (a
-# constant, say) need not hold there.
-next_arm_op(ir::IR, op::Op) =
-    total_call(ir, op) && all(v -> lattice(ir, v) isa Type, results(ir, op))
+# Whether operand `o` is evaluated where it is used: a binding, which may be undefined,
+# warn or change, or a literal the layer runs or reads in place (an expression, a binding
+# partition). Promotion makes no such evaluation run where it did not, nor changes how
+# often it runs. (Task P3 is to let a binding that is proved defined, silent and constant
+# count as data.)
+evaluated(ir::IR, @nospecialize(o)) =
+    o isa GlobalRef || o isa Literal && in_place(ir.ext, o.value) !== nothing
 
-# Whether `op` can move to just before `lp`: it may run where it did not, and its value
-# operands are defined outside `lp` (no transitive hoisting).
+# Whether evaluating call `op`'s operands reads nothing that may be undefined, warn or
+# change: no argument is evaluated in place, and its callee is a spelling that reads the
+# function it names silently wherever the call runs (`silent_callee`).
+reads_nothing(ir::IR, op::Op) =
+    silent_callee(ir, op) && !any(o -> evaluated(ir, o), operands(ir, op, :args))
+
+# Whether the callee of call `op` is read silently and is the same function wherever the
+# call runs: the function itself as a literal; its own name in `Core` or
+# `Core.Intrinsics`, constants from Julia's first world that are never rebound; its own
+# name in `Base`, the spelling Julia's inlining gives builtins and intrinsics, unless that
+# binding is deprecated in a world of the IR's `valid_worlds` (in the current world
+# without them); or, where Julia names a callee by the binding partition it resolved
+# (1.14), a partition of a constant, not backdated, that carries no deprecation. Anything
+# else, an alias in another module for one, could warn or throw when read even though it
+# names the same function. A range of worlds open at the top is trusted as inference
+# trusted it. (Task P3 is to give the Julia layer one predicate for bindings that are
+# data, and to settle what an open range permits.)
+function silent_callee(ir::IR, op::Op)
+    c = callee(ir, op)
+    c === nothing && return false
+    f = something(c)
+    x = operand(ir, op, :callee)
+    if x isa GlobalRef
+        x.name === nameof(f) || return false
+        (x.mod === Core || x.mod === Core.Intrinsics) && return true
+        return x.mod === Base && never_deprecated(x, julia_info(ir).valid_worlds)
+    end
+    x isa Literal || return false
+    x.value === f && return true
+    return silent_partition(x.value, f)
+end
+
+@static if isdefined(Base, :partition_restriction)
+    const DEPRECATION_FLAGS = |(UInt8(0), (getfield(Base, n) for n in (:PARTITION_FLAG_DEPRECATED,
+        :PARTITION_FLAG_DEPWARN, :PARTITION_FLAG_IMPLICITLY_DEPRECATED) if isdefined(Base, n))...)
+    function silent_partition(@nospecialize(x), @nospecialize(f))
+        x isa Core.BindingPartition || return false
+        k = Base.binding_kind(x)
+        return Base.is_defined_const_binding(k) && k != Base.PARTITION_KIND_BACKDATED_CONST &&
+               x.kind & DEPRECATION_FLAGS == 0 && Base.partition_restriction(x) === f
+    end
+    # Whether binding `g` carries no deprecation in any world of `worlds`.
+    function never_deprecated(g::GlobalRef, worlds)
+        worlds === nothing && return !Base.isdeprecated(g.mod, g.name)
+        b = convert(Core.Binding, g)
+        w = worlds.min_world
+        while true
+            p = CC.lookup_binding_partition(w, b)
+            p.kind & DEPRECATION_FLAGS == 0 || return false
+            p.max_world >= worlds.max_world && return true
+            w = p.max_world + 1
+        end
+    end
+else
+    silent_partition(@nospecialize(x), @nospecialize(f)) = false
+    # (Julia 1.11 records no worlds: deprecation as it is now)
+    never_deprecated(g::GlobalRef, worlds) = !Base.isdeprecated(g.mod, g.name)
+end
+
+# Whether `op` of the next arm may also run on the last iteration: a total call that
+# evaluates no argument in place and whose results claim nothing beyond their types,
+# since what inference knew inside the arm (a constant, say) need not hold there.
+next_arm_op(ir::IR, op::Op) =
+    total_call(ir, op) && reads_nothing(ir, op) &&
+    all(v -> lattice(ir, v) isa Type, results(ir, op))
+
+# Whether `op` can move to just before `lp`: it may run where it did not, evaluates no
+# argument in place, and its value operands are defined outside `lp` (no transitive
+# hoisting).
 hoistable(ir::IR, op::Op, lp::Op) =
-    movable(ir, op) &&
+    movable(ir, op) && reads_nothing(ir, op) &&
     !any(o -> any(r -> inside(ir, o, r), regions(ir, lp)), operands(ir, op))
 
 # A field read `getfield(object, field)` with a constant field: `(object, field)`.
 function field_read(ir::IR, @nospecialize(o))
     op = defining_op(ir, o)
     iscall(ir, op, Core.getfield, 2) || return nothing
-    f = known_constant(ir, callarg(ir, op, 2))
+    f = known_constant(ir, operands(ir, op, :args)[2])
     f === nothing && return nothing
     f = something(f)
     f isa Union{Int, Symbol} || return nothing
-    return (callarg(ir, op, 1), f)
+    return (operands(ir, op, :args)[1], f)
 end
 
 """
@@ -207,7 +284,7 @@ function strip_not(ir::IR, @nospecialize(o))
         op = defining_op(ir, o)
         iscall(ir, op, Core.Intrinsics.not_int, 1) || break
         push!(chain, op)
-        o = callarg(ir, op, 1)
+        o = operands(ir, op, :args)[1]
         inverted = !inverted
     end
     return o, inverted, chain
@@ -244,7 +321,7 @@ end
 # (either polarity) and nothing else in the body continues it, leaves it or returns: the
 # `if`, its arm that continues and its arm that breaks.
 function loop_tail(ir::IR, lp::Op)
-    body = only(regions(ir, lp))
+    body = region(ir, lp, :body)
     t = terminator(ir, body)
     t !== nothing && ir.op_kind[t.id] == K_UNREACHABLE || return nothing
     disp = prev_op(ir, t)
@@ -333,10 +410,10 @@ function bool_test(ir::IR, @nospecialize(c))
     while true
         op = defining_op(ir, c)
         if iscall(ir, op, Core.Intrinsics.not_int, 1)
-            c = callarg(ir, op, 1)
+            c = operands(ir, op, :args)[1]
             inverted = !inverted
         elseif iscall(ir, op, Core.:(===), 2)
-            x, y = callarg(ir, op, 1), callarg(ir, op, 2)
+            x, y = operands(ir, op, :args)[1], operands(ir, op, :args)[2]
             k = typed_const(ir, x, Bool)
             k === nothing && ((x, y) = (y, x); k = typed_const(ir, x, Bool))
             k !== nothing && operand_type(ir, y) === Bool || break
@@ -355,7 +432,7 @@ function atom(P::RangeProof, @nospecialize(c))
     op = defining_op(ir, c)
     for f in (less_than(T), less_equal(T), Core.:(===))
         iscall(ir, op, f, 2) || continue
-        a, b = callarg(ir, op, 1), callarg(ir, op, 2)
+        a, b = operands(ir, op, :args)[1], operands(ir, op, :args)[2]
         operand_type(ir, a) === T && operand_type(ir, b) === T && return Atom(f, a, b)
     end
     return nothing
@@ -379,7 +456,7 @@ function cases(P::RangeProof, @nospecialize(c), v::Bool; split::Bool = false)
     op = defining_op(ir, c)
     for (f, conj) in ((Core.Intrinsics.and_int, true), (Core.Intrinsics.or_int, false))
         iscall(ir, op, f, 2) || continue
-        x, y = fact(callarg(ir, op, 1), v), fact(callarg(ir, op, 2), v)
+        x, y = fact(operands(ir, op, :args)[1], v), fact(operands(ir, op, :args)[2], v)
         return v == conj ? [[x; y]] : split ? [x, y] : [Fact[]]
     end
     return [fact(c, v)]
@@ -410,7 +487,7 @@ function truth(P::RangeProof, facts::Vector{Fact}, @nospecialize(c))
     k = typed_const(P.ir, c, Bool)
     k !== nothing && return k ⊻ inverted
     a = atom(P, c)
-    r = a === nothing ? nothing : holds(P, facts, a)
+    r = a === nothing ? nothing : holds(P, facts, a)::Union{Bool, Nothing}
     return r === nothing ? nothing : r ⊻ inverted
 end
 
@@ -464,8 +541,8 @@ end
 function decrement(P::RangeProof, facts::Vector{Fact}, @nospecialize(y), @nospecialize(x))
     ir, T = P.ir, P.T
     op = defining_op(ir, y)
-    iscall(ir, op, Core.Intrinsics.sub_int, 2) && typed_const(ir, callarg(ir, op, 2), T) === one(T) &&
-        same_value(ir, resolve(P, facts, callarg(ir, op, 1)), x) || return false
+    iscall(ir, op, Core.Intrinsics.sub_int, 2) && typed_const(ir, operands(ir, op, :args)[2], T) === one(T) &&
+        same_value(ir, resolve(P, facts, operands(ir, op, :args)[1]), x) || return false
     c = typed_const(ir, x, T)
     c !== nothing && return c > typemin(T)
     for (f, _) in facts
@@ -481,7 +558,7 @@ function nonnegative(P::RangeProof, facts::Vector{Fact}, @nospecialize(d))
     ir, T = P.ir, P.T
     op = defining_op(ir, d)
     iscall(ir, op, Core.Intrinsics.sub_int, 2) || return false
-    p, q = callarg(ir, op, 1), callarg(ir, op, 2)
+    p, q = operands(ir, op, :args)[1], operands(ir, op, :args)[2]
     c = typed_const(ir, resolve(P, facts, q), T)
     return c !== nothing && c >= zero(T) && order(P, facts, q, p)[3] === false
 end
@@ -508,7 +585,7 @@ function remainder_leaf(P::RangeProof, facts::Vector{Fact}, @nospecialize(u))
     function uncast(@nospecialize(x))
         x = res(x)
         while (op = defining_op(ir, x); iscall(ir, op, I.bitcast, 2))
-            y = res(callarg(ir, op, 2))
+            y = res(operands(ir, op, :args)[2])
             operand_type(ir, x) in (T, unsigned(T)) && operand_type(ir, y) in (T, unsigned(T)) ||
                 break
             x = y
@@ -517,12 +594,12 @@ function remainder_leaf(P::RangeProof, facts::Vector{Fact}, @nospecialize(u))
     end
     op = defining_op(ir, res(u))
     iscall(ir, op, I.sub_int, 2) || return false
-    stop, r = res(callarg(ir, op, 1)), res(callarg(ir, op, 2))
+    stop, r = res(operands(ir, op, :args)[1]), res(operands(ir, op, :args)[2])
     operand_type(ir, stop) === T && operand_type(ir, r) === T || return false
     order(P, facts, P.first, stop)[3] === false || return false
     isdiff(d) = (dop = defining_op(ir, d);
-                 iscall(ir, dop, I.sub_int, 2) && same_value(ir, res(callarg(ir, dop, 1)), stop) &&
-                 same_value(ir, res(callarg(ir, dop, 2)), res(P.first)))
+                 iscall(ir, dop, I.sub_int, 2) && same_value(ir, res(operands(ir, dop, :args)[1]), stop) &&
+                 same_value(ir, res(operands(ir, dop, :args)[2]), res(P.first)))
     function isstep(@nospecialize(s))
         s = uncast(s)
         c = something(typed_const(ir, s, T), typed_const(ir, s, unsigned(T)), Some(nothing))
@@ -533,11 +610,11 @@ function remainder_leaf(P::RangeProof, facts::Vector{Fact}, @nospecialize(u))
     if operand_type(ir, x) === unsigned(T) &&
        (iscall(ir, rop, I.urem_int, 2) || iscall(ir, rop, I.checked_urem_int, 2))
         # `stop - first` is exact as an unsigned number, since `first <= stop`
-        return isdiff(uncast(callarg(ir, rop, 1))) && isstep(callarg(ir, rop, 2))
+        return isdiff(uncast(operands(ir, rop, :args)[1])) && isstep(operands(ir, rop, :args)[2])
     elseif T <: Signed && x === r &&
            (iscall(ir, rop, I.srem_int, 2) || iscall(ir, rop, I.checked_srem_int, 2))
-        d = res(callarg(ir, rop, 1))
-        return isdiff(d) && isstep(callarg(ir, rop, 2)) &&
+        d = res(operands(ir, rop, :args)[1])
+        return isdiff(d) && isstep(operands(ir, rop, :args)[2]) &&
                order(P, facts, d, Literal(zero(T)))[1] === false
     end
     return false
@@ -651,12 +728,12 @@ function for_from_loop!(ir::IR, lp::Op)
     tail = loop_tail(ir, lp)
     tail === nothing && return false
     (; disp, stay, leave, stay_first) = tail
-    body = only(regions(ir, lp))
+    body = region(ir, lp, :body)
     args = collect(arguments(ir, body))
     init = collect(operands(ir, lp))
     first_op(ir, stay) == terminator(ir, stay) || return false
-    cont = edge_args(ir, terminator(ir, stay))
-    brk = edge_args(ir, terminator(ir, leave))
+    cont_args = edge_args(ir, terminator(ir, stay))
+    brk_args = edge_args(ir, terminator(ir, leave))
 
     # the dispatch tests the done flag of the `if` just before it
     flag, inverted, chain = strip_not(ir, operand(ir, disp, :cond))
@@ -692,27 +769,39 @@ function for_from_loop!(ir::IR, lp::Op)
     done = collect(operands(ir, ty))
     next = collect(operands(ir, ey))
     on(vals, o) = o isa Value && o in gres ? vals[respos(ir, o)] : o
-    cont = [on(next, o) for o in cont]
-    brk = [on(done, o) for o in brk]
+    # (new names: a closure below captures `cont`, which must be assigned once)
+    cont = [on(next, o) for o in cont_args]
+    brk = [on(done, o) for o in brk_args]
+    # the rewrite drops the done arm's transfer, runs the next arm's on the last iteration
+    # too and moves the loop's own: none of them may evaluate an operand in place
+    ev(os) = any(o -> evaluated(ir, o), os)
+    (ev(done) || ev(next) || ev(cont_args) || ev(brk_args)) && return false
 
     # which operand of the equality is the induction variable: a body argument whose
     # continuation is `add_int(iv, step)` defined in the body or the next arm
     found = nothing
-    for (a, u) in ((callarg(ir, c, 1), callarg(ir, c, 2)), (callarg(ir, c, 2), callarg(ir, c, 1)))
+    x, y = operands(ir, c, :args)
+    for (a, u) in ((x, y), (y, x))
         a isa Value && a in args || continue
-        k = findfirst(==(a), args)
-        inc = defining_op(ir, cont[k])
-        iscall(ir, inc, Core.Intrinsics.add_int, 2) && callarg(ir, inc, 1) == a || continue
-        p = ir.op_parent[inc.id]
+        ka = findfirst(==(a), args)::Int
+        ia = defining_op(ir, cont[ka])
+        iscall(ir, ia, Core.Intrinsics.add_int, 2) && operands(ir, ia, :args)[1] == a || continue
+        p = ir.op_parent[ia.id]
         p == body || p == else_r || continue
-        found = (k, u, inc)
+        found = (ka, u, ia)
         break
     end
     found === nothing && return false
     k, upper, inc = found
     iv = args[k]
     lower = init[k]
-    step = callarg(ir, inc, 2)
+    step = operands(ir, inc, :args)[2]
+    # the loop read them at every iteration, the `scf.for` reads them once, and `lower`
+    # twice once expanded; the exit test, its `not_int`s and (unless the next arm holds it)
+    # the increment go
+    (evaluated(ir, upper) || evaluated(ir, step) || evaluated(ir, lower)) && return false
+    reads_nothing(ir, c) && reads_nothing(ir, inc) && all(op -> reads_nothing(ir, op), chain) ||
+        return false
     legal = iterate_legal(ir, lp, type(ir, iv), lower, upper, step)
     legal === nothing && return false
     T, st, guard = legal
@@ -738,15 +827,16 @@ function for_from_loop!(ir::IR, lp::Op)
         defining_op(ir, o) == gg || return o
         return operands(ir, terminator(ir, regions(ir, gg)[entered]))[respos(ir, o)]
     end
-    # shadows of the induction variable: carried as its increment from the same start
+    # shadows of the induction variable: carried as its increment from the same start (not
+    # one entered with a read, which would go with the shadow: it stays a carry)
     shadows = Int[]
     for j in eachindex(args)
         j == k && continue
-        cont[j] == cont[k] && same_value(ir, initial(init[j]), initial(lower)) &&
-            push!(shadows, j)
+        !evaluated(ir, init[j]) && cont[j] == cont[k] &&
+            same_value(ir, initial(init[j]), initial(lower)) && push!(shadows, j)
     end
     carried = [j for j in eachindex(args) if j != k && !(j in shadows)]
-    ivs = Set(args[[k; shadows]])
+    ivs = Set(args[pushfirst!(copy(shadows), k)])
     # each result: the upper bound, the final value of a carry, or an outer value
     lres = collect(results(ir, lp))
     subst = Dict{Value, Any}()
@@ -781,8 +871,8 @@ function for_from_loop!(ir::IR, lp::Op)
     fo = add!(b, K_SCF_FOR, lower, upper, Literal(st), init[carried]...; types, regions = 1,
               region_args = (Any[T, types...],), attributes = (; inclusive = true),
               loc = ir.op_loc[c.id])
-    fbody = only(regions(ir, fo))
-    swap_bindings!(ir, entry(body), [k; carried], entry(fbody), 1:length(carried)+1)
+    fbody = region(ir, fo, :body)
+    swap_bindings!(ir, entry(body), pushfirst!(copy(carried), k), entry(fbody), 1:length(carried)+1)
     for (j, r) in adopted
         swap_bindings!(ir, completion(lp), (def(ir, r).k,), completion(fo), (j,))
     end
@@ -813,7 +903,7 @@ function while_from_loop!(ir::IR, lp::Op)
     tail === nothing && return nothing
     (; disp, stay, leave, stay_first) = tail
     stay_first || return nothing        # going on when the test holds, as on the branch
-    body = only(regions(ir, lp))
+    body = region(ir, lp, :body)
     args = collect(arguments(ir, body))
     init = collect(operands(ir, lp))
     # the stay arm becomes the after region, which sees nothing the header defines
@@ -826,6 +916,8 @@ function while_from_loop!(ir::IR, lp::Op)
     reads_any(ir, stay, header) && return nothing
     brk = edge_args(ir, terminator(ir, leave))
     any(Base.Fix2(isa, Absent), brk) && return nothing
+    # what the loop breaks with becomes the condition's payload, passed on both ways
+    any(o -> evaluated(ir, o), brk) && return nothing
     # the payload: the arguments, then what the loop completes with if it is not one of
     # them already; every result gets a position of its own
     lres = collect(results(ir, lp))
@@ -935,16 +1027,20 @@ function for_from_while!(ir::IR, wh::Op)
     end
     f === nothing && return false
     le = f === Core.Intrinsics.sle_int || f === Core.Intrinsics.ule_int
-    x, upper = callarg(ir, cmp, 1), callarg(ir, cmp, 2)
+    x, upper = operands(ir, cmp, :args)[1], operands(ir, cmp, :args)[2]
     x isa Value && x in A || return false
     k = findfirst(==(x), A)
     q = findfirst(==(x), P)
     q === nothing && return false
     inc = defining_op(ir, Y[k])
-    iscall(ir, inc, Core.Intrinsics.add_int, 2) && callarg(ir, inc, 1) == B[q] &&
+    iscall(ir, inc, Core.Intrinsics.add_int, 2) && operands(ir, inc, :args)[1] == B[q] &&
         ir.op_parent[inc.id] == after_r || return false
-    step = callarg(ir, inc, 2)
+    step = operands(ir, inc, :args)[2]
     lower = init[k]
+    # the loop read them at every iteration, the `scf.for` reads them once; `lower` may
+    # become an operand twice; the test and the increment go
+    (evaluated(ir, upper) || evaluated(ir, step) || evaluated(ir, lower)) && return false
+    reads_nothing(ir, cmp) && reads_nothing(ir, inc) || return false
     st = while_legal(ir, type(ir, A[k]), f, le, lower, upper, step)
     st === nothing && return false
     T = type(ir, A[k])
@@ -952,6 +1048,7 @@ function for_from_while!(ir::IR, wh::Op)
     # the rest removable
     hoist = Set{Op}()
     function invariant(o)
+        evaluated(ir, o) && return false
         inside(ir, o, before_r) || return true
         op = defining_op(ir, o)
         op !== nothing && ir.op_parent[op.id] == before_r && op != cmp &&
@@ -1041,7 +1138,7 @@ function for_from_while!(ir::IR, wh::Op)
     for (s, r) in adopted
         swap_bindings!(ir, completion(wh), (def(ir, r).k,), completion(fo), (s,))
     end
-    fbody = only(regions(ir, fo))
+    fbody = region(ir, fo, :body)
     from, to = [q], [1]
     for (s, i) in enumerate(carried)
         haskey(bargs, i) && (push!(from, findfirst(==(bargs[i]), B)); push!(to, s + 1))

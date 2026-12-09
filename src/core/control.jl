@@ -93,8 +93,19 @@ function edge_words(ir::IR, e::Edge)
     return ReadView(ir.operands, ir.op_opnd[e.op.id] + Int32(first(s) - 1), Int32(length(s)))
 end
 
-"""The arguments `e` carries, as [`operands`](@ref) gives them."""
+"""
+The arguments `e` carries, as [`operands`](@ref) gives them. Throws a `BoundsError` for an
+edge an explicit terminator no longer has (an `Edge` expires when the terminator is
+edited). Every edge of an owner-directed terminator (`yield`) carries the same operands,
+those it forwards, which are what this gives for any of them.
+"""
 function arguments(ir::IR, e::Edge)
+    checkop(ir, e.op)
+    if isexplicit(ir, e.op)
+        1 <= e.k <= ir.op_nedges[e.op.id] || throw(BoundsError(edges(ir, e.op), e.k))
+    else
+        isterminator(ir.op_kind[e.op.id]) || throw(ArgumentError("$(e.op) is not a terminator"))
+    end
     s = edge_slots(ir, e)
     return OperandView(ir, ir.op_opnd[e.op.id] + Int32(first(s) - 1), Int32(length(s)))
 end
@@ -123,9 +134,16 @@ function binding(ir::IR, s::Slot)
     throw(ArgumentError("the function exit has no slots"))
 end
 
-# The operation whose target `t` is (its completion, or the entry of one of its regions),
-# or `nothing` for the function exit and the function's own arguments.
-function target_owner(ir::IR, t::Target)
+"""
+    owner(ir, t::Target) -> Union{Op, Nothing}
+
+The operation target `t` belongs to: the one it completes ([`completion`](@ref)), or the
+one that owns the region it enters ([`entry`](@ref)): the `if` of an arm, the loop a
+`continue` re-enters, the `cfg` of a block. `nothing` for the entry of the function's
+root region and for the [`function_exit`](@ref), which belong to no operation. `t` is a
+target of `ir`'s live operations and regions (as [`target`](@ref) gives them).
+"""
+function owner(ir::IR, t::Target)
     iscompletion(t) && return Op(t.id)
     isentry(t) && return owner(ir, Region(t.id))
     return nothing
@@ -184,20 +202,45 @@ end
 
 # (a function barrier: what a dialect's callbacks answer has a type known only here)
 function forward(src::Op, n::Int, idx, prod)
-    allunique(prod) && all(k -> 1 <= k <= n, prod) || return nothing
-    n - length(prod) == length(idx) || return nothing
+    valid_slots(prod, n) || return nothing
+    n - length(prod)::Int == length(idx)::Int || return nothing
     inputs = Vector{Union{Use, Nothing}}(undef, n)
-    next = iterate(idx)
+    j = 0
     for k in 1:n
-        if k in prod
+        if has_slot(prod, k)
             inputs[k] = nothing
         else
-            i, st = next
+            j += 1
+            i = idx[j]
+            i isa Int || return nothing
             inputs[k] = Use(src, i)
-            next = iterate(idx, st)
         end
     end
     return inputs
+end
+
+# What an owner's callbacks answer (indices, slots) is read by `length` and indexing alone
+# where its type is not known: inference compiles a call on an argument of unknown type
+# against the methods that could take it when they are few (`all`, `in`), and a package
+# that adds one more of those (GPUArrays' `all` for its arrays) invalidates that code.
+
+# Whether `prod` names distinct slots of a signature of `n`.
+function valid_slots(prod, n::Int)
+    for i in 1:length(prod)::Int
+        k = prod[i]
+        k isa Int && 1 <= k <= n || return false
+        for j in 1:i-1
+            prod[j] === k && return false
+        end
+    end
+    return true
+end
+
+function has_slot(prod, k::Int)
+    for i in 1:length(prod)::Int
+        prod[i] === k && return true
+    end
+    return false
 end
 
 # What `edge` binds to each slot of its target, as in `Transfer`; `nothing` if the number
@@ -250,12 +293,18 @@ function push_entry_transfers!(out::Vector{Transfer}, ir::IR, op::Op, want::F,
 end
 function push_entry_transfers!(out::Vector{Transfer}, ir::IR, op::Op, want::F, strict::Bool,
                                succs) where {F}
-    for (j, t) in enumerate(succs)
+    for j in 1:length(succs)::Int
+        t = succs[j]::Target
         # (once per target, however often the owner names it)
-        any(u -> u == t, Iterators.take(succs, j - 1)) && continue
+        any(u -> succs[u]::Target == t, 1:j-1) && continue
         want(t) || continue
         idx = entry_operands(ir, op, t)
-        own = all(i -> 1 <= i <= ir.op_nown[op.id] && !istoken(words(ir, op)[i]), idx)
+        own = true
+        for k in 1:length(idx)::Int
+            i = idx[k]
+            own = i isa Int && 1 <= i <= ir.op_nown[op.id] && !istoken(words(ir, op)[i])
+            own || break
+        end
         inputs = own ? forward(ir, op, t, op, idx) : nothing
         inputs === nothing ? malformed(strict, op, t) : push!(out, Transfer(op, t, inputs))
     end
@@ -309,7 +358,7 @@ end
 function collect_incoming!(result::Vector{Transfer}, ir::IR, t::Target, strict::Bool)
     # (the root is entered by the caller)
     isentry(t) && owner(ir, Region(t.id)) === nothing && return result
-    return collect_incoming!(result, ir, target_owner(ir, t), ==(t), strict)
+    return collect_incoming!(result, ir, owner(ir, t), ==(t), strict)
 end
 
 # The transfers into the targets `want` accepts, all of which belong to `scope` (or to

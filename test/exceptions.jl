@@ -11,12 +11,12 @@
  where each `pop_exception` runs, the scope operand, and the shapes the lift refuses.
 =============================================================================#
 
-using RegionIR: IR, ROOT, LiftError, lift!, verify, walk, kind, regions, operands,
-                results, arguments, terminator, token, isliteral, literal, edges, target,
-                completed_op, iscompletion, owner, encloses,
-                K_TRY, K_CELL, K_CELL_SET, K_CELL_GET, K_LOOP, K_BREAK, K_CONTINUE,
-                K_YIELD, K_RETURN, K_UNREACHABLE, K_SCF_FOR, K_SCF_WHILE,
-                K_JL_ENTER, K_JL_LEAVE, K_JL_UPSILON, K_JL_PHIC, K_JL_POP_EXCEPTION
+using RegionIR: IR, ROOT, LiftError, lift!, verify, walk, kind, regions, operands, results,
+                arguments, terminator, token, isliteral, literal, edges, target,
+                completed_op, iscompletion, owner, encloses, K_TRY, K_CELL, K_CELL_SET,
+                K_CELL_GET, K_LOOP, K_BREAK, K_CONTINUE, K_YIELD, K_RETURN, K_UNREACHABLE,
+                K_SCF_FOR, K_SCF_WHILE, K_JL_ENTER, K_JL_LEAVE, K_JL_UPSILON, K_JL_PHIC,
+                K_JL_POP_EXCEPTION
 using Core: SSAValue, ReturnNode, GotoNode, GotoIfNot, PhiNode, Argument
 using Base: code_ircode
 using Base.ScopedValues

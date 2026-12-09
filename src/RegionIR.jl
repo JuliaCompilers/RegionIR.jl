@@ -6,14 +6,14 @@ public IR, Op, Value, Region, Use, Edge, Target, Kind, Literal, Absent, Token, O
        ValueMap, entry, completion, function_exit, isentry, iscompletion, isexit,
        entry_region, completed_op,
        kind, operands, operand, results, attributes, regions, region, owner, arguments, ops,
-       terminator, def, ResultOf, ArgumentOf, type, flags, encloses, walk, isalive,
+       terminator, def, def_region, ResultOf, ArgumentOf, type, flags, encloses, walk, isalive,
        defining_op, next_op, prev_op, first_op, ROOT,
        edges, target, signature, incoming, transfers, Transfer, source_op, left_trys,
        register_kind!, OperandRole, RegionOwner, @k_str, isterminator, ownsregions,
        Position, before, after, at_start, at_end, Builder, add!, build!, value!, result,
        region_builders, return!, if!, loop!, yield!, break!, continue!, unreachable!, verify,
        uses, users, nuses, token_uses,
-       setoperand!, replace_uses!, replace!, replace_terminator!, erase!, move!, move_body!,
+       setoperand!, replace_uses!, replace!, erase!, move!, move_body!,
        redirect!, add_input!, settype!, setattributes!, batch!, DEBUG,
        setlayer!, layer_problems, effects, removable, speculatable, interferes,
        dce!, cse!, licm!, rewrite!, RewriteRule, @rewrite, @rewriter,
@@ -37,7 +37,6 @@ include("core/print.jl")
 
 # dialects
 include("dialects/core.jl")
-include("dialects/test.jl")
 include("dialects/scf.jl")
 
 # structurization: lifts from the `cfg` form, profiles, loop analysis

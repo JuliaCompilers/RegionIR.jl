@@ -168,9 +168,8 @@ function head(d::RewriteDriver, op::Op)
     f = d.heads[op]
     if f === UNRESOLVED
         # without Julia's facts (a bare IR) only a literal callee is known
-        os = operands(d.ir, op)
-        c = d.ir.ext isa JuliaInfo || !isempty(os) && os[1] isa Literal ? callee(d.ir, op) :
-            nothing
+        c = d.ir.ext isa JuliaInfo || operand(d.ir, op, :callee) isa Literal ?
+            callee(d.ir, op) : nothing
         f = d.heads[op] = c === nothing ? UNKNOWN : something(c)
     end
     return f
@@ -183,7 +182,7 @@ const UNKNOWN = Unknown()
 # The arguments of `op` as a rule sees them: a call's operands after the callee, any
 # other operation's operands.
 rule_arguments(d::RewriteDriver, op::Op) =
-    Any[o for o in @view operands(d.ir, op)[(iscall(d.ir, op) ? 2 : 1):end]]
+    Any[(iscall(d.ir, op) ? operands(d.ir, op, :args) : operands(d.ir, op))...]
 
 # A new operation of head `h` (a kind, or the function a call calls) with `args`.
 new_operands(@nospecialize(h), args) =
@@ -418,14 +417,20 @@ end
     rewrite!(ir, rules; result_type, constant=nothing, context=nothing,
              max_rewrites=10_000) -> Int
 
-Apply `rules` ([`RewriteRule`](@ref)s) to the operations of `ir` until none fires or
-`max_rewrites` have; returns how many fired. An operation whose result is unused, that
+Apply `rules` ([`RewriteRule`](@ref)s) to the operations of `ir` until none fires, or
+`max_rewrites` have (see below); returns how many fired. An operation whose result is unused, that
 no token names and that is [`removable`](@ref) is erased when the driver meets it, so
 that `one_use` counts what is live. `constant(driver, v)` says what constant a value is
 known to be (`\$(v)` patterns), `result_type(driver, h, args, root)` the type of an
 operation of head `h` a right-hand side makes inside the outermost one (`root` is the
 matched operation's result); `context` is for the rules' guards and functions
 (`driver.context`).
+
+`max_rewrites` bounds a rule set that does not reach a fixed point (two rules that undo
+each other): once that many have fired, `rewrite!` returns with the edits made so far,
+and rules that could still fire, or unused operations it would have erased, may remain;
+the IR is as valid as the rules left it. A count equal to `max_rewrites` does not tell
+whether a fixed point was reached. Erasing unused operations does not count.
 """
 function rewrite!(ir::IR, rules::AbstractVector{RewriteRule}; result_type,
                   constant = nothing, context = nothing, max_rewrites::Int = 10_000)

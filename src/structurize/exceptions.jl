@@ -522,16 +522,16 @@ function reduce_try!(ir::IR, cfg::Op, H::Handlers, enter::Op)
     construct = union(ti.R, ti.H)
     defs = defined_in(ir, g, construct)
     past = setdiff(dominated(g, K, 1:length(g.blocks)), construct)
-    function reads()
-        escaping = Value[]
+    function reads(defs)
+        found = Value[]
         for y in sort!(collect(past)), (op, i) in block_words(ir, g.blocks[y])
             o = word(ir, op, i)
-            isvalue(o) && haskey(defs, value(o)) && !(value(o) in escaping) &&
-                push!(escaping, value(o))
+            isvalue(o) && haskey(defs, value(o)) && !(value(o) in found) &&
+                push!(found, value(o))
         end
-        return escaping
+        return found
     end
-    escaping = reads()
+    escaping = reads(defs)
     # a value that may not cross a transfer (`carriable`) is evaluated again where it is
     # read instead, if the layer can (`rematerialize!`); what that reads is read there
     for v in filter(v -> !carriable(ir.ext, ir, v), escaping)
@@ -546,7 +546,7 @@ function reduce_try!(ir::IR, cfg::Op, H::Handlers, enter::Op)
     end
     if any(v -> !carriable(ir.ext, ir, v), escaping)
         defs = defined_in(ir, g, construct)     # (it may have evaluated a binding first)
-        escaping = reads()
+        escaping = reads(defs)
     end
     isempty(escaping) && return
     into = [(src, e) for src in 1:length(g.blocks) for (e, s) in zip(g.edges[src], g.succs[src]) if s == K]

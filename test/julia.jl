@@ -1,12 +1,11 @@
 # The Julia layer in `:cfg` form: import from `IRCode`, export back, and what survives.
 
-using RegionIR: IR, ROOT, Literal, Absent, kind, ops, regions, operands, arguments, results,
-                unpack, isvalue, isliteral, isbinding, istoken, literal, globalref, token,
-                attributes, terminator, edges, target, walk, verify, lattice,
-                known_constant, callee, source_location, julia_info, ImportError,
-                structurize, code_structured,
-                K_CFG, K_BR, K_CONDBR, K_RETURN, K_JL_CALL, K_JL_VALUE, K_JL_UPSILON,
-                K_JL_PHIC, K_JL_ENTER, K_JL_PI, K_JL_INVOKE
+using RegionIR: IR, ROOT, Literal, Absent, kind, ops, regions, operands, arguments,
+                results, unpack, isvalue, isliteral, isbinding, istoken, literal,
+                globalref, token, attributes, terminator, edges, target, walk, verify,
+                lattice, known_constant, callee, source_location, julia_info, ImportError,
+                structurize, code_structured, K_CFG, K_BR, K_CONDBR, K_RETURN, K_JL_CALL,
+                K_JL_VALUE, K_JL_UPSILON, K_JL_PHIC, K_JL_ENTER, K_JL_PI, K_JL_INVOKE
 using Core: SSAValue, GotoNode, GotoIfNot, ReturnNode, PhiNode, PiNode, Argument
 using Base.ScopedValues
 
@@ -162,6 +161,9 @@ const JL_TRUE = true
     @test kind(ir, terminator(ir, regions(ir, cfg)[1])) == K_CONDBR
     call = first(ops_of(ir, K_JL_CALL))
     g, z, x = operands(ir, call)
+    # a call's parts by role: the callee, then the arguments
+    @test RegionIR.operand(ir, call, :callee) == g
+    @test operands(ir, call, :args) == [z, x]
     # a binding reference, or the binding partition Julia 1.14 resolves it to
     @test g isa GlobalRef ? g == GlobalRef(Base, :slt_int) : g isa Literal
     @test z isa Literal && z.value === 0
@@ -463,9 +465,9 @@ end
         ir = IR([Any, Bool])
         _, c = arguments(ir, ROOT)
         b = RegionIR.Builder(ir)
-        RegionIR.cfg!(b, [Type[], Type[Int for _ in 1:nargs]]) do (b1, b2), cfg
+        cfg!(b, [Type[], Type[Int for _ in 1:nargs]]) do (b1, b2), cfg
             r2 = regions(ir, cfg)[2]
-            RegionIR.condbr!(b1, c, r2 => args[1], r2 => args[2])
+            condbr!(b1, c, r2 => args[1], r2 => args[2])
             RegionIR.return!(b2, nargs == 0 ? Literal(0) : only(arguments(ir, r2)))
         end
         RegionIR.unreachable!(b)
@@ -601,8 +603,7 @@ end
                                     RegionIR.parent(r, u) == RegionIR.entry_region(target(r, edges(r, op)[1])),
                                ups), all_ops(r)))
     skip = edges(r, br)[2]
-    RegionIR.replace_terminator!(r, RegionIR.parent(r, br), K_BR;
-                                 edges = ((target(r, skip), [o for o in arguments(r, skip)]),))
+    RegionIR.replace!(r, br, K_BR; edges = ((target(r, skip), [o for o in arguments(r, skip)]),))
     verify(r; profile = :cfg)
     back = CC.IRCode(r)
     CC.verify_ir(back)
@@ -707,7 +708,7 @@ end
     function enter_to_one_block(handler_arg)
         ir = IR([Any])
         b = RegionIR.Builder(ir)
-        RegionIR.cfg!(b, [Type[], Type[Int]]) do (b1, b2), cfg
+        cfg!(b, [Type[], Type[Int]]) do (b1, b2), cfg
             r2 = regions(ir, cfg)[2]
             en = RegionIR.add!(b1, K_JL_ENTER; types = (Any,),
                                edges = ((RegionIR.entry(r2), (Literal(1),)),
@@ -785,7 +786,7 @@ end
     # nor have the operations of other dialects
     t = IR([Int])
     b = RegionIR.Builder(t)
-    a = RegionIR.add!(b, RegionIR.K_TEST_ADD, arguments(t, ROOT)[1], Literal(1); types = (Int,))
+    a = RegionIR.add!(b, K_TEST_ADD, arguments(t, ROOT)[1], Literal(1); types = (Int,))
     @test_throws ArgumentError statement(t, a)
 end
 
@@ -809,6 +810,14 @@ end
     @test stack[1] isa RegionIR.SourceLocation
     # what import adds has no location
     @test source_location(r, first(ops(r, ROOT))) == RegionIR.SourceLocation[]
+    # nor has IR built by hand under a layer made without debug information (cuTile's tests)
+    h = IR(Any[Int])
+    local ret
+    RegionIR.batch!(h) do
+        RegionIR.setlayer!(h, RegionIR.JuliaInfo(Any[Int], Any[], Expr[], nothing, nothing))
+        ret = RegionIR.return!(RegionIR.Builder(h), arguments(h, ROOT)[1])
+    end
+    @test source_location(h, ret) == RegionIR.SourceLocation[]
 end
 
 end

@@ -4,9 +4,8 @@
 # validator does not check every rule; where it accepts what the profile refuses, the
 # row records the gap.
 
-using RegionIR: IR, ROOT, Builder, Literal, arguments, regions, results, verify, add!,
-                if!, loop!, block!, cfg!, try!, yield!, break!, continue!, return!,
-                unreachable!, K_IF, K_LOOP
+using RegionIR: IR, ROOT, Builder, Literal, arguments, regions, results, verify, add!, if!,
+                loop!, yield!, break!, continue!, return!, unreachable!, K_IF, K_LOOP
 import IRStructurizer as Old
 
 # Build `ir` through `f(b, c)` (the root's builder and its `Bool` argument), unchecked:

@@ -4,16 +4,13 @@
 
 using Random
 using RegionIR: IR, Op, Value, Region, Use, Edge, Slot, Literal, Absent, Token, Builder,
-                add!, value!, if!, loop!, block!, cfg!, yield!, br!, condbr!, continue!,
-                break!, return!, unreachable!, verify, ROOT, arguments, operands,
-                results, regions, kind, ops, terminator, def, ResultOf, type,
-                unpack, edges, target, entry, completion, signature, binding, incoming,
-                before, after, at_start, uses, users, nuses, setoperand!, replace_uses!,
-                replace!, replace_terminator!, erase!, move!, move_body!, redirect!, add_input!, settype!,
-                setattributes!, batch!, walk, isalive, VerifierError,
-                K_IF, K_LOOP, K_BLOCK, K_CFG, K_BR, K_CONDBR, K_YIELD, K_TEST_ADD, K_TEST_MUL,
-                K_TEST_LT, K_TEST_EFFECT, K_TEST_OPAQUE, K_TEST_PAIR, K_TEST_SCALE,
-                K_TEST_REF
+                add!, value!, if!, loop!, yield!, continue!, break!, return!, unreachable!,
+                verify, ROOT, arguments, operands, results, regions, kind, ops, terminator,
+                def, ResultOf, type, unpack, edges, target, entry, completion, signature,
+                binding, incoming, before, after, at_start, uses, users, nuses,
+                setoperand!, replace_uses!, replace!, erase!, move!, move_body!, redirect!,
+                add_input!, settype!, setattributes!, batch!, walk, isalive, VerifierError,
+                K_IF, K_LOOP, K_BLOCK, K_CFG, K_BR, K_CONDBR, K_YIELD
 
 index_ok(ir) = isempty(RegionIR.check_useindex(ir))
 well_formed(ir) = isempty(verify(ir; throw = false)) && index_ok(ir)
@@ -591,6 +588,13 @@ end
         @test target(ir, only(edges(ir, brk))) == completion(s.lp)
         replace!(ir, s.lp, K_LOOP, s.z)
         @test well_formed(ir)
+        # a try takes the regions of an `if` (a body and a handler), not those of a cfg
+        # of four blocks (its optional handler aside, its regions are fixed)
+        @test replace!(ir, s.ifop, RegionIR.K_TRY; types = (Int,)) === s.ifop
+        @test length(regions(ir, s.ifop)) == 2 && well_formed(ir)
+        cir, _ = sample_cfg()
+        cfg = first(all_ops(cir))
+        @test refused(() -> replace!(cir, cfg, RegionIR.K_TRY; types = (Int,)), cir)
         # a token holds on to what it names, from outside or from a region it keeps
         ref = RegionIR.insert!(ir, before(yop), K_TEST_REF, Token(tmp))
         @test refused(() -> replace!(ir, tmp, K_TEST_PAIR, s.x, Literal(1); types = (Int, Int)), ir)
@@ -599,17 +603,17 @@ end
         @test refused(() -> replace!(ir, s.lp, K_LOOP, s.x), ir)
         erase!(ir, ref)
         # a terminator, whose edges must fit their targets, which own regions
-        @test refused(() -> replace_terminator!(ir, ROOT, RegionIR.K_RETURN, s.x;
-                                                edges = ((RegionIR.function_exit, (s.x,)),)), ir)
         ret = terminator(ir, ROOT)
+        @test refused(() -> replace!(ir, ret, RegionIR.K_RETURN, s.x;
+                                     edges = ((RegionIR.function_exit, (s.x,)),)), ir)
         @test refused(() -> replace!(ir, ret, RegionIR.K_BREAK; edges = ((completion(ret), ()),)), ir)
         @test refused(() -> replace!(ir, ret, RegionIR.K_BREAK; edges = ((completion(yop), ()),)), ir)
         @test refused(() -> replace!(ir, ret, K_TEST_ADD, s.x, s.x; types = (Int,)), ir)
         # ... and whose edges may come and go
-        @test replace_terminator!(ir, ROOT, RegionIR.K_UNREACHABLE) === ret
+        @test replace!(ir, ret, RegionIR.K_UNREACHABLE) === ret
         @test isempty(edges(ir, ret)) && well_formed(ir)
-        @test replace_terminator!(ir, ROOT, RegionIR.K_RETURN, s.x;
-                                  edges = ((RegionIR.function_exit, ()),)) === ret
+        @test replace!(ir, ret, RegionIR.K_RETURN, s.x;
+                       edges = ((RegionIR.function_exit, ()),)) === ret
         @test length(edges(ir, ret)) == 1 && well_formed(ir)
         # a two-way branch becomes a jump
         ir, s = sample_cfg()
@@ -849,7 +853,6 @@ end
     @test refused(() -> redirect!(ir, Edge(t2, 3), entry(regions(ir, cfg)[4]), [s.x]), ir)
     ret = terminator(ir, ROOT)
     @test refused(() -> redirect!(ir, Edge(ret, 1), RegionIR.Target(0x03, 42), []), ir)
-    @test refused(() -> replace_terminator!(ir, Region(Int32(999)), RegionIR.K_UNREACHABLE), ir)
 
     # arguments of the wrong kind
     ir, s = sample()
@@ -893,7 +896,7 @@ end
     return!(b, only(results(ir, cfg)))
     verify(ir)
     r3, r4 = regions(ir, cfg)[3:4]
-    @test has(problems_after(() -> replace_terminator!(ir, r3, K_BR; edges = ((entry(r4), ()),)), ir),
+    @test has(problems_after(() -> replace!(ir, terminator(ir, r3), K_BR; edges = ((entry(r4), ()),)), ir),
               "not visible")
     # b1 branches to b2 or b5, b5 to b2; b2 defines y and goes through b3 to b4, which
     # uses y: sending b5 to b3 instead leaves b4's immediate dominator (b3) as it was, but

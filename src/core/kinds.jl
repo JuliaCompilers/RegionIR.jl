@@ -56,17 +56,19 @@ The region-owner interface: the transfers into and between an operation's region
 terminator shows, which a dialect whose kinds own regions describes when it registers
 them. Generic passes and the verifier derive everything from it ([`transfers`](@ref),
 [`incoming`](@ref), [`edges`](@ref) of a `yield`); it is not what a pass calls. Each
-function answers with an indexable collection that has a length (a tuple, a range, a
-vector or a view), which is read and not kept: a tuple or a range allocates least.
+function answers with a collection indexed from 1 that has a length (a tuple, a range, a
+vector or a view), which is read and not kept: a tuple or a range allocates least. The
+callbacks answer for every number of regions the kind allows (see `min_regions` in
+[`register_kind!`](@ref)).
 
 - `entry_successors(ir, op)`: the `Target`s control can go to when `op` is reached.
-- `entry_operands(ir, op, target)`: the indices of `op`'s operands forwarded when it
-  transfers to `target`, in order, binding the slots of `target` that `op` does not
+- `entry_operands(ir, op, target)`: the indices (`Int`s) of `op`'s operands forwarded
+  when it transfers to `target`, in order, binding the slots of `target` that `op` does not
   produce itself.
 - `region_successors(ir, op, r)`: the `Target`s control can go to when the owner-directed
   terminator (`yield`) of region `r` runs. Empty if `r` cannot yield. The terminator
   forwards the same operands to every successor.
-- `produced(ir, op, target)`: the slots (indices into its signature) of `target` that `op`
+- `produced(ir, op, target)`: the slots (`Int` indices into its signature) of `target` that `op`
   produces itself rather than receiving them by forwarding (a counted loop's induction
   variable).
 - `reentry(ir, op)`: the `Region`s a `continue` may re-enter.
@@ -107,6 +109,7 @@ struct KindInfo
     nresults::Int                       # -1: any number, fixed at creation
     attributes::Vector{Pair{Symbol, Type}}
     nregions::Int                       # -1: any number, fixed at creation
+    min_regions::Int                    # the regions after this many are optional
     region_names::Vector{Symbol}        # empty, or one name per region
     terminator::TerminatorClass
     edges::Vector{EdgeClass}            # EXPLICIT: the class of each edge
@@ -123,7 +126,7 @@ end
 # Registration copies the table (doubling it when it would be more than half full) and
 # publishes the copy, so lookups take no lock.
 const NO_KINDINFO = KindInfo(NO_KIND, :none, :none, OperandRole[], 0, Pair{Symbol, Type}[],
-                             0, Symbol[], NOT_TERMINATOR, EdgeClass[], 0, 1, nothing, nothing,
+                             0, 0, Symbol[], NOT_TERMINATOR, EdgeClass[], 0, 1, nothing, nothing,
                              nothing)
 mutable struct KindTable
     @atomic slots::Vector{KindInfo}
@@ -189,9 +192,8 @@ end
 
 """
     register_kind!(dialect, name; operands=[], results=0, attributes=[], regions=0,
-                   terminator=NOT_TERMINATOR, edges=[], min_edges=length(edges),
-                   forwarded=1, owner=nothing, check=nothing, removable=false,
-                   summary) -> Kind
+                   min_regions, terminator=NOT_TERMINATOR, edges=[], min_edges=length(edges),
+                   forwarded=1, owner=nothing, check=nothing, summary) -> Kind
 
 Register a kind. Registering the same kind again with an identical description returns
 the existing kind. A package registers its dialect from `__init__`; its kinds are
@@ -201,7 +203,10 @@ cannot both be registered, so a registered kind's number is its name.
 
 Operands are `OperandRole`s or symbols; a name ending in `...` is variadic. `results` and
 `regions` are counts, or `-1` for a count fixed when the operation is created; `regions`
-may instead name each region (`[:then, :else]`). The names of the operand roles and
+may instead name each region (`[:then, :else]`), and then the regions after the first
+`min_regions` (by default all of them are required) are optional: an operation has the
+first `n` of them, `min_regions <= n <= length(regions)` (`core.try`'s handler). The
+names of the operand roles and
 regions are how a pass reads the parts of an operation ([`operand`](@ref),
 [`operands`](@ref), [`region`](@ref)); within each list they must differ.
 `attributes` lists the names and types of the kind's attributes. `check(ir, op)`, if
@@ -235,23 +240,28 @@ operands a terminator passes on (an owner-directed one's from `forwarded` on, an
 explicit one's edge arguments) are used for nothing else: a pass may drop one whose slot
 nothing needs, unless evaluating it does something (see [`effects`](@ref)). An operand
 its own action uses is one it does not forward. The default claims nothing: not removable,
-not speculatable, not repeatable, `:write`. `removable = true` is short for a summary
-that claims only that.
+not speculatable, not repeatable, `:write`.
 """
 function register_kind!(dialect::Symbol, name::Symbol;
                         operands = OperandRole[], results::Int = 0,
                         attributes = Pair{Symbol, Type}[], regions = 0,
+                        min_regions::Union{Nothing, Int} = nothing,
                         terminator::TerminatorClass = NOT_TERMINATOR,
                         edges = EdgeClass[], min_edges::Int = length(edges),
                         forwarded::Int = 1,
                         owner::Union{Nothing, RegionOwner} = nothing,
-                        check = nothing, removable::Bool = false,
-                        summary = nothing)
+                        check = nothing, summary = nothing)
     roles = OperandRole[r isa OperandRole ? r : _role(r) for r in operands]
     allunique(r.name for r in roles) || error("$dialect.$name: two operand roles have the same name")
     region_names = regions isa Integer ? Symbol[] : Symbol[r for r in regions]
     allunique(region_names) || error("$dialect.$name: two regions have the same name")
     regions = regions isa Integer ? Int(regions) : length(region_names)
+    if min_regions === nothing
+        min_regions = max(regions, 0)
+    else
+        !isempty(region_names) && 0 <= min_regions <= regions ||
+            error("$dialect.$name: `min_regions` is for named regions, between 0 and their number")
+    end
     for (i, r) in enumerate(roles)
         r.variadic && i != length(roles) &&
             error("$dialect.$name: variadic operand role `$(r.name)` must come last")
@@ -280,10 +290,8 @@ function register_kind!(dialect::Symbol, name::Symbol;
 
     occursin('.', String(dialect)) && error("a dialect name cannot contain `.`: $dialect")
     k = Kind(kind_id(dialect, name))
-    removable && summary !== nothing &&
-        error("$dialect.$name: give `removable` in the `summary`")
     if summary === nothing
-        summary = Summary((removable, false, false, :write))
+        summary = Summary((false, false, false, :write))
     elseif summary isa NamedTuple
         summary = check_summary(dialect, name, summary)
     end
@@ -296,6 +304,7 @@ function register_kind!(dialect::Symbol, name::Symbol;
                 error("kinds $dialect.$name and $(old.dialect).$(old.name) have the same number")
             same = old.operands == roles && old.nresults == results &&
                    old.attributes == attrs && old.nregions == regions &&
+                   old.min_regions == min_regions &&
                    old.region_names == region_names &&
                    old.terminator == terminator && old.edges == edges &&
                    old.min_edges == min_edges && old.forwarded == forwarded &&
@@ -313,7 +322,8 @@ function register_kind!(dialect::Symbol, name::Symbol;
         else
             new = copy(slots)
         end
-        new[i] = KindInfo(k, dialect, name, roles, results, attrs, regions, region_names,
+        new[i] = KindInfo(k, dialect, name, roles, results, attrs, regions, min_regions,
+                          region_names,
                           terminator,
                           edges, min_edges, forwarded, owner, check, summary)
         @atomic :release KINDS.slots = new
@@ -359,7 +369,19 @@ macro k_str(s)
     return Kind(kind_id(d, n))
 end
 
+"""
+    isterminator(kind) -> Bool
+
+Whether operations of `kind` end a region and transfer control ([`edges`](@ref)). Every
+region ends in exactly one terminator, which [`terminator`](@ref) gives.
+"""
 isterminator(k::Kind) = kindinfo(k).terminator != NOT_TERMINATOR
+"""
+    ownsregions(kind) -> Bool
+
+Whether operations of `kind` own regions, which they enter and leave through their
+region-owner interface (see [`RegionOwner`](@ref)): an `if`, a loop, a `try`, a `cfg`.
+"""
 ownsregions(k::Kind) = kindinfo(k).owner !== nothing
 
 

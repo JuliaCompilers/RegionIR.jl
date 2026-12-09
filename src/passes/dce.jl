@@ -58,7 +58,7 @@ function dce!(ir::IR)
         push!(get!(Vector{Transfer}, L.into, tr.target), tr)
         src = tr.source
         if src isa Edge && isexplicit(ir, src.op)
-            o = target_owner(ir, tr.target)
+            o = owner(ir, tr.target)
             o === nothing || push!(get!(Vector{Op}, L.exits, o), src.op)
         end
         isexit(tr.target) && continue
@@ -72,7 +72,7 @@ function dce!(ir::IR)
         if isterminator(k)
             (isexplicit(ir, op) &&
              (ir.op_nedges[op.id] == 0 ||
-              any(e -> target_owner(ir, target(ir, e)) === nothing, edges(ir, op))) ||
+              any(e -> owner(ir, target(ir, e)) === nothing, edges(ir, op))) ||
              !effects(ir, op).removable) && mark_op!(L, op)
         elseif !effects(ir, op).removable
             mark_op!(L, op)

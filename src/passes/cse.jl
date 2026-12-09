@@ -27,6 +27,14 @@ Base.hash(a::Same, h::UInt) = hash(objectid(a.x), h)
 Replace each operation that computes the same as an operation visible before it, and
 touches no memory, by that operation (see the top of `src/passes/cse.jl`). Returns how
 many operations went.
+
+It merges what [`effects`](@ref) says is removable, repeatable and touches no memory: a
+consumer's own kinds whose summaries say so, and of Julia's statements those whose
+operands are values and data. On Julia IR as imported, nearly every call names its
+function through a binding (`Base.add_int`), which `effects` counts as a memory read, so
+`cse!` merges few of them (484 of 150,708 calls in a sweep of Base's functions with
+Julia 1.13); it serves a consumer that converts its calls to kinds of its own, or names
+their functions by literals.
 """
 function cse!(ir::IR)
     n = Ref(0)

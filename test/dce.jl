@@ -1,11 +1,10 @@
 # Dead-code elimination (src/passes/dce.jl): what goes, what stays, and the IR verifies
 # after it.
 
-using RegionIR: IR, Op, Builder, Literal, Token, ROOT, add!, value!, if!, loop!, block!,
-                cfg!, yield!, br!, condbr!, continue!, break!, return!, unreachable!,
-                arguments, results, regions, operands, kind, walk, verify, isalive, dce!,
-                removable, K_TEST_ADD, K_TEST_LT, K_TEST_EFFECT, K_TEST_OPAQUE, K_TEST_REF,
-                K_IF, K_LOOP, K_BLOCK
+using RegionIR: IR, Op, Builder, Literal, Token, ROOT, add!, value!, if!, loop!, yield!,
+                continue!, break!, return!, unreachable!, arguments, results, regions,
+                operands, kind, walk, verify, isalive, dce!, removable, K_IF, K_LOOP,
+                K_BLOCK
 
 dce_ops(ir) = (out = Op[]; walk(op -> push!(out, op), ir); out)
 dce_count(ir, k) = count(op -> kind(ir, op) == k, dce_ops(ir))
@@ -19,7 +18,7 @@ const DCE_PICK = RegionIR.register_kind!(:ext, :dce_pick; operands = [:x], regio
         entry_successors = (ir, op) -> [RegionIR.entry(regions(ir, op)[RegionIR.attributes(ir, op).arm])],
         entry_operands = (ir, op, t) -> [1],
         region_successors = (ir, op, r) -> [RegionIR.completion(op)]),
-    removable = true)
+    summary = (; removable = true, speculatable = false, repeatable = false, memory = :write))
 
 # An explicit terminator without edges that owns a region, which yields its result.
 const DCE_TERM = RegionIR.register_kind!(:ext, :dce_term; results = 1, regions = 1,
@@ -343,6 +342,23 @@ dce_checked(x) = (x > 0 || throw(ArgumentError("not positive")); x)
     RegionIR.replace!(ir, thr, RegionIR.K_JL_CALL, operands(ir, thr)...; types = (Union{},),
                       flags = UInt32(Core.Compiler.IR_FLAGS_REMOVABLE))
     @test !removable(ir, thr)
+end
+
+dce_half(x::Int, y::Int) = (q = x ÷ 2; q + y)
+
+@testset "changing what an operation computes drops what was known of it" begin
+    # `x ÷ 2` cannot throw, and inference says so; made `x ÷ y` by `replace!`, the
+    # division is no longer removable, and an unused one stays to throw
+    ir, _ = only(RegionIR.code_structured(dce_half, (Int, Int)))
+    x, y = arguments(ir, ROOT)[2:3]
+    d = only(op for op in dce_ops(ir) if RegionIR.callee(ir, op) == Some(Base.checked_sdiv_int))
+    @test removable(ir, d)
+    RegionIR.replace!(ir, d, RegionIR.K_JL_CALL, GlobalRef(Base, :checked_sdiv_int), x, y)
+    @test !removable(ir, d)
+    RegionIR.replace_uses!(ir, only(results(ir, d)) => Literal(0))
+    dce!(ir)
+    @test RegionIR.isalive(ir, d)
+    @test_throws DivideError rt_lower(Core.Compiler.IRCode(ir))(1, 0)
 end
 
 end

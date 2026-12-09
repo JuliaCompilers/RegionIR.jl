@@ -203,7 +203,7 @@ function lift_exits!(ir::IR, cfg::Op, H::Union{Nothing, Handlers} = nothing)
             nres = length(results(ir, cfg))
             L.wrap = add!(b, K_BLOCK; regions = 1)
             move_bindings!(ir, completion(cfg), 1:nres, completion(L.wrap))
-            b = Builder(ir, at_end(only(regions(ir, L.wrap))); loc)
+            b = Builder(ir, at_end(region(ir, L.wrap, :body)); loc)
         else
             foreach(op -> discard!(ir, op), collect_after(ir, cfg))
             b = Builder(ir, at_end(ir.op_parent[cfg.id]); loc)
@@ -317,7 +317,7 @@ function tree!(L::Lift, x::Int, b::Builder, init::Union{Nothing, Vector{Operand}
     if L.header[x]
         loc = loc_of_block(ir, a.blocks[x], b.loc)
         lp = emit!(b, K_LOOP, Vector{Any}(init); regions = 1, loc)
-        body = only(regions(ir, lp))
+        body = region(ir, lp, :body)
         move_bindings!(ir, entry(a.blocks[x]), eachindex(args), entry(body))
         L.stats.loops += 1
         push!(L.frames, Frame(FRAME_LOOP, x, lp))
@@ -352,7 +352,7 @@ function bind_inputs!(ir::IR, subst::Dict{Value, Operand}, stats::LiftStats, r::
     end
     isempty(kept) && return
     blk = emit!(b, K_BLOCK, NO_ANYS, NO_ANYS; regions = 1, loc)
-    emit!(Builder(ir, at_end(only(regions(ir, blk)))), K_YIELD, Vector{Any}(init[kept]);
+    emit!(Builder(ir, at_end(region(ir, blk, :body))), K_YIELD, Vector{Any}(init[kept]);
           loc)
     move_bindings!(ir, entry(r), kept, completion(blk))
     stats.retaining += 1
@@ -385,7 +385,7 @@ function within!(L::Lift, x::Int, k::Int, b::Builder)
         L.header[y] || move_bindings!(ir, entry(a.blocks[y]), eachindex(args), completion(blk))
         L.stats.blocks += 1
         push!(L.frames, Frame(FRAME_BLOCK, y, blk))
-        run!(L, Step(STEP_WITHIN, x, k + 1, Builder(ir, at_end(only(regions(ir, blk))); loc = b.loc),
+        run!(L, Step(STEP_WITHIN, x, k + 1, Builder(ir, at_end(region(ir, blk, :body)); loc = b.loc),
                      nothing, NO_EDGE_))
         pop!(L.frames)
     end
@@ -455,7 +455,7 @@ function branch!(L::Lift, x::Int, k::Int, b::Builder)
     loc, flags = ir.op_loc[t.id], ir.op_flags[t.id]
     if isretreating(a, x, y)
         lp = frame_op(L, FRAME_LOOP, y)
-        body = only(regions(ir, lp))
+        body = region(ir, lp, :body)
         emit!(b, K_CONTINUE; edges = EdgeSpec[(entry(body), Vector{Any}(args))], loc, flags)
         count_slots!(L, args)
     elseif L.label[y]

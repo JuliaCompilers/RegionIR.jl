@@ -20,12 +20,10 @@
 
 Add, through `b`, an operation testing whether the `Int` value `d` is `k`, with a
 `Bool` result; called by the multiplexer of the lifts for the layer whose data
-`ir.ext` is. The core provides it for IR of the `test` dialect (`ext === nothing`).
+`ir.ext` is (the Julia layer's is in `julia/facts.jl`).
 """
-function discriminator_test!(@nospecialize(ext), b::Builder, d::Value, k::Int)
-    ext === nothing || error("the multiplexer needs `discriminator_test!` for $(typeof(ext))")
-    return value!(b, K_TEST_EQ, d, Literal(k); type = Bool)
-end
+discriminator_test!(@nospecialize(ext), b::Builder, d::Value, k::Int) =
+    error("the multiplexer needs `discriminator_test!` for $(typeof(ext))")
 
 ## the multiplexer
 
@@ -122,7 +120,7 @@ function dispatch!(ir::IR, m::Mux; excluded = (), from::Region = m.block)
     for (i, e) in enumerate(targets)
         b = Builder(ir, at_end(cur))
         if i == length(targets)
-            br!(b, e, slice(ir, m, e)...)
+            add!(b, K_BR; edges = ((entry(e), slice(ir, m, e)),))
         else
             c = discriminator_test!(ir.ext, b, arguments(ir, m.block)[m.disc], entry_index(m, e))
             if i == length(targets) - 1

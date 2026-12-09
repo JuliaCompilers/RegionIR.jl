@@ -137,13 +137,20 @@ end
     region(ir, op, name::Symbol) -> Region
 
 The region of `op` its kind names `name`: `region(ir, iff, :then)`,
-`region(ir, wh, :after)`. Throws for a name the kind does not have.
+`region(ir, wh, :after)`, `region(ir, lp, :body)`. Throws for a name the kind does not
+have, and for an optional region `op` does not have (the handler of a `try` that only
+sets a scope: ask `length(regions(ir, op))` first).
 """
 function region(ir::IR, op::Op, name::Symbol)
     checkop(ir, op)
     names = kindinfo(ir.op_kind[op.id]).region_names
     for i in eachindex(names)
-        @inbounds names[i] === name && return regions(ir, op)[i]
+        if @inbounds names[i] === name
+            rs = regions(ir, op)
+            i <= length(rs) ||
+                throw(ArgumentError("this $(ir.op_kind[op.id]) has no region `$name`"))
+            return rs[i]
+        end
     end
     throw(ArgumentError("$(ir.op_kind[op.id]) has no region `$name`"))
 end
@@ -212,14 +219,20 @@ end
 
 """
     ResultOf(op, k)
-    ArgumentOf(region, k)
 
-The definition of a value: result `k` of an operation, or argument `k` of a region.
+The definition of a value that is result `k` of operation `op` (see [`def`](@ref)).
 """
 struct ResultOf
     op::Op
     k::Int
 end
+"""
+    ArgumentOf(region, k)
+
+The definition of a value that is argument `k` of `region` (see [`def`](@ref)): of the
+function for [`ROOT`](@ref), of a block of a `cfg`, of a loop's body (the first argument
+of an `scf.for` body is its induction variable, which the loop produces itself).
+"""
 struct ArgumentOf
     region::Region
     k::Int
@@ -246,8 +259,19 @@ function defining_op(ir::IR, x::Value)
 end
 defining_op(::IR, @nospecialize(x)) = nothing
 
-"""The region in which `v` is defined."""
+"""
+    def_region(ir, v) -> Region
+
+The region in which `v` is defined: the one its defining operation sits in, or the region
+whose argument it is. "Is `v` defined outside loop `lp`" is
+`!any(r -> encloses(ir, r, def_region(ir, v)), regions(ir, lp))`. Containment is what it
+answers, not visibility (DESIGN §3.5): `v` is visible only after its definition in that
+region and the regions nested in it ([`encloses`](@ref)), a result not inside the regions
+of its own operation, and between the blocks of a `cfg` by dominance; [`verify`](@ref)
+checks that.
+"""
 function def_region(ir::IR, v::Value)
+    isalive(ir, v) || throw(ArgumentError("$v does not exist or was erased"))
     d = ir.val_def[v.id]
     return d > 0 ? ir.op_parent[d] : Region(-d)
 end
@@ -452,7 +476,11 @@ end
 
 Whether `op` may also run where it did not run before (hoisted out of a branch or a loop),
 and then gives the same result as where it did ([`effects`](@ref)). An operation that owns
-regions is not speculatable.
+regions is not speculatable. Julia's statements are speculatable only where the kind and
+the operand types prove it (total intrinsics, `===`), never from inference's flags, which
+hold where it saw the statement. It says nothing about memory order (whether moving `op`
+across another conflicts, see [`interferes`](@ref)), nor about whether its operands are
+visible where it would run, which a pass checks itself ([`def_region`](@ref)).
 """
 function speculatable(ir::IR, op::Op)
     checkop(ir, op)
@@ -503,7 +531,7 @@ function stays_inside(ir::IR, t::Op, op::Op)
     for e in edges(ir, t)
         tg = target(ir, e)
         isexit(tg) && return false
-        o = iscompletion(tg) ? Op(tg.id) : owner(ir, Region(tg.id))
+        o = owner(ir, tg)
         o === nothing && return false
         o == op || any(r -> encloses(ir, r, ir.op_parent[o.id]), regions(ir, op)) ||
             return false

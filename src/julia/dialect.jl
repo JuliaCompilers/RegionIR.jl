@@ -72,14 +72,16 @@ end
 value_summary(ir::IR, op::Op) = (; julia_summary(ir, op)..., memory = :none)
 
 function register_head!(head::Symbol, class::CodecClass; name::Symbol = head,
-                        summary = julia_summary)
-    k = register_kind!(:julia, name; operands = [VARIADIC], results = 1, summary)
+                        operands = [VARIADIC], summary = julia_summary)
+    k = register_kind!(:julia, name; operands, results = 1, summary)
     CODECS[head] = Codec(k, class)
     HEAD_OF[k] = head
     return k
 end
 
-register_head!(:call, OPERANDS; summary = julia_call_summary)
+# A call's operands are the function it calls (`callee`) and its arguments (`args`).
+const CALL_ROLES = [:callee, VARIADIC]
+register_head!(:call, OPERANDS; operands = CALL_ROLES, summary = julia_call_summary)
 for head in (:new, :splatnew, :foreigncall, :isdefined, :copyast,
              :throw_undef_if_not, :cfunction, :leave,
              :gc_preserve_begin, :gc_preserve_end, :new_opaque_closure)
@@ -100,11 +102,11 @@ const K_JL_THE_EXCEPTION = Kind(:julia, :the_exception)
 const K_JL_GC_PRESERVE_BEGIN = Kind(:julia, :gc_preserve_begin)
 
 # `invoke` keeps its target (a `MethodInstance` or `CodeInstance`) as an attribute; its
-# operands are the callee and the arguments. `invoke_modify` is the same shape.
-const K_JL_INVOKE = register_kind!(:julia, :invoke; operands = [VARIADIC], results = 1,
+# operands are those of a call. `invoke_modify` is the same shape.
+const K_JL_INVOKE = register_kind!(:julia, :invoke; operands = CALL_ROLES, results = 1,
                                    attributes = [:target => Any],
                                    summary = julia_call_summary)
-const K_JL_INVOKE_MODIFY = register_kind!(:julia, :invoke_modify; operands = [VARIADIC],
+const K_JL_INVOKE_MODIFY = register_kind!(:julia, :invoke_modify; operands = CALL_ROLES,
                                           results = 1, attributes = [:target => Any],
                                           summary = julia_summary)
 
@@ -193,9 +195,8 @@ function pop_problems(ir::IR, op::Op,
             return String[]
         return ["the enter it names does not dominate it"]
     elseif k == K_TRY
-        rs = regions(ir, t)
-        length(rs) == 2 || return ["it names a try without a handler"]
-        encloses(ir, rs[2], ir.op_parent[op.id]) && return String[]
+        length(regions(ir, t)) == 2 || return ["it names a try without a handler"]
+        encloses(ir, region(ir, t, :handler), ir.op_parent[op.id]) && return String[]
         return ["it is not in the handler of the try it names"]
     end
     return ["it names $k, not an enter or try"]

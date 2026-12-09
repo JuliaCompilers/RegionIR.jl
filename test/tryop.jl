@@ -6,11 +6,10 @@
 
 using RegionIR: IR, ROOT, Builder, Literal, Absent, Token, Cell, add!, value!, result,
                 arguments, regions, results, operands, verify, entry, completion,
-                entry_successors, region_successors, users, uses, walk, kind,
-                try!, cell!, cell_set!, cell_get!, if!, loop!, yield!, break!, continue!,
-                return!, unreachable!, left_trys, edges, terminator,
-                K_TRY, K_CELL, K_CELL_SET, K_CELL_GET, K_JL_CALL, K_JL_POP_EXCEPTION,
-                K_BREAK, K_YIELD
+                entry_successors, region_successors, users, uses, walk, kind, if!, loop!,
+                yield!, break!, continue!, return!, unreachable!, left_trys, edges,
+                terminator, K_TRY, K_CELL, K_CELL_SET, K_CELL_GET, K_JL_CALL,
+                K_JL_POP_EXCEPTION, K_BREAK, K_YIELD
 
 @noinline tryop_g(x::Int) = x > 10 ? error("big: $x") : x + 1
 @noinline tryop_throw(x::Int) = error("negative: $x")
@@ -266,10 +265,11 @@ end
         return!(b, result(ir, t))
     end)
     @test occursin("carries 0 values", problems(ir))
-    # a try has a body and at most one handler, no arguments, at most one scope, which
-    # is not absent
+    # a try has no arguments, at most one scope, which is not absent (and a body and at
+    # most one handler, which construction checks)
+    @test_throws ArgumentError add!(Builder(IR(Any[Any])), K_TRY; regions = 3)
     for (scope, nregions, args) in (((Absent(),), 2, ()), ((Literal(1), Literal(2)), 2, ()),
-                                    ((), 3, ()), ((), 2, (Int,)))
+                                    ((), 2, (Int,)))
         ir = IR(Any[Any])
         b = Builder(ir)
         t = add!(b, K_TRY, scope...; regions = nregions,

@@ -72,7 +72,7 @@ const SCF_FOR_OWNER = RegionOwner(
 
 function check_scf_for(ir::IR, op::Op)
     problems = String[]
-    body = only(regions(ir, op))
+    body = region(ir, op, :body)
     args = arguments(ir, body)
     isempty(args) && return ["its body has no induction variable"]
     append!(problems, region_ends(ir, body, K_YIELD, "its body"))
@@ -108,7 +108,7 @@ end
 
 # (a counted loop terminates, by its contract)
 const K_SCF_FOR = register_kind!(:scf, :for;
-    operands = [:lower, :upper, :step, Symbol("init...")], results = -1, regions = 1,
+    operands = [:lower, :upper, :step, Symbol("init...")], results = -1, regions = [:body],
     attributes = [:inclusive => Bool], owner = SCF_FOR_OWNER, check = check_scf_for,
     summary = STRUCTURAL_REMOVABLE)
 
@@ -136,7 +136,7 @@ end
 function check_scf_condition(ir::IR, op::Op)
     r = ir.op_parent[op.id]
     o = owner(ir, r)
-    o !== nothing && ir.op_kind[o.id] == K_SCF_WHILE && first(regions(ir, o)) == r ||
+    o !== nothing && ir.op_kind[o.id] == K_SCF_WHILE && region(ir, o, :before) == r ||
         return ["only the before region of an scf.while ends in scf.condition"]
     return String[]
 end
@@ -181,7 +181,7 @@ last result.
 """
 function add_carry!(ir::IR, fo::Op, @nospecialize(T); init, next = nothing)
     check_loop(ir, fo, K_SCF_FOR)
-    body = only(regions(ir, fo))
+    body = region(ir, fo, :body)
     y = terminator(ir, body)
     y === nothing && edit_error("the body of $fo has no terminator")
     o = slot_operand(ir, init)
@@ -192,21 +192,6 @@ function add_carry!(ir::IR, fo::Op, @nospecialize(T); init, next = nothing)
     push_operand!(ir, y, something(n, Operand(arg)))
     edited!(ir)
     return arg, res
-end
-
-"""
-    remove_carry!(ir, fo, k)
-
-Remove carry `k` of `scf.for` `fo` (its body argument `k + 1`, the induction variable
-being the first, and its result `k`), with the operands that feed it. Refused while the
-result is used or the argument is used other than by being passed on to itself; a carry
-that feeds itself through other operations goes with them (see [`erase!`](@ref)).
-"""
-function remove_carry!(ir::IR, fo::Op, k::Integer)
-    check_loop(ir, fo, K_SCF_FOR)
-    body = only(regions(ir, fo))
-    1 <= k < length(arguments(ir, body)) || throw(BoundsError(results(ir, fo), k))
-    erase!(ir, Op[]; inputs = (arguments(ir, body)[k + 1], results(ir, fo)[k]))
 end
 
 """
@@ -227,18 +212,4 @@ function add_payload!(ir::IR, wh::Op, @nospecialize(T); value)
     push_operand!(ir, c, o)
     edited!(ir)
     return arg, res
-end
-
-"""
-    remove_payload!(ir, wh, k)
-
-Remove slot `k` of what the `scf.condition` of `scf.while` `wh` passes on: the after
-region's argument `k`, the loop's result `k` and the condition's operand for it. Refused
-while the argument or the result is used.
-"""
-function remove_payload!(ir::IR, wh::Op, k::Integer)
-    check_loop(ir, wh, K_SCF_WHILE)
-    before_r, after_r = regions(ir, wh)
-    1 <= k <= length(results(ir, wh)) || throw(BoundsError(results(ir, wh), k))
-    erase!(ir, Op[]; inputs = (arguments(ir, after_r)[k], results(ir, wh)[k]))
 end

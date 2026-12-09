@@ -1,16 +1,13 @@
 using RegionIR: IR, Op, Value, Region, Kind, Use, Edge, Slot, Literal, Absent, Token,
-                Builder, add!, value!, if!, loop!, block!, cfg!, yield!, br!, condbr!,
-                continue!, break!, return!, unreachable!, verify, VerifierError,
-                ROOT, NO_REGION, arguments, operands, results, regions, kind, attributes,
-                owner, ops, terminator, def, ResultOf, ArgumentOf, type, unpack, literal,
-                globalref, isvalue, isliteral, isbinding, isabsent, istoken, value,
-                edges, target, signature, binding, incoming, transfers, Transfer,
-                entry, completion, function_exit, isentry, entry_successors, region_successors,
-                register_kind!, OperandRole, RegionOwner, EXPLICIT, OWNER_DIRECTED,
-                EDGE_BLOCK, EDGE_COMPLETION, @k_str,
-                K_IF, K_LOOP, K_BLOCK, K_CFG, K_YIELD, K_BR, K_BREAK, K_CONTINUE, K_RETURN,
-                K_TEST_ADD, K_TEST_MUL, K_TEST_LT, K_TEST_OPAQUE, K_TEST_EFFECT,
-                K_TEST_PAIR, K_TEST_SCALE, K_TEST_REF
+                Builder, add!, value!, if!, loop!, yield!, continue!, break!, return!,
+                unreachable!, verify, VerifierError, ROOT, NO_REGION, arguments, operands,
+                results, regions, kind, attributes, owner, ops, terminator, def, ResultOf,
+                ArgumentOf, type, unpack, literal, globalref, isvalue, isliteral,
+                isbinding, isabsent, istoken, value, edges, target, signature, binding,
+                incoming, transfers, Transfer, entry, completion, function_exit, isentry,
+                entry_successors, region_successors, register_kind!, OperandRole,
+                RegionOwner, EXPLICIT, OWNER_DIRECTED, EDGE_BLOCK, EDGE_COMPLETION, @k_str,
+                K_IF, K_LOOP, K_BLOCK, K_CFG, K_YIELD, K_BR, K_BREAK, K_CONTINUE, K_RETURN
 
 # Messages of the problems the verifier finds, without throwing.
 problems(ir) = [i.message for i in verify(ir; throw=false)]
@@ -46,6 +43,11 @@ const EXT_BAD_PRODUCED = register_kind!(:ext, :bad_produced; operands = [:x], re
     owner = RegionOwner(entry_successors = (ir, op) -> [entry(only(regions(ir, op)))],
                         entry_operands = (ir, op, t) -> Int[],
                         produced = (ir, op, t) -> [1, 1],
+                        region_successors = (ir, op, r) -> [completion(op)]))
+# indices that are not `Int`s
+const EXT_BAD_INDEX = register_kind!(:ext, :bad_index; operands = [:x], regions = 1,
+    owner = RegionOwner(entry_successors = (ir, op) -> [entry(only(regions(ir, op)))],
+                        entry_operands = (ir, op, t) -> (1.0,),
                         region_successors = (ir, op, r) -> [completion(op)]))
 # `select2 %c, %a, %b`: runs arm 1 with %a or arm 2 with %b; each arm gets its own operand
 const EXT_SELECT2 = register_kind!(:ext, :select2; operands = [:cond, :a, :b], results = 1,
@@ -88,11 +90,11 @@ struct HoldsBits; v::Value; end
     @test sprint(show, K_IF) == "core.if"
     # registering the same description again is a no-op
     @test register_kind!(:test, :add; operands = [:lhs, :rhs], results = 1,
-                         removable = true) === K_TEST_ADD
+                         summary = TestSupport.TEST_PURE) === K_TEST_ADD
     @test_throws ErrorException register_kind!(:test, :add; operands = [:lhs, :rhs], results = 1)
     @test_throws ErrorException register_kind!(:test, :add; operands = [:x], results = 1)
     @test_throws ErrorException register_kind!(:test, :add; operands = [:lhs, :rhs],
-                                               results = 1, removable = true,
+                                               results = 1, summary = TestSupport.TEST_PURE,
                                                check = (ir, op) -> String[])
     # exits are sealed in core
     @test_throws ErrorException register_kind!(:ext, :jump; terminator = EXPLICIT,
@@ -129,6 +131,7 @@ end
     @test RegionIR.region(ir, iff, :then) == regions(ir, iff)[1]
     @test RegionIR.region(ir, iff, :else) == regions(ir, iff)[2]
     @test operands(ir, lp, :init) == [x, Literal(2)]
+    @test RegionIR.region(ir, lp, :body) == only(regions(ir, lp))
     @test RegionIR.operand(ir, terminator(ir, ROOT), :value) == only(results(ir, lp))
     @test isempty(operands(ir, terminator(ir, RegionIR.region(ir, iff, :else)), :values)[2:end])
     # a name the kind does not have, a variadic role as one operand and the reverse
@@ -136,13 +139,31 @@ end
     @test_throws ArgumentError RegionIR.region(ir, lp, :then)
     @test_throws ArgumentError RegionIR.operand(ir, lp, :init)
     @test_throws ArgumentError operands(ir, iff, :cond)
-    # an owner whose callbacks answer for the regions it has: a try without any is
-    # reported, not a crash of the verifier
-    ir = IR([Int])
-    b = Builder(ir)
-    add!(b, RegionIR.K_TRY)
-    return!(b, arguments(ir, ROOT)[1])
-    @test any(p -> occursin("a try has a body", p.message), verify(ir; throw = false))
+    # optional named regions: a try has a body and may have a handler, which only one
+    # that has it can be asked for
+    for n in (0, 3)
+        @test_throws ArgumentError add!(Builder(IR([Int])), RegionIR.K_TRY; regions = n)
+    end
+    for n in (1, 2)
+        ir = IR([Int])
+        b = Builder(ir)
+        t = add!(b, RegionIR.K_TRY; regions = n)
+        foreach(r -> yield!(Builder(ir, r)), regions(ir, t))
+        return!(b, arguments(ir, ROOT)[1])
+        @test isempty(problems(ir))
+        @test RegionIR.region(ir, t, :body) == regions(ir, t)[1]
+        if n == 2
+            @test RegionIR.region(ir, t, :handler) == regions(ir, t)[2]
+        else
+            @test_throws ArgumentError RegionIR.region(ir, t, :handler)
+        end
+    end
+    @test_throws ErrorException register_kind!(:ext, :opt; regions = 2, min_regions = 1,
+                                               owner = RegionIR.RegionOwner(
+                                                   entry_successors = (ir, op) -> ()))
+    @test_throws ErrorException register_kind!(:ext, :opt; regions = [:a], min_regions = 2,
+                                               owner = RegionIR.RegionOwner(
+                                                   entry_successors = (ir, op) -> ()))
 end
 
 @testset "construction and reading" begin
@@ -284,6 +305,18 @@ end
     @test collect(entry_successors(ir, ifop)) == [entry(then_r), entry(else_r)]
     @test collect(region_successors(ir, ifop, then_r)) == [completion(ifop)]
     @test isempty(region_successors(ir, lp, body))
+    # the operation a target belongs to; none for the function's entry and exit
+    @test owner(ir, entry(body)) == lp && owner(ir, completion(lp)) == lp
+    @test owner(ir, completion(ifop)) == ifop && owner(ir, entry(else_r)) == ifop
+    @test owner(ir, entry(ROOT)) === nothing && owner(ir, function_exit) === nothing
+    # where a value is defined: an argument in its region, a result where its operation is
+    i, acc = arguments(ir, body)
+    @test RegionIR.def_region(ir, i) == body && RegionIR.def_region(ir, arguments(ir, ROOT)[1]) == ROOT
+    @test RegionIR.def_region(ir, only(results(ir, lp))) == ROOT
+    @test RegionIR.def_region(ir, arguments(ir, only(edges(ir, cont)))[1]) == then_r
+    # an edge the terminator does not have has no arguments
+    @test_throws BoundsError arguments(ir, Edge(cont, 2))
+    @test_throws BoundsError arguments(ir, Edge(terminator(ir, body), 1))
 
     # the loop body is entered by the loop itself and by the continue
     inc = incoming(ir, entry(body))
@@ -912,6 +945,17 @@ end end
     yield!(Builder(ir, only(regions(ir, w))))
     unreachable!(b)
     @test has_problem(ir, "produces slots [1, 1]")
+    @test isempty(incoming(ir, entry(only(regions(ir, w)))))
+
+    # an index that is not an `Int` is a problem the verifier reports, and the transfer
+    # it would make is not one
+    ir = IR([Int])
+    x, = arguments(ir, ROOT)
+    b = Builder(ir)
+    w = add!(b, EXT_BAD_INDEX, x; regions = 1, region_args = ((Int,),))
+    yield!(Builder(ir, only(regions(ir, w))))
+    unreachable!(b)
+    @test has_problem(ir, "forwards operands Any[1.0]")
     @test isempty(incoming(ir, entry(only(regions(ir, w)))))
 
     # each successor gets its own operands

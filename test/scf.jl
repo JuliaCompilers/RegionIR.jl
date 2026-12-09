@@ -1,10 +1,10 @@
 # The `scf` dialect: counted and condition loops, their verification, and their exact
 # expansion into `core` control flow for export.
 
-using RegionIR: IR, ROOT, Literal, Builder, add!, value!, yield!, return!, break!,
-                regions, arguments, results, operands, terminator, ops, verify, kind,
-                completion, entry, expand_loops!, K_SCF_FOR, K_SCF_WHILE, K_SCF_CONDITION,
-                K_IF, K_LOOP, K_BLOCK, K_BREAK, K_CONTINUE, K_YIELD, K_JL_CALL, K_RETURN
+using RegionIR: IR, ROOT, Literal, Builder, add!, value!, yield!, return!, break!, regions,
+                arguments, results, operands, terminator, ops, verify, kind, completion,
+                entry, expand_loops!, K_SCF_FOR, K_SCF_WHILE, K_SCF_CONDITION, K_IF,
+                K_LOOP, K_BLOCK, K_BREAK, K_CONTINUE, K_YIELD, K_JL_CALL, K_RETURN
 
 scf_problems(ir) = [i.message for i in verify(ir; throw = false)]
 
@@ -283,8 +283,8 @@ end
     # replacing the after region's yield by a return
     ir, wh = while_ir()
     after = regions(ir, wh)[2]
-    ret(ir, r) = RegionIR.replace_terminator!(ir, r, K_RETURN, Literal(1);
-                                              edges = ((RegionIR.function_exit, ()),))
+    ret(ir, r) = RegionIR.replace!(ir, terminator(ir, r), K_RETURN, Literal(1);
+                                   edges = ((RegionIR.function_exit, ()),))
     @test any(contains("leaves it"), problems_after(() -> ret(ir, after), ir))
     # and a yield of an `if` in a counted loop's body
     ir = IR([Any, Bool])
@@ -329,25 +329,25 @@ end
     # everything in their regions repeats
     ir = counted_ir(1, 10, 1; inclusive = true)
     fo = first(ops(ir, ROOT))
-    @test RegionIR.natural_loop(ir, fo) == Set(ops(ir, only(regions(ir, fo))))
+    @test natural_loop(ir, fo) == Set(ops(ir, only(regions(ir, fo))))
     ir, wh = while_ir()
     before, after = regions(ir, wh)
-    @test RegionIR.natural_loop(ir, wh) == Set([ops(ir, before)...; ops(ir, after)...])
+    @test natural_loop(ir, wh) == Set([ops(ir, before)...; ops(ir, after)...])
     # what control cannot re-enter is not a loop
-    @test_throws ArgumentError RegionIR.natural_loop(ir, last(collect(ops(ir, ROOT))))
+    @test_throws ArgumentError natural_loop(ir, last(collect(ops(ir, ROOT))))
     # nor is a cfg, whose blocks branch to each other, even in a cycle
     ir = IR([Any, Bool])
     c = arguments(ir, ROOT)[2]
     b = Builder(ir)
-    cfg = RegionIR.cfg!(b, [Type[], Type[], Type[]]) do (b1, b2, b3), cfg
+    cfg = cfg!(b, [Type[], Type[], Type[]]) do (b1, b2, b3), cfg
         _, r2, r3 = regions(ir, cfg)
-        RegionIR.br!(b1, r2)
-        RegionIR.condbr!(b2, c, r2 => (), r3 => ())
+        br!(b1, r2)
+        condbr!(b2, c, r2 => (), r3 => ())
         yield!(b3)
     end
     return!(b, Literal(0))
     @test isempty(scf_problems(ir))
-    @test_throws ArgumentError RegionIR.natural_loop(ir, cfg)
+    @test_throws ArgumentError natural_loop(ir, cfg)
     # nor are regions that run one after the other
     seq = RegionIR.register_kind!(:ext, :seq; regions = 2, owner = RegionIR.RegionOwner(
         entry_successors = (ir, op) -> [entry(regions(ir, op)[1])],
@@ -359,7 +359,7 @@ end
     foreach(r -> yield!(Builder(ir, r)), regions(ir, sq))
     return!(b, Literal(0))
     @test isempty(scf_problems(ir))
-    @test_throws ArgumentError RegionIR.natural_loop(ir, sq)
+    @test_throws ArgumentError natural_loop(ir, sq)
     # what runs once before the cycle is not in it
     lp3 = RegionIR.register_kind!(:ext, :setup_loop; regions = 3, owner = RegionIR.RegionOwner(
         entry_successors = (ir, op) -> [entry(regions(ir, op)[1])],
@@ -374,7 +374,7 @@ end
     return!(b, Literal(0))
     @test isempty(scf_problems(ir))
     s, a, b2 = regions(ir, sl)
-    @test RegionIR.natural_loop(ir, sl) == Set([terminator(ir, a), terminator(ir, b2)])
+    @test natural_loop(ir, sl) == Set([terminator(ir, a), terminator(ir, b2)])
     # a loop whose body never gets back to its yield repeats nothing
     ir = counted_ir(1, 10, 1; inclusive = true)
     fo = first(ops(ir, ROOT))
@@ -382,13 +382,13 @@ end
     blk = add!(Builder(ir, RegionIR.before(terminator(ir, body))), K_BLOCK; regions = 1)
     add!(Builder(ir, only(regions(ir, blk))), RegionIR.K_UNREACHABLE)
     @test isempty(scf_problems(ir))
-    @test isempty(RegionIR.natural_loop(ir, fo))
+    @test isempty(natural_loop(ir, fo))
 end
 
 @testset "a loop a token names is not rewritten" begin
     ir = counted_ir(1, 5, 1; inclusive = true)
     fo = first(ops(ir, ROOT))
-    RegionIR.insert!(ir, RegionIR.after(fo), RegionIR.K_TEST_REF, RegionIR.Token(fo))
+    RegionIR.insert!(ir, RegionIR.after(fo), K_TEST_REF, RegionIR.Token(fo))
     @test isempty(scf_problems(ir))
     @test_throws ArgumentError expand_loops!(ir)
     @test kind(ir, first(ops(ir, ROOT))) == K_SCF_FOR
@@ -433,8 +433,8 @@ end
 end
 
 @testset "editing carries" begin
-    using RegionIR: add_carry!, remove_carry!, add_payload!, remove_payload!, add_input!,
-                    Slot, Use, uses, nuses, setoperand!, check_useindex
+    using RegionIR: add_carry!, add_payload!, add_input!, Slot, Use, uses, nuses,
+                    setoperand!, check_useindex
     # a counted loop: add a carry that counts the iterations from 7, read it after the
     # loop, then remove the carry that kept the last induction variable
     ir = counted_ir(1, 5, 1; inclusive = true)

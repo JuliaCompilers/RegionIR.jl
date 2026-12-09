@@ -57,6 +57,10 @@ struct PrWrapIter end
 Base.iterate(::PrWrapIter) = (0xfe, 0xfe)
 Base.iterate(::PrWrapIter, s::UInt8) = s == 0x00 ? nothing : (s + 0x01, s + 0x01)
 
+const pr_some_global = 5
+const pr_identical = Core.:(===)
+const pr_zero = 0
+
 # Effects in iterate's exit or advance arm keep their number of executions.
 struct PrEffectIter{OnExit} end
 Base.iterate(::PrEffectIter) = (Int8(1), Int8(1))
@@ -329,6 +333,89 @@ end
     ir = structurize(code; profile = :single_exit)
     @test pr_count(ir).fors == 0
     @test run_promoted(ir) == 7
+    # a loop that only visits 0, whose next arm (never run) compares with a global: run
+    # on the last iteration, that read could warn (a deprecated binding) or, in worlds
+    # the IR does not cover, throw. Until a binding is proved silent and constant over
+    # the worlds the IR runs in, the loop stays; with a literal in its place it is
+    # counted. (Julia's own IR verifier takes no such binding in value position on every
+    # version: the comparison is made one here, and that IR is not run.)
+    function next_arm_reads(x)
+        code = build_ir([
+            (stmts = [(GotoNode(2), Any)], succs = [2]),
+            (stmts = [(PhiNode(Int32[1, 6], Any[0, SSAValue(12)]), Int),
+                      (PhiNode(Int32[1, 6], Any[7, SSAValue(5)]), Int),
+                      (PhiNode(Int32[1, 6], Any[false, SSAValue(13)]), Bool),
+                      (Expr(:call, GlobalRef(Base, :add_int), SSAValue(3), SSAValue(2)), Int),
+                      (Expr(:call, GlobalRef(Core, :(===)), SSAValue(2), 0), Bool),
+                      (GotoIfNot(SSAValue(6), 4), Any)], succs = [3, 4]),
+            (stmts = [(GotoNode(5), Any)], succs = [5]),
+            (stmts = [(Expr(:call, GlobalRef(Core, :(===)), SSAValue(2), x), Bool),
+                      (Expr(:call, GlobalRef(Base, :add_int), SSAValue(2), 1), Int),
+                      (GotoNode(5), Any)], succs = [5]),
+            (stmts = [(PhiNode(Int32[4], Any[SSAValue(10)]), Int),
+                      (PhiNode(Int32[4], Any[SSAValue(9)]), Bool),
+                      (PhiNode(Int32[3, 4], Any[true, false]), Bool),
+                      (Expr(:call, GlobalRef(Base, :not_int), SSAValue(14)), Bool),
+                      (GotoIfNot(SSAValue(15), 7), Any)], succs = [6, 7]),
+            (stmts = [(GotoNode(2), Any)], succs = [2]),
+            (stmts = [(ReturnNode(SSAValue(5)), Any)], succs = Int[]),
+        ], Any[Tuple{}])
+        return current_worlds(entry_preds!(code))
+    end
+    code = next_arm_reads(5)
+    @test rt_lower(code)() == 7
+    ir = structurize(code; profile = :single_exit)
+    @test pr_count(ir).fors == 1
+    @test run_promoted(ir) == 7
+    ir = structurize(code; profile = :single_exit, promote = false)
+    cmp = only(op for op in pr_ops(ir, K_JL_CALL)
+               if RegionIR.callee(ir, op) == Some(Core.:(===)) && operands(ir, op, :args)[2] == Literal(5))
+    RegionIR.setoperand!(ir, RegionIR.Use(cmp, 3), GlobalRef(Main, :pr_some_global))
+    @test promote_loops!(ir) == (; whiles = 0, fors = 0)
+    # nor when the comparison names `===` by an alias of its own, which may warn when read
+    # (Julia's own spelling of it is silent); nor when the arm that is dropped yields a
+    # value its read would make
+    function edited(f)
+        ir = structurize(code; profile = :single_exit, promote = false)
+        cmp = only(op for op in pr_ops(ir, K_JL_CALL)
+                   if RegionIR.callee(ir, op) == Some(Core.:(===)) &&
+                      operands(ir, op, :args)[2] == Literal(5))
+        f(ir, cmp)
+        return promote_loops!(ir).fors
+    end
+    @test edited((ir, cmp) -> nothing) == 1
+    @test edited((ir, cmp) -> RegionIR.setoperand!(ir, RegionIR.Use(cmp, 1), GlobalRef(Core, :(===)))) == 1
+    @test edited((ir, cmp) -> RegionIR.setoperand!(ir, RegionIR.Use(cmp, 1), GlobalRef(Main, :pr_identical))) == 0
+    # Julia's own spelling of a callee in `Base` counts only while no world of the IR's
+    # deprecates it (in a process of its own: the binding is Base's)
+    script = """
+        using RegionIR
+        g = GlobalRef(Base, :add_int)
+        w0 = Base.get_world_counter()
+        Base.deprecate(Base, :add_int)
+        Base.deprecate(Base, :add_int, 0)
+        w2 = Base.get_world_counter()
+        print(RegionIR.never_deprecated(g, (; min_world = w0, max_world = typemax(UInt))), " ",
+              RegionIR.never_deprecated(g, (; min_world = w2, max_world = typemax(UInt))))
+        """
+    env = copy(ENV)
+    env["JULIA_LOAD_PATH"] = join([dirname(Base.active_project()), "@stdlib"],
+                                  Sys.iswindows() ? ';' : ':')
+    delete!(env, "JULIA_PROJECT")
+    out = readchomp(setenv(`$(Base.julia_cmd()) --startup-file=no -e $script`, env))
+    @test out == (VERSION >= v"1.12-" ? "false true" : "true true")
+    # nor when the induction variable starts from a global, which the counted loop would
+    # read twice once expanded (as its lower bound and to enter it)
+    @test edited() do ir, cmp
+        lp = only(pr_ops(ir, K_LOOP))
+        RegionIR.setoperand!(ir, RegionIR.Use(lp, 1), GlobalRef(Main, :pr_zero))
+    end == 0
+    @test edited() do ir, cmp
+        g = RegionIR.owner(ir, RegionIR.parent(ir, cmp))   # the exit test's `if`; cmp is in its next arm
+        done = terminator(ir, regions(ir, g)[1])
+        k = findfirst(o -> o isa RegionIR.Absent, collect(operands(ir, done)))
+        RegionIR.setoperand!(ir, RegionIR.Use(done, k), GlobalRef(Main, :pr_some_global))
+    end == 0
     # the next arm, run only for iv = 1, knows its index is the constant 1 and reads a
     # tuple with it; on the last iteration (iv = 2) neither would hold
     code = build_ir([
@@ -817,7 +904,7 @@ end
     # a loop a token names stays a loop
     ir = structurize(code; profile = :single_exit, promote = false)
     lp = only(pr_ops(ir, K_LOOP))
-    RegionIR.insert!(ir, RegionIR.after(lp), RegionIR.K_TEST_REF, RegionIR.Token(lp))
+    RegionIR.insert!(ir, RegionIR.after(lp), K_TEST_REF, RegionIR.Token(lp))
     @test promote_loops!(ir) == (whiles = 0, fors = 0)
     @test isempty(verify(ir; throw = false))
 end

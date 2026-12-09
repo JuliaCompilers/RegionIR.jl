@@ -94,7 +94,7 @@ function lift_single!(ir::IR, cfg::Op, H::Union{Handlers, Nothing} = nothing)
             nres = length(results(ir, cfg))
             S.wrap = add!(b, K_BLOCK; regions = 1)
             move_bindings!(ir, completion(cfg), 1:nres, completion(S.wrap))
-            b = Builder(ir, at_end(only(regions(ir, S.wrap))); loc = b.loc)
+            b = Builder(ir, at_end(region(ir, S.wrap, :body)); loc = b.loc)
         else
             # what follows is dead; the lift ends the region after the `cfg`, which goes
             foreach(op -> discard!(ir, op), collect_after(ir, cfg))
@@ -174,7 +174,7 @@ function advance!(S::SingleLift, src::Int, dst::Int, blocks::Set{Int}, b::Builde
         if dst == loop.header
             e = only(edges_between(g, src, dst))
             args = collect(edge_words(ir, e))
-            add!(b, K_CONTINUE; edges = ((entry(only(regions(ir, loop.op))), args),),
+            add!(b, K_CONTINUE; edges = ((entry(region(ir, loop.op, :body)), args),),
                  loc = ir.op_loc[e.op.id], flags = ir.op_flags[e.op.id])
             count_args!(S, args)
             return nothing
@@ -258,7 +258,7 @@ function emit_loop!(S::SingleLift, h::Int, b::Builder)
     loc = loc_of_block(ir, g.blocks[h], b.loc)
     lp = add!(b, K_LOOP, init...; types = Any[type(ir, v) for v in escapes], regions = 1, loc)
     S.stats.loops += 1
-    body = only(regions(ir, lp))
+    body = region(ir, lp, :body)
     move_bindings!(ir, entry(g.blocks[h]), eachindex(args), entry(body))
     # after the loop, its results stand for the escaping values
     res = Dict(zip(escapes, results(ir, lp)))
@@ -353,7 +353,7 @@ function arm!(S::SingleLift, r::Region, dst::Int, e::Edge, x::Int, arm::Set{Int}
         if loop !== nothing && (dst == loop.header || !(dst in loop.blocks))
             if dst == loop.header
                 args = collect(edge_words(ir, e))
-                add!(b, K_CONTINUE; edges = ((entry(only(regions(ir, loop.op))), args),))
+                add!(b, K_CONTINUE; edges = ((entry(region(ir, loop.op, :body)), args),))
                 count_args!(S, args)
             else
                 add!(b, K_BREAK; edges = ((completion(loop.op), loop.escapes),))
@@ -367,16 +367,17 @@ function arm!(S::SingleLift, r::Region, dst::Int, e::Edge, x::Int, arm::Set{Int}
         count_args!(S, vals)
         return
     end
-    last = region!(S, dst, arm, b, merge, loop)
+    last = region!(S, dst, arm, b, merge, loop)::Int
     terminator(ir, r) === nothing || return
     if merge === nothing
         add!(b, K_YIELD)
         return
     end
     # the arm's block that branches to the continuation
-    k = findfirst(y -> merge.block in g.succs[y], [last; sort!(collect(arm))])
+    cands = pushfirst!(sort!(collect(arm)), last)
+    k = findfirst(y -> merge.block in g.succs[y], cands)
     vals = k === nothing ? Any[Absent() for _ in merge.args] :
-        collect(edge_words(ir, first(edges_between(g, [last; sort!(collect(arm))][k], merge.block))))
+        collect(edge_words(ir, first(edges_between(g, cands[k], merge.block))))
     add!(b, K_YIELD, vals...)
     count_args!(S, vals)
 end
