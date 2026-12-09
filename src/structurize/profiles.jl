@@ -1,5 +1,5 @@
-# Profiles (PLAN §3.8): named sets of predicates on top of the structural verifier, so a
-# consumer can ask for the form its target can express.
+# Profiles (docs/design.md §3.8): named sets of predicates on top of the structural
+# verifier, so a consumer can ask for the form its target can express.
 #
 #   :cfg     flat explicit-edge CFG: the root is `[cfg; unreachable]`, the `cfg` has no
 #            results, its blocks hold no operation that owns regions, and they end in
@@ -8,16 +8,15 @@
 #            anywhere; no `cfg` operation
 #   :single_exit
 #            structured, every region left only through its owner (IRStructurizer's
-#            contract, PLAN §3.8): `yield` to the owner; `continue` and `break` to the
-#            nearest enclosing loop, from its body or through `if` arms (never out of a
-#            try); `break` to the nearest enclosing try from its protected body,
-#            through `if` arms and the handlers of trys inside it (never across a loop,
-#            nor from its own handler); `return` in the function body, an `if` arm or
-#            a try's handler outside any loop, never in a protected body; `unreachable`
-#            there, in a try's body or handler through `if` arms (code that throws stays
-#            protected, also in a loop around the try), and right after an operation
-#            that never completes (a loop or try without an exit, an `if` whose arms
-#            both leave). The operations that own
+#            contract, docs/design.md §3.8): `yield` to the owner; `continue` and `break` to
+#            the nearest enclosing loop, from its body or through `if` arms (never out of a
+#            try); `break` to the nearest enclosing try from its protected body, through
+#            `if` arms and the handlers of trys inside it (never across a loop, nor from its
+#            own handler); `return` in the function body, an `if` arm or a try's handler
+#            outside any loop, never in a protected body; `unreachable` there, in a try's
+#            body or handler through `if` arms (code that throws stays protected, also in a
+#            loop around the try), and right after an operation that never completes (a loop
+#            or try without an exit, an `if` whose arms both leave). The operations that own
 #            regions are `if`, `loop`, `block` (left by its `yield` only), `try`,
 #            `scf.for` and `scf.while`.
 

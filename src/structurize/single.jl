@@ -1,8 +1,8 @@
-# The single-exit lift (PLAN §3.8): IRStructurizer's CFGToSCF walk, ported to run on a
-# `cfg` operation normalized by `normalize.jl`, building the structured operations in
-# place. Every region it builds is left only through its owner: an `if`'s arms yield
-# its results, a loop is continued or broken out of from its own body or through `if`
-# arms, and a function returns from its body or an `if` arm outside any loop.
+# The single-exit lift (docs/design.md §3.8): IRStructurizer's CFGToSCF walk, ported to run
+# on a `cfg` operation normalized by `normalize.jl`, building the structured operations in
+# place. Every region it builds is left only through its owner: an `if`'s arms yield its
+# results, a loop is continued or broken out of from its own body or through `if` arms, and
+# a function returns from its body or an `if` arm outside any loop.
 #
 # The walk goes through a region's blocks in order. A block's operations move into the
 # region being built; its terminator decides what follows:

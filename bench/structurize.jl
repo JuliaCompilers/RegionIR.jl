@@ -33,12 +33,12 @@
 # exist only to repair scope. It must be 0 (the sweep sums its absolute value). `ms`
 # includes the import from `IRCode`.
 #
-# The corpus is the three parser functions of PLAN.md section 1, the fixtures of
+# The corpus is the three parser functions of docs/design.md §1, the fixtures of
 # `shapes.jl`, and a sweep of every method in a few Base modules that infers with concrete
 # argument types (each signature once). The functions with exception handling are
 # reported in a table of their own (IRStructurizer with `exceptions=:structured`), so
 # that the main table stays comparable with the measurements before exception handling
-# was lifted. Counts depend on the Julia version: PLAN.md section 1 was measured on
+# was lifted. Counts depend on the Julia version: docs/design.md §1 was measured on
 # 1.13.4 with IRStructurizer 0.8.1.
 
 using Core: PhiNode

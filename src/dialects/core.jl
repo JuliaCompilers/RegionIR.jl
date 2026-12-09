@@ -90,9 +90,9 @@ function cell_content(ir::IR, c::Value)
     return T
 end
 
-# Cells carry values into a handler, which no transfer can do (PLAN §3.9): `%c = cell`
-# declares one, unassigned, each time it runs; `cell_set %c, %v` stores `%v` and
-# `cell_set %c` makes it unassigned again; `cell_get %c` reads what it holds, an
+# Cells carry values into a handler, which no transfer can do (docs/design.md §3.9):
+# `%c = cell` declares one, unassigned, each time it runs; `cell_set %c, %v` stores `%v`
+# and `cell_set %c` makes it unassigned again; `cell_get %c` reads what it holds, an
 # undefined value (as an absent input) if it is unassigned. Their order matters and
 # nothing about them may be assumed: their default flags claim nothing.
 # (a kind check reads its operands' types, not the operations defining them: that the

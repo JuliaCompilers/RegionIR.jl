@@ -269,10 +269,10 @@ defining_op(::IR, @nospecialize(x)) = nothing
 The region in which `v` is defined: the one its defining operation sits in, or the region
 whose argument it is. "Is `v` defined outside loop `lp`" is
 `!any(r -> encloses(ir, r, def_region(ir, v)), regions(ir, lp))`. Containment is what it
-answers, not visibility (DESIGN §3.5): `v` is visible only after its definition in that
-region and the regions nested in it ([`encloses`](@ref)), a result not inside the regions
-of its own operation, and between the blocks of a `cfg` by dominance; [`verify`](@ref)
-checks that.
+answers, not visibility (docs/design.md §3.5): `v` is visible only after its definition in
+that region and the regions nested in it ([`encloses`](@ref)), a result not inside the
+regions of its own operation, and between the blocks of a `cfg` by dominance;
+[`verify`](@ref) checks that.
 """
 function def_region(ir::IR, v::Value)
     isalive(ir, v) || throw(ArgumentError("$v does not exist or was erased"))

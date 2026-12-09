@@ -1,11 +1,11 @@
-# Editing (PLAN §3.6). The primitives below keep the storage consistent: order links,
-# definitions, edge rows, and the use index when there is one. They check eagerly only
-# what protects that storage or follows from their own arguments: that the handles they
-# are given are live, the kind's schema, that an explicit edge carries as many arguments
-# as its target has slots, that an operation is erased only when nothing outside it uses
-# what it defines or names it, that a move keeps the regions a tree and a region its one
-# last terminator. A primitive that fails one of these throws an `ArgumentError` and
-# leaves the IR logically as it was (an interned literal or a consumed id may remain).
+# Editing (docs/design.md §3.6). The primitives below keep the storage consistent: order
+# links, definitions, edge rows, and the use index when there is one. They check eagerly
+# only what protects that storage or follows from their own arguments: that the handles they
+# are given are live, the kind's schema, that an explicit edge carries as many arguments as
+# its target has slots, that an operation is erased only when nothing outside it uses what
+# it defines or names it, that a move keeps the regions a tree and a region its one last
+# terminator. A primitive that fails one of these throws an `ArgumentError` and leaves the
+# IR logically as it was (an interned literal or a consumed id may remain).
 #
 # Nothing else is checked when editing: not visibility, dominance, kind checks or types.
 # `verify` checks those: between passes, or after every primitive with the IR's debug
@@ -722,7 +722,7 @@ keeps its id and drops what was known ([`replace!`](@ref)):
     replace!(ir, d, k"julia.call", GlobalRef(Base, :checked_sdiv_int), x, y)   # right
 
 A pass that changes what a value computes also repairs the facts of the operations that
-use it, before a query, a pass or the export reads them (DESIGN §3.7).
+use it, before a query, a pass or the export reads them (docs/design.md §3.7).
 """
 function setoperand!(ir::IR, u::Use, @nospecialize(x))
     write_operands!(ir, [(u, operand_for(ir, u, x))])

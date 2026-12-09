@@ -179,16 +179,16 @@ function binding_facts(ir::IR, id::Int32)
     return memo[id] = binding_facts(ir.bindings[id], worlds, now)
 end
 
-# Whether reading binding `id` of the pool where an operation runs is data: defined,
-# silent and the same value at every execution the IR is valid for, so that `effects`
-# counts it as a literal (PLAN §3.7). Over the IR's `valid_worlds`: worlds not yet seen (a
+# Whether reading binding `id` of the pool where an operation runs is data: defined, silent
+# and the same value at every execution the IR is valid for, so that `effects` counts it as
+# a literal (docs/design.md §3.7). Over the IR's `valid_worlds`: worlds not yet seen (a
 # range open at the top) are trusted as inference trusted them (Julia invalidates the code
 # instance the IR comes from when the binding changes, and the IR's types and resolved
 # callees rest on it already), but for a read through an import on Julia 1.12 and 1.13
 # (`binding_facts`). An IR without worlds proves nothing on Julia 1.12 and later (the
 # current world need not be the one it runs in); Julia 1.11 records none, and there a
-# constant is data as its own constant folding takes it (`binding_facts`). Never once the
-# IR is seen to hold a `latestworld`, after which it reads in worlds its range does not
+# constant is data as its own constant folding takes it (`binding_facts`). Never once the IR
+# is seen to hold a `latestworld`, after which it reads in worlds its range does not
 # describe.
 function data_binding(ir::IR, id::Int32)
     info = ir.ext::JuliaInfo

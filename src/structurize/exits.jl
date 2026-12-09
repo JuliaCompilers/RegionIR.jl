@@ -1,5 +1,5 @@
-# The exit-preserving lift (PLAN §3.8): a `cfg` operation becomes structured control flow
-# whose exits stay exits, after Ramsey, "Beyond Relooper" (ICFP 2022).
+# The exit-preserving lift (docs/design.md §3.8): a `cfg` operation becomes structured
+# control flow whose exits stay exits, after Ramsey, "Beyond Relooper" (ICFP 2022).
 #
 # Blocks are placed by the dominator tree. A block's straight-line operations come
 # first, then one `block` for each of its children in the dominator tree that has two or
@@ -34,7 +34,7 @@
 #
 # A lifted `loop` never completes, and is followed by `unreachable`.
 #
-# With exception handling (PLAN §3.9, src/structurize/exceptions.jl), a block that
+# With exception handling (docs/design.md §3.9, src/structurize/exceptions.jl), a block that
 # installs a handler becomes a `try` whose body is the tree of the block its first edge
 # enters and whose handler is the tree of its handler block, and a block goes under its
 # nearest dominator whose handlers it runs inside of: the nearest dominator whose stack

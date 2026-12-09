@@ -1,8 +1,8 @@
 # What inference derived for an imported function: the stored types of results and block
 # arguments, lattice elements, call info and effect flags. They are the editor's to keep
-# true (PLAN §3.7), as in Julia's own passes: edits are not checked against them. What an
-# edit evidently makes stale goes (`drop_facts!`): a lattice element that no longer fits
-# its value's type, those of results a replacement keeps, the call info of an operation
+# true (docs/design.md §3.7), as in Julia's own passes: edits are not checked against them.
+# What an edit evidently makes stale goes (`drop_facts!`): a lattice element that no longer
+# fits its value's type, those of results a replacement keeps, the call info of an operation
 # whose operands change, and everything about an operation replaced. Nothing is inferred
 # again.
 

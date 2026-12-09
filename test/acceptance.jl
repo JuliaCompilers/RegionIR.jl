@@ -1,6 +1,6 @@
-# The edits the mutation layer exists for (PLAN §3.6, §3.7): a dead loop carry removed
-# from each kind of loop, including a dead cycle; cuTile's conversion of scalars to tiles
-# around a counted loop; the same edits with and without the use index; a lift that
+# The edits the mutation layer exists for (docs/design.md §3.6, §3.7): a dead loop carry
+# removed from each kind of loop, including a dead cycle; cuTile's conversion of scalars to
+# tiles around a counted loop; the same edits with and without the use index; a lift that
 # keeps a block argument narrower than its one input. Each edited function is run again
 # through Julia where Julia semantics apply.
 

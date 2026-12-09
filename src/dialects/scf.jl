@@ -1,5 +1,5 @@
 # The `scf` dialect: counted and condition loops, registered through the same
-# region-owner interface a dialect of another package would use (PLAN §3.5).
+# region-owner interface a dialect of another package would use (docs/design.md §3.5).
 #
 # Neither loop can be left early: nothing inside may `break` to it or out of it,
 # `continue` it or an enclosing loop, or `return`. Its body runs to the end and yields,
@@ -57,7 +57,7 @@ end
 # `inclusive`; the body's first argument is the induction variable, produced by the loop,
 # the others are the carries, entered with `init` and then with what the body yields.
 # Entering may skip the body; the loop completes with the last carries. The contract
-# (PLAN §5 task 5, after IRStructurizer's counted-loop plan): `step` is positive;
+# (after IRStructurizer's counted-loop plan, docs/design.md §3.8): `step` is positive;
 # iteration does not wrap (an inclusive range ends on `upper`, an exclusive one's last
 # increment is representable). The verifier checks what is static; the producer
 # establishes the rest. What the bounds and the induction variable are is the layer's
@@ -153,12 +153,12 @@ const K_SCF_WHILE = register_kind!(:scf, :while; operands = [Symbol("init...")],
 
 ## editing the carries
 #
-# A loop's signatures are coupled: an `scf.for` carry is an operand of the loop, an
-# argument of its body, an operand of the body's yield and a result, and an `scf.while`
-# payload slot an operand of `scf.condition`, an argument of the after region and a
-# result. These make each as one edit (PLAN §3.6). The arguments of a while's before
-# region, which its operands and the after region's yield feed, are edited with
-# `add_input!` and `erase!` (its `slots`).
+# A loop's signatures are coupled: an `scf.for` carry is an operand of the loop, an argument
+# of its body, an operand of the body's yield and a result, and an `scf.while` payload slot
+# an operand of `scf.condition`, an argument of the after region and a result. These make
+# each as one edit (docs/design.md §3.6). The arguments of a while's before region, which
+# its operands and the after region's yield feed, are edited with `add_input!` and `erase!`
+# (its `slots`).
 
 # An operand for a new slot.
 function slot_operand(ir::IR, @nospecialize(x))

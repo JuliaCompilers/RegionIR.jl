@@ -1,8 +1,8 @@
-# The `:single_exit` profile as a table of terminators and where they may go (PLAN §3.8),
-# each boundary with a fixture that passes and one that does not, checked against
+# The `:single_exit` profile as a table of terminators and where they may go (docs/design.md
+# §3.8), each boundary with a fixture that passes and one that does not, checked against
 # IRStructurizer 0.8's `validate_terminators` where its IR can express the shape. That
-# validator does not check every rule; where it accepts what the profile refuses, the
-# row records the gap.
+# validator does not check every rule; where it accepts what the profile refuses, the row
+# records the gap.
 
 using RegionIR: IR, ROOT, Builder, Literal, arguments, regions, results, verify, add!, if!,
                 loop!, yield!, break!, continue!, return!, unreachable!, K_IF, K_LOOP
