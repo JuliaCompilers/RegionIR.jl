@@ -207,8 +207,6 @@ function silent_callee(ir::IR, op::Op)
 end
 
 @static if isdefined(Base, :partition_restriction)
-    const DEPRECATION_FLAGS = |(UInt8(0), (getfield(Base, n) for n in (:PARTITION_FLAG_DEPRECATED,
-        :PARTITION_FLAG_DEPWARN, :PARTITION_FLAG_IMPLICITLY_DEPRECATED) if isdefined(Base, n))...)
     function silent_partition(@nospecialize(x), @nospecialize(f))
         x isa Core.BindingPartition || return false
         k = Base.binding_kind(x)

@@ -37,6 +37,11 @@ const DCE_YIELD_ACT = RegionIR.register_kind!(:ext, :dce_yield_act;
 
 # A binding no one defines: reading it throws, so erasing a read would hide that.
 const DCE_UNDEFINED = GlobalRef(@__MODULE__, :dce_undefined_global)
+# A constant, which the Julia layer takes for data, and a deprecated one, whose read warns.
+const dce_constant = 7
+const DCE_CONSTANT = GlobalRef(@__MODULE__, :dce_constant)
+const dce_deprecated = 7
+Base.deprecate(@__MODULE__, :dce_deprecated)
 
 @testset "dce" begin
 
@@ -259,6 +264,22 @@ end
         @test dce!(ir) == (; ops = 0, slots = used ? 0 : 1)
         @test isalive(ir, iff) && length(results(ir, iff)) == (used ? 2 : 1)
         @test operands(ir, RegionIR.terminator(ir, regions(ir, iff)[1]))[1] == DCE_UNDEFINED
+        @test isempty(verify(ir; throw = false))
+    end
+    # under the Julia layer, a constant read silently is data, and its slot goes as any
+    # unused one; one that is not data stays as above
+    for (g, slots) in ((DCE_CONSTANT, 1), (DCE_UNDEFINED, 0),
+                       (GlobalRef(@__MODULE__, :dce_deprecated), 0))
+        ir = IR([Int, Bool]; ext = fresh_info(Any[Int, Bool]))
+        x, c = arguments(ir, ROOT)
+        b = Builder(ir)
+        iff = if!(b, c; types = (Int, Int)) do t, e, _
+            yield!(t, g, x)
+            yield!(e, x, x)
+        end
+        return!(b, results(ir, iff)[2])
+        verify(ir)
+        @test dce!(ir) == (; ops = 0, slots)
         @test isempty(verify(ir; throw = false))
     end
     # a loop carry fed by it on the back edge stays too

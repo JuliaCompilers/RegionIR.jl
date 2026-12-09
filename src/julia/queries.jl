@@ -20,44 +20,87 @@ function lattice(ir::IR, v::Value)
     return l === nothing ? type(ir, v) : l
 end
 
-# The constant a binding holds in every world of `worlds`, following imports, or
-# `nothing`. Every leaf partition the range touches must be a constant with the same
-# value: a binding that is merely typed as a singleton may be unassigned.
-@static if VERSION >= v"1.12-"
-    # the leaf partition of binding `b` in world `w`: its lattice element, and the worlds
-    # over which the walk to it holds
-    function leaf_load(b::Core.Binding, w::UInt)
-        p = CC.lookup_binding_partition(w, b)
-        @static if isdefined(CC, :walk_to_leaf_partition)
-            valid, leaf = CC.walk_binding_partition(b, p, w, false)
-            return valid, CC.partition_rt(leaf.partition)
-        else
-            valid, (lb, lp) = CC.walk_binding_partition(b, p, w)
-            return valid, CC.abstract_eval_partition_load(nothing, lb, lp).rt
-        end
-    end
+# What reading a binding gives over a range of worlds: the constant it holds in every one
+# of them (`nothing`: none), and whether the read is data there (`data`: defined, silent
+# and that same object in every world).
+struct BindingFacts
+    value::Union{Nothing, Some}
+    data::Bool
+end
+const NOT_CONSTANT = BindingFacts(nothing, false)
 
-    function binding_constant(g::GlobalRef, worlds)
+@static if VERSION >= v"1.12-"
+    # a partition flag by which reading the binding warns (or may: Julia decides whether
+    # a deprecation warns from the flags of the partitions it walks through)
+    const DEPRECATION_FLAGS = |(zero(UInt), (UInt(getfield(Base, n)) for n in
+        (:PARTITION_FLAG_DEPRECATED, :PARTITION_FLAG_DEPWARN,
+         :PARTITION_FLAG_IMPLICITLY_DEPRECATED) if isdefined(Base, n))...)
+
+    # Whether Julia invalidates the code that reads a global through an import when the
+    # read starts to warn because the importing name is deprecated: 1.14 compares the
+    # resolved access, its warning included (`binding_access_key`); 1.12 and 1.13 compare
+    # the leaves, so the reader's code instance stays valid.
+    const IMPORT_WALK_INVALIDATES = isdefined(CC, :binding_access_key)
+
+    # Every world of `worlds` from the first, each partition and the import walk from it
+    # to its leaf (as `Compiler.walk_binding_partition`, over the worlds where every
+    # partition on the walk holds): a leaf must be a defined constant that is not backdated
+    # (Julia warns when a backdated one is read, and inference takes it for a guard), and
+    # every leaf the same object. A singleton type is not enough: the binding may be
+    # unassigned. The read is silent when no partition on any walk is deprecated. Worlds
+    # after `now` (the world counter, read before the walk) have not been seen: they are
+    # trusted as inference trusted them (`data_binding`), but for a read through an import
+    # where Julia would not invalidate the IR's code instance when the importing name is
+    # deprecated in one of them.
+    function binding_facts(g::GlobalRef, worlds, now::UInt = Base.get_world_counter())
         b = convert(Core.Binding, g)
         w = worlds.min_world
         found = nothing
+        silent = true
         while true
-            valid, rt = leaf_load(b, w)
-            rt isa Core.Const || return nothing
-            if found === nothing
-                found = Some(rt.val)
-            elseif something(found) !== rt.val
-                return nothing
+            p = CC.lookup_binding_partition(w, b)
+            top = p.max_world
+            silent &= p.kind & DEPRECATION_FLAGS == 0
+            imported = false
+            while CC.is_some_binding_imported(Base.binding_kind(p))
+                imported = true
+                p = CC.lookup_binding_partition(w, Base.partition_restriction(p)::Core.Binding)
+                top = min(top, p.max_world)
+                silent &= p.kind & DEPRECATION_FLAGS == 0
             end
-            valid.max_world >= worlds.max_world && return found
-            w = valid.max_world + 1
+            k = Base.binding_kind(p)
+            Base.is_defined_const_binding(k) && k != Base.PARTITION_KIND_BACKDATED_CONST ||
+                return NOT_CONSTANT
+            x = Base.partition_restriction(p)
+            if found === nothing
+                found = Some(x)
+            elseif something(found) !== x
+                return NOT_CONSTANT
+            end
+            if top >= worlds.max_world
+                open_import = imported && worlds.max_world > now && !IMPORT_WALK_INVALIDATES
+                return BindingFacts(found, silent && !open_import)
+            end
+            w = top + 1
         end
     end
+
+    # Whether `p` is a partition of a defined constant, not backdated, without deprecation:
+    # reading it gives its object, silently.
+    function silent_constant(p::Core.BindingPartition)
+        k = Base.binding_kind(p)
+        return Base.is_defined_const_binding(k) && k != Base.PARTITION_KIND_BACKDATED_CONST &&
+               p.kind & DEPRECATION_FLAGS == 0
+    end
 else
-    # 1.11 has no world-partitioned bindings
-    function binding_constant(g::GlobalRef, worlds)
+    # Julia 1.11 has no world-partitioned bindings. Its inference takes a defined constant
+    # in the current world for its value, and the code it compiles keeps that value
+    # (redefining a constant is not supported there, and invalidates nothing): the same
+    # assumption, plus that the binding is not deprecated.
+    function binding_facts(g::GlobalRef, worlds, now::UInt = Base.get_world_counter())
         rt = CC.abstract_eval_globalref_type(g)
-        return rt isa Core.Const ? Some(rt.val) : nothing
+        rt isa Core.Const || return NOT_CONSTANT
+        return BindingFacts(Some(rt.val), !Base.isdeprecated(g.mod, g.name))
     end
 end
 
@@ -97,30 +140,31 @@ function known_constant(ir::IR, l::Literal)
 end
 function known_constant(ir::IR, g::GlobalRef)
     id = get(ir.binding_ids, g, Int32(0))
-    id == 0 || return binding_known(ir, id)
+    id == 0 || return binding_facts(ir, id).value
     worlds = julia_info(ir).valid_worlds
-    return binding_constant(g, worlds === nothing ? current_worlds() : worlds)
+    return binding_facts(g, worlds === nothing ? current_worlds() : worlds).value
 end
 known_constant(ir::IR, v::Value) = const_of(lattice(ir, v))
 known_constant(::IR, ::Union{Absent, Token}) = nothing
 known_constant(ir::IR, o::Operand) =
-    isbinding(o) ? binding_known(ir, payload(o)) : known_constant(ir, unpack(ir, o))
+    isbinding(o) ? binding_facts(ir, payload(o)).value : known_constant(ir, unpack(ir, o))
 
 current_worlds() = (w = Base.get_world_counter(); (; min_world = w, max_world = w))
 
 struct Unseen end
 const UNSEEN = Unseen()
 
-# The constant binding `id` of the pool holds. Over the IR's worlds the answer is kept
-# for as long as no new world exists (a range open at the top reaches worlds a later
+# What reading binding `id` of the pool gives over the IR's worlds. The answer is kept for
+# as long as no new world exists (a range open at the top reaches worlds a later
 # definition creates) and the worlds are the same; without worlds of its own the IR
 # answers in the current world, asked anew.
-function binding_known(ir::IR, id::Int32)
+function binding_facts(ir::IR, id::Int32)
     info = julia_info(ir)
     worlds = info.valid_worlds
-    worlds === nothing && return binding_constant(ir.bindings[id], current_worlds())
+    worlds === nothing && return binding_facts(ir.bindings[id], current_worlds())
     memo = info.constants
-    at = (worlds, Base.get_world_counter())     # (read before resolving)
+    now = Base.get_world_counter()              # (read before resolving)
+    at = (worlds, now)
     if info.constants_at != at
         empty!(memo)
         info.constants_at = at
@@ -131,9 +175,45 @@ function binding_known(ir::IR, id::Int32)
         fill!(view(memo, n+1:length(memo)), UNSEEN)
     end
     c = memo[id]
-    c === UNSEEN || return c::Union{Nothing, Some}
-    return memo[id] = binding_constant(ir.bindings[id], worlds)
+    c === UNSEEN || return c::BindingFacts
+    return memo[id] = binding_facts(ir.bindings[id], worlds, now)
 end
+
+# Whether reading binding `id` of the pool where an operation runs is data: defined,
+# silent and the same value at every execution the IR is valid for, so that `effects`
+# counts it as a literal (PLAN §3.7). Over the IR's `valid_worlds`: worlds not yet seen (a
+# range open at the top) are trusted as inference trusted them (Julia invalidates the code
+# instance the IR comes from when the binding changes, and the IR's types and resolved
+# callees rest on it already), but for a read through an import on Julia 1.12 and 1.13
+# (`binding_facts`). An IR without worlds proves nothing on Julia 1.12 and later (the
+# current world need not be the one it runs in); Julia 1.11 records none, and there a
+# constant is data as its own constant folding takes it (`binding_facts`). Never once the
+# IR is seen to hold a `latestworld`, after which it reads in worlds its range does not
+# describe.
+function data_binding(ir::IR, id::Int32)
+    info = ir.ext::JuliaInfo
+    @static if VERSION >= v"1.12-"
+        info.valid_worlds === nothing && return false
+    end
+    advances_world(ir, info) && return false
+    return binding_facts(ir, id).data
+end
+
+# Whether `ir` has been seen to hold a `julia.latestworld`: once seen, no `GlobalRef` of it
+# is data (a frozen binding partition names its read and is judged alone). Ids are never
+# reused, so only the operations made since the last call are looked at; one that becomes
+# a `latestworld` in place is seen by `drop_facts!`.
+function advances_world(ir::IR, info::JuliaInfo)
+    info.advances_world && return true
+    n = length(ir.op_kind)
+    for i in info.world_scanned+1:n
+        ir.op_kind[i] == K_JL_LATESTWORLD && return info.advances_world = true
+    end
+    info.world_scanned = n
+    return false
+end
+
+binding_read(::JuliaInfo, ir::IR, id::Int32) = data_binding(ir, id) ? nothing : :read
 
 """
     operand_type(ir, x) -> Type
@@ -149,12 +229,17 @@ function operand_type(ir::IR, @nospecialize(x))
     return c === nothing ? Any : Core.Typeof(something(c))
 end
 
+is_partition(@nospecialize(x)) = @static VERSION >= v"1.12-" ? x isa Core.BindingPartition : false
+
 # What Julia does with a literal operand where the operation using it runs (see the
-# core's `in_place`): an expression is evaluated there (`:code`), a binding partition
-# (1.14) reads its global (`:read`).
+# core's `in_place`): an expression is evaluated there (`:code`); a binding partition
+# (Julia 1.14 resolves a global read to one) reads its global (`:read`), unless it is a
+# constant read silently (`silent_constant`), which is data.
 function in_place(::JuliaInfo, @nospecialize(x))
     x isa Expr && return :code
-    isdefined(Core, :BindingPartition) && x isa Core.BindingPartition && return :read
+    @static if VERSION >= v"1.12-"
+        x isa Core.BindingPartition && return silent_constant(x) ? nothing : :read
+    end
     return nothing
 end
 

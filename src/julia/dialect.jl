@@ -58,18 +58,28 @@ const julia_unknown = (; removable = false, speculatable = false, repeatable = f
 function julia_call_summary(ir::IR, op::Op)
     ir.ext isa JuliaInfo || return julia_unknown       # no facts: claim nothing
     removable = julia_removable(ir, op)
-    # (a callee or argument read through a binding is never speculated, see `effects`:
-    # the proof is not made, and the memory class rests on inference's flags alone)
-    speculatable = !any(isbinding, words(ir, op)) && movable(ir, op)
+    # (a call whose callee or an argument is evaluated in place, such as a binding that
+    # is not data, is never speculated, see `effects`: the proof is not made, and the
+    # memory class rests on inference's flags alone)
+    speculatable = movable(ir, op) && all(o -> evaluation(ir, o) === nothing, words(ir, op))
     repeatable = ir.op_flags[op.id] & STABLE == STABLE
     memory = speculatable || repeatable && removable ? :none : :write
     return (; removable, speculatable, repeatable, memory)
 end
 
-# A `pi` only refines its value's type, and a value statement is its value: no memory,
-# but never speculatable (a refinement rests on where it is). Reading a global is what
-# `effects` adds.
-value_summary(ir::IR, op::Op) = (; julia_summary(ir, op)..., memory = :none)
+# A `pi` only refines its value's type, which rests on where it is: no memory, but never
+# speculatable.
+pi_summary(ir::IR, op::Op) = (; julia_summary(ir, op)..., memory = :none)
+
+# A value statement is its value: no memory. One of a literal or a binding is the same
+# object wherever and however often it runs (`effects` adds what reading a binding that
+# is not data does: Julia 1.11 reads every global in a statement of its own); a copy of
+# a value stays where it is.
+function value_summary(ir::IR, op::Op)
+    s = (; julia_summary(ir, op)..., memory = :none)
+    isvalue(@inbounds words(ir, op)[1]) && return s
+    return (; s..., speculatable = true, repeatable = true)
+end
 
 function register_head!(head::Symbol, class::CodecClass; name::Symbol = head,
                         operands = [VARIADIC], summary = julia_summary)
@@ -95,6 +105,7 @@ for head in (:static_parameter, :the_exception, :boundscheck, :meta, :inbounds, 
              :latestworld)
     register_head!(head, FIELDS)
 end
+const K_JL_LATESTWORLD = Kind(:julia, :latestworld)
 
 const K_JL_CALL = Kind(:julia, :call)
 const K_JL_LEAVE = Kind(:julia, :leave)
@@ -112,7 +123,7 @@ const K_JL_INVOKE_MODIFY = register_kind!(:julia, :invoke_modify; operands = CAL
 
 # `PiNode`: the value, refined to the `type` attribute.
 const K_JL_PI = register_kind!(:julia, :pi; operands = [:value], results = 1,
-                               attributes = [:type => Any], summary = value_summary)
+                               attributes = [:type => Any], summary = pi_summary)
 
 # A statement that is just a value: an `SSAValue`, `Argument`, `GlobalRef` (a read of
 # the global) or literal in statement position, including the `nothing` of a deleted

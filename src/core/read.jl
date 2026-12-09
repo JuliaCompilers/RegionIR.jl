@@ -383,14 +383,16 @@ of what it does besides transferring control (a `return` is removable here, thou
 `removable` never says so of a terminator).
 
 An operand that is evaluated where `op` runs (its own or on one of its edges, see
-`evaluation`) adds to that: a binding (a `GlobalRef`), which may change between two runs
-or be undefined, makes `op` read memory (`:none` becomes `:read`, and `:ordered` becomes
-`:write`, since the dialect's tokens do not order the read); code its layer runs in place
-(Julia's expressions) makes it write and not repeatable. Either way `op` is not
-speculatable, and under a summary given as a constant not removable. A summary given as a
-function answers for the whole evaluation of `op`, its operands included, so it may claim
-removability where it has the proof (Julia's statements: what inference found where it
-saw them).
+`evaluation`) adds to that: a binding (a `GlobalRef`), which may change between two runs,
+warn or be undefined, makes `op` read memory (`:none` becomes `:read`, and `:ordered`
+becomes `:write`, since the dialect's tokens do not order the read); code its layer runs
+in place (Julia's expressions) makes it write and not repeatable. Either way `op` is not
+speculatable, and under a summary given as a constant not removable. A binding its layer
+proves to be data (Julia's: a constant whose read is defined, silent and the same object
+in every world the IR is valid for) adds nothing, as a literal would not. A summary given
+as a function answers for the whole evaluation of `op`, its operands included, so it may
+claim removability where it has the proof (Julia's statements: what inference found where
+it saw them).
 """
 function effects(ir::IR, op::Op)
     checkop(ir, op)
@@ -411,13 +413,25 @@ function effects(ir::IR, op::Op)
 end
 
 # What evaluating operand `o` where it is used does besides giving a value: `:read` for a
-# binding, or for a literal its layer reads a global for; `:code` for a literal its layer
-# runs as code; `nothing` for a value, a token or plain data.
+# binding its layer does not prove to be data, or for a literal its layer reads a global
+# for; `:code` for a literal its layer runs as code; `nothing` for a value, a token or
+# data.
 function evaluation(ir::IR, o::Operand)
-    isbinding(o) && return :read
+    isbinding(o) && return binding_read(ir.ext, ir, payload(o))::Union{Nothing, Symbol}
     isliteral(o) || return nothing
     return in_place(ir.ext, literal(ir, o))::Union{Nothing, Symbol}
 end
+
+"""
+    binding_read(ext, ir, id::Int32) -> Union{Nothing, Symbol}
+
+Told by `effects` and DCE, of the layer whose data `ir.ext` is: what reading binding `id`
+of `ir`'s pool does where an operation using it runs. `:read`: it reads a global, which may
+be undefined, warn or change between two runs (the default: the core knows nothing of
+bindings); `nothing`: it is data, as a literal is (the layer proves the read defined,
+silent and the same object at every execution the IR is valid for).
+"""
+binding_read(@nospecialize(ext), ir::IR, id::Int32) = :read
 
 """
     in_place(ext, x) -> Union{Nothing, Symbol}
@@ -477,8 +491,11 @@ end
 Whether `op` may also run where it did not run before (hoisted out of a branch or a loop),
 and then gives the same result as where it did ([`effects`](@ref)). An operation that owns
 regions is not speculatable. Julia's statements are speculatable only where the kind and
-the operand types prove it (total intrinsics, `===`), never from inference's flags, which
-hold where it saw the statement. It says nothing about memory order (whether moving `op`
+the operand types prove it (total intrinsics, `===`, a bits field of an immutable object,
+a value statement of a literal or a constant), never from inference's flags, which hold
+where it saw the statement, and only where every operand is a value or data (a binding the
+Julia layer proves constant and silent over the IR's worlds, see [`effects`](@ref)). It
+says nothing about memory order (whether moving `op`
 across another conflicts, see [`interferes`](@ref)), nor about whether its operands are
 visible where it would run, which a pass checks itself ([`def_region`](@ref)).
 """

@@ -43,10 +43,12 @@ end
 
 # A call's call info rests on its callee and operands. A replaced operation keeps
 # nothing that inference or import said about the statement it was: no call info,
-# terminator type or `GotoNode` origin.
+# terminator type or `GotoNode` origin. One replaced by a `latestworld` makes the IR one
+# that advances its world (`advances_world`).
 function drop_facts!(info::JuliaInfo, ir::IR, op::Op, fits::Bool)
     delete!(info.info, op)
     fits && return
+    ir.op_kind[op.id] == K_JL_LATESTWORLD && (info.advances_world = true)
     delete!(info.stmt_type, op)
     delete!(info.goto, op)
     return
@@ -71,10 +73,15 @@ end
 # value or plain data that claims no less than the argument: its lattice element is
 # below the argument's. What Julia evaluates where it is used (a binding, a binding
 # partition, an expression such as `boundscheck` or `static_parameter`) would then be
-# evaluated at every use of the argument instead of once on the edge, so it is not.
+# evaluated at every use of the argument instead of once on the edge, so it is not; nor
+# is a binding or partition that is data, so that what a lift makes does not depend on
+# which bindings are (a branch condition must stay a value or a `Bool` literal).
 function aliasable(info::JuliaInfo, ir::IR, arg::Value, input::Operand)
-    isvalue(input) || isliteral(input) && in_place(info, literal(ir, input)) === nothing ||
-        return false
+    if !isvalue(input)
+        isliteral(input) || return false
+        x = literal(ir, input)
+        in_place(info, x) === nothing && !is_partition(x) || return false
+    end
     input == Operand(arg) && return true
     return CC.:⊑(CC.fallback_lattice, operand_lattice(info, ir, input),
                  operand_lattice(info, ir, Operand(arg)))
@@ -88,10 +95,10 @@ carriable(info::JuliaInfo, ir::IR, v::Value) =
 # A new token preserving the same objects: those the original one preserves stay
 # preserved too, since its region is then never ended on that path (as Julia's LICM
 # leaves it when it hoists a `gc_preserve_begin` out of a loop). The objects are those
-# the original read: a value or plain literal is read again, and so is a binding that is
-# constant over the IR's worlds; any other binding, and an expression Julia evaluates in
-# place of an argument (`static_parameter`), is first evaluated into a value just before
-# the original, which then preserves that value.
+# the original read: a value or data is read again (a literal, a binding or binding
+# partition that is data); any other binding or partition, and an expression Julia
+# evaluates in place of an argument (`static_parameter`), is first evaluated into a value
+# just before the original, which then preserves that value.
 function rematerialize!(info::JuliaInfo, b::Builder, v::Value)
     ir = b.ir
     d = ir.val_def[v.id]
@@ -102,8 +109,11 @@ function rematerialize!(info::JuliaInfo, b::Builder, v::Value)
     os = collect(words(ir, def))
     for (i, o) in enumerate(os)
         before_def = Builder(ir, before(def); loc = ir.op_loc[d])
-        if isbinding(o) && known_constant(ir, o) === nothing
+        if isbinding(o) && !data_binding(ir, payload(o))
             x = value!(before_def, K_JL_VALUE, o; type = Any)
+        elseif isliteral(o) && in_place(info, literal(ir, o)) === :read
+            x = value!(before_def, K_JL_VALUE, o;
+                       type = CC.widenconst(operand_lattice(info, ir, o)))
         elseif isliteral(o) && literal(ir, o) isa Expr
             e = literal(ir, o)
             x = value!(before_def, CODECS[e.head].kind, map(Literal, e.args)...;
