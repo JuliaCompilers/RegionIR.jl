@@ -1,16 +1,13 @@
 using RegionIR: IR, Op, Value, Region, Kind, Use, Edge, Slot, Literal, Absent, Token,
-                Builder, add!, value!, if!, loop!, block!, cfg!, yield!, br!, condbr!,
-                continue!, break!, return!, unreachable!, verify, VerifierError,
-                ROOT, NO_REGION, arguments, operands, results, regions, kind, attributes,
-                owner, ops, terminator, def, ResultOf, ArgumentOf, type, unpack, literal,
-                globalref, isvalue, isliteral, isbinding, isabsent, istoken, value,
-                edges, target, signature, binding, incoming, transfers, Transfer,
-                entry, completion, function_exit, isentry, entry_successors, region_successors,
-                register_kind!, OperandRole, RegionOwner, EXPLICIT, OWNER_DIRECTED,
-                EDGE_BLOCK, EDGE_COMPLETION, @k_str,
-                K_IF, K_LOOP, K_BLOCK, K_CFG, K_YIELD, K_BR, K_BREAK, K_CONTINUE, K_RETURN,
-                K_TEST_ADD, K_TEST_MUL, K_TEST_LT, K_TEST_OPAQUE, K_TEST_EFFECT,
-                K_TEST_PAIR, K_TEST_SCALE, K_TEST_REF
+                Builder, add!, value!, if!, loop!, yield!, continue!, break!, return!,
+                unreachable!, verify, VerifierError, ROOT, NO_REGION, arguments, operands,
+                results, regions, kind, attributes, owner, ops, terminator, def, ResultOf,
+                ArgumentOf, type, unpack, literal, globalref, isvalue, isliteral,
+                isbinding, isabsent, istoken, value, edges, target, signature, binding,
+                incoming, transfers, Transfer, entry, completion, function_exit, isentry,
+                entry_successors, region_successors, register_kind!, OperandRole,
+                RegionOwner, EXPLICIT, OWNER_DIRECTED, EDGE_BLOCK, EDGE_COMPLETION, @k_str,
+                K_IF, K_LOOP, K_BLOCK, K_CFG, K_YIELD, K_BR, K_BREAK, K_CONTINUE, K_RETURN
 
 # Messages of the problems the verifier finds, without throwing.
 problems(ir) = [i.message for i in verify(ir; throw=false)]
@@ -88,11 +85,11 @@ struct HoldsBits; v::Value; end
     @test sprint(show, K_IF) == "core.if"
     # registering the same description again is a no-op
     @test register_kind!(:test, :add; operands = [:lhs, :rhs], results = 1,
-                         removable = true) === K_TEST_ADD
+                         summary = TestSupport.TEST_PURE) === K_TEST_ADD
     @test_throws ErrorException register_kind!(:test, :add; operands = [:lhs, :rhs], results = 1)
     @test_throws ErrorException register_kind!(:test, :add; operands = [:x], results = 1)
     @test_throws ErrorException register_kind!(:test, :add; operands = [:lhs, :rhs],
-                                               results = 1, removable = true,
+                                               results = 1, summary = TestSupport.TEST_PURE,
                                                check = (ir, op) -> String[])
     # exits are sealed in core
     @test_throws ErrorException register_kind!(:ext, :jump; terminator = EXPLICIT,

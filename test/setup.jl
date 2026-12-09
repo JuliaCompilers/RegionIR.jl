@@ -7,6 +7,7 @@ const CC = Core.Compiler
 using Core: Argument
 import IRStructurizer
 import RegionIR
+include("support.jl")
 
 # Run `f`, in which the IRs made do not verify themselves after each edit (see
 # `RegionIR.DEBUG`, which the test suite turns on): for fixtures that are malformed on

@@ -37,7 +37,6 @@ include("core/print.jl")
 
 # dialects
 include("dialects/core.jl")
-include("dialects/test.jl")
 include("dialects/scf.jl")
 
 # structurization: lifts from the `cfg` form, profiles, loop analysis

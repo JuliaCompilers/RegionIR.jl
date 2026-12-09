@@ -154,7 +154,6 @@ IdMap{H, T}(default) where {H, T} = IdMap{H, T}(T[], falses(0), convert(T, defau
 
 const OpMap{T} = IdMap{Op, T}
 const ValueMap{T} = IdMap{Value, T}
-const RegionMap{T} = IdMap{Region, T}
 
 Base.haskey(m::IdMap{H}, h::H) where {H} = 1 <= h.id <= length(m.data) && m.set[h.id]
 Base.getindex(m::IdMap{H}, h::H) where {H} = haskey(m, h) ? m.data[h.id] : m.default

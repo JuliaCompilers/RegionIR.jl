@@ -16,10 +16,10 @@
 # Times are the minimum of five runs, after a warm-up.
 
 using RegionIR
-using RegionIR: IR, Op, Value, Literal, Builder, value!, return!, walk,
-                results, operands, kind, uses, nuses, replace_uses!, erase!,
-                replace!, useindex!, K_TEST_ADD,
-                K_TEST_MUL, K_JL_CALL, ROOT
+using RegionIR: IR, Op, Value, Literal, Builder, value!, return!, walk, results, operands,
+                kind, uses, nuses, replace_uses!, erase!, replace!, useindex!, K_JL_CALL,
+                ROOT
+include(joinpath(@__DIR__, "..", "test", "testdialect.jl"))
 
 const CC = Base.Compiler
 const JS = Base.JuliaSyntax

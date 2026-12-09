@@ -99,13 +99,6 @@ function verify_region!(v::Verifier, r::Region)
     verify_regions!(v, (r,))
 end
 
-"""Verify `op` and everything nested in it."""
-function verify_op!(v::Verifier, op::Op)
-    nested = Region[]
-    verify_one!(v, op, nested)
-    verify_regions!(v, nested)
-end
-
 # The regions `rs` and everything nested in them, in preorder, with a stack of its own so
 # that how deeply the IR nests is not limited by Julia's. A frame per region being
 # verified: the operation verified last and the next one (once started), so that it

@@ -6,9 +6,9 @@
 
 using RegionIR: IR, Op, Value, Slot, Use, Literal, ROOT, walk, kind, operands, results,
                 regions, arguments, terminator, entry, completion, signature, transfers,
-                incoming, erase!, setoperand!, replace_uses!, replace!,
-                settype!, verify, uses, nuses, unpack,
-                K_LOOP, K_SCF_FOR, K_SCF_WHILE, K_JL_CALL, K_BLOCK, K_IF
+                incoming, erase!, setoperand!, replace_uses!, replace!, settype!, verify,
+                uses, nuses, unpack, K_LOOP, K_SCF_FOR, K_SCF_WHILE, K_JL_CALL, K_BLOCK,
+                K_IF
 
 acc_ops(ir) = (out = Op[]; walk(op -> push!(out, op), ir); out)
 acc_ops(ir, k) = filter(op -> kind(ir, op) == k, acc_ops(ir))

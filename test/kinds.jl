@@ -59,8 +59,7 @@ end
                 isx(k) = k == KX
                 precompile(isx, (RegionIR.Kind,))
                 __init__() = for n in (:x, :y)
-                    RegionIR.register_kind!(:$d, n; operands = [:v], results = 1,
-                                            removable = true)
+                    RegionIR.register_kind!(:$d, n; operands = [:v], results = 1)
                 end
                 end
                 """)

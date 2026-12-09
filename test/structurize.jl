@@ -2,11 +2,11 @@
 
 using RegionIR: IR, ROOT, Op, Value, Literal, Absent, Builder, kind, ops, regions,
                 operands, arguments, results, terminator, edges, target, walk, verify,
-                VerifierError, structurize, code_structured, LiftError, natural_loop,
-                isabsent, isliteral, isvalue, literal, unpack, completion, entry,
-                if!, loop!, block!, yield!, break!, continue!, return!, add!, value!,
-                K_CFG, K_IF, K_LOOP, K_BLOCK, K_YIELD, K_BREAK, K_CONTINUE, K_RETURN,
-                K_UNREACHABLE, K_BR, K_CONDBR, K_JL_CALL
+                VerifierError, structurize, code_structured, LiftError, isabsent,
+                isliteral, isvalue, literal, unpack, completion, entry, if!, loop!, yield!,
+                break!, continue!, return!, add!, value!, K_CFG, K_IF, K_LOOP, K_BLOCK,
+                K_YIELD, K_BREAK, K_CONTINUE, K_RETURN, K_UNREACHABLE, K_BR, K_CONDBR,
+                K_JL_CALL
 using Core: SSAValue, GotoNode, GotoIfNot, ReturnNode, PhiNode, Argument
 
 include(joinpath(@__DIR__, "..", "bench", "shapes.jl"))
@@ -218,9 +218,9 @@ end
     ir = IR([Any, Bool])
     _, c = arguments(ir, ROOT)
     b = Builder(ir)
-    RegionIR.cfg!(b, [Type[], Type[Int]]) do (b1, b2), cfg
+    cfg!(b, [Type[], Type[Int]]) do (b1, b2), cfg
         r2 = regions(ir, cfg)[2]
-        RegionIR.condbr!(b1, c, r2 => (Literal(1),), r2 => (Literal(2),))
+        condbr!(b1, c, r2 => (Literal(1),), r2 => (Literal(2),))
         RegionIR.return!(b2, only(arguments(ir, r2)))
     end
     RegionIR.unreachable!(b)
@@ -369,7 +369,7 @@ end
     cfg = first(ops(ir, ROOT))
     enter = only(op for r in regions(ir, cfg) for op in ops(ir, r)
                  if kind(ir, op) == RegionIR.K_JL_ENTER)
-    insert!(ir, RegionIR.before(RegionIR.terminator(ir, ROOT)), RegionIR.K_TEST_REF, RegionIR.Token(enter))
+    insert!(ir, RegionIR.before(RegionIR.terminator(ir, ROOT)), K_TEST_REF, RegionIR.Token(enter))
     RegionIR.useindex!(ir)
     RegionIR.batch!(ir) do
         RegionIR.lift_single!(ir, cfg, RegionIR.prepare_handlers!(ir, cfg))
@@ -470,9 +470,9 @@ end
     cfg = first(ops(ir, ROOT))
     r = regions(ir, cfg)[2]
     b = Builder(ir, RegionIR.before(first(ops(ir, r))))
-    RegionIR.cfg!(b, [Type[], Type[]]; types = (Int,)) do (c1, c2), inner
+    cfg!(b, [Type[], Type[]]; types = (Int,)) do (c1, c2), inner
         x = value!(c1, RegionIR.K_JL_VALUE, Literal(10); type = Int)
-        RegionIR.br!(c1, regions(ir, inner)[2])
+        br!(c1, regions(ir, inner)[2])
         yield!(c2, x)
     end
     verify(ir)
@@ -500,10 +500,10 @@ end
     ir = IR([Any, Bool])
     c = arguments(ir, ROOT)[2]
     b = Builder(ir)
-    RegionIR.cfg!(b, [Type[] for _ in 1:n]) do bs, cfg
+    cfg!(b, [Type[] for _ in 1:n]) do bs, cfg
         rs = regions(ir, cfg)
         for i in 1:n-1
-            RegionIR.br!(bs[i], rs[i+1])
+            br!(bs[i], rs[i+1])
         end
         return!(bs[n], Literal(1))
     end
@@ -515,10 +515,10 @@ end
     ir = IR([Any, Bool])
     c = arguments(ir, ROOT)[2]
     b = Builder(ir)
-    RegionIR.cfg!(b, [Type[] for _ in 1:2n+1]) do bs, cfg
+    cfg!(b, [Type[] for _ in 1:2n+1]) do bs, cfg
         rs = regions(ir, cfg)
         for i in 1:n
-            RegionIR.condbr!(bs[2i-1], c, rs[2i+1] => (), rs[2i] => ())
+            condbr!(bs[2i-1], c, rs[2i+1] => (), rs[2i] => ())
             return!(bs[2i], Literal(i))
         end
         return!(bs[2n+1], Literal(0))
@@ -535,14 +535,14 @@ end
 @testset "nested cfg at the entry" begin
     ir = IR([Any])
     b = Builder(ir)
-    RegionIR.cfg!(b, [Type[], Type[]]) do (b1, b2), outer
+    cfg!(b, [Type[], Type[]]) do (b1, b2), outer
         r1, r2 = regions(ir, outer)
-        inner = RegionIR.cfg!(b1, [Type[String]], Literal("initial"); types = (String,)) do (ib,), icfg
+        inner = cfg!(b1, [Type[String]], Literal("initial"); types = (String,)) do (ib,), icfg
             yield!(ib, only(arguments(ir, only(regions(ir, icfg)))))
         end
         s = only(results(ir, inner))
         c = value!(b1, K_JL_CALL, Literal(t4_again); type = Bool)
-        RegionIR.condbr!(b1, c, r1 => (), r2 => ())
+        condbr!(b1, c, r1 => (), r2 => ())
         return!(b2, s)
     end
     RegionIR.unreachable!(b)
@@ -559,7 +559,7 @@ end
 @testset "dead branches in a cfg" begin
     ir = IR([Any])
     b = Builder(ir)
-    RegionIR.cfg!(b, [Type[], Type[]]) do (b1, b2), cfg
+    cfg!(b, [Type[], Type[]]) do (b1, b2), cfg
         r2 = regions(ir, cfg)[2]
         outer = block!(b1; types = (Int,)) do body, _
             block!(body) do inner, _
@@ -567,7 +567,7 @@ end
             end
             yield!(body, Literal(5))
         end
-        RegionIR.br!(b1, r2)
+        br!(b1, r2)
         return!(b2, only(results(ir, outer)))
     end
     RegionIR.unreachable!(b)
@@ -582,7 +582,7 @@ end
 @testset "lifting edited IR" begin
     ir = IR([Any])
     b = Builder(ir)
-    cfg = RegionIR.cfg!(b, [Type[]]; types = (Int,)) do (b1,), cfg
+    cfg = cfg!(b, [Type[]]; types = (Int,)) do (b1,), cfg
         break!(b1, cfg, Literal(7))
     end
     return!(b, only(results(ir, cfg)))

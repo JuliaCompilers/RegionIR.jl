@@ -190,9 +190,8 @@ end
 
 """
     register_kind!(dialect, name; operands=[], results=0, attributes=[], regions=0,
-                   terminator=NOT_TERMINATOR, edges=[], min_edges=length(edges),
-                   forwarded=1, owner=nothing, check=nothing, removable=false,
-                   summary) -> Kind
+                   min_regions, terminator=NOT_TERMINATOR, edges=[], min_edges=length(edges),
+                   forwarded=1, owner=nothing, check=nothing, summary) -> Kind
 
 Register a kind. Registering the same kind again with an identical description returns
 the existing kind. A package registers its dialect from `__init__`; its kinds are
@@ -239,8 +238,7 @@ operands a terminator passes on (an owner-directed one's from `forwarded` on, an
 explicit one's edge arguments) are used for nothing else: a pass may drop one whose slot
 nothing needs, unless evaluating it does something (see [`effects`](@ref)). An operand
 its own action uses is one it does not forward. The default claims nothing: not removable,
-not speculatable, not repeatable, `:write`. `removable = true` is short for a summary
-that claims only that.
+not speculatable, not repeatable, `:write`.
 """
 function register_kind!(dialect::Symbol, name::Symbol;
                         operands = OperandRole[], results::Int = 0,
@@ -250,8 +248,7 @@ function register_kind!(dialect::Symbol, name::Symbol;
                         edges = EdgeClass[], min_edges::Int = length(edges),
                         forwarded::Int = 1,
                         owner::Union{Nothing, RegionOwner} = nothing,
-                        check = nothing, removable::Bool = false,
-                        summary = nothing)
+                        check = nothing, summary = nothing)
     roles = OperandRole[r isa OperandRole ? r : _role(r) for r in operands]
     allunique(r.name for r in roles) || error("$dialect.$name: two operand roles have the same name")
     region_names = regions isa Integer ? Symbol[] : Symbol[r for r in regions]
@@ -291,10 +288,8 @@ function register_kind!(dialect::Symbol, name::Symbol;
 
     occursin('.', String(dialect)) && error("a dialect name cannot contain `.`: $dialect")
     k = Kind(kind_id(dialect, name))
-    removable && summary !== nothing &&
-        error("$dialect.$name: give `removable` in the `summary`")
     if summary === nothing
-        summary = Summary((removable, false, false, :write))
+        summary = Summary((false, false, false, :write))
     elseif summary isa NamedTuple
         summary = check_summary(dialect, name, summary)
     end

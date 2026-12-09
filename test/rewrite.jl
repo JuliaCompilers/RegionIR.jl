@@ -1,7 +1,8 @@
 # The greedy rewriter (src/passes/rewrite.jl): rules over Julia's integer intrinsics, on
 # imported IR, which still computes what Julia computes afterwards.
 
-using RegionIR: rewrite!, RewriteRule, @rewrite, @rewriter, K_JL_CALL, Op, kind, walk, verify
+using RegionIR: rewrite!, RewriteRule, @rewrite, @rewriter, K_JL_CALL, Op, kind, walk,
+                verify
 
 rw_calls(ir, f) = count(op -> kind(ir, op) == K_JL_CALL &&
                               something(RegionIR.callee(ir, op), nothing) === f,
@@ -117,11 +118,11 @@ const RW_ORDER = RegionIR.register_kind!(:rwtest, :order;
     local m, a
     RegionIR.batch!(ir) do
         b = RegionIR.Builder(ir)
-        m = RegionIR.value!(b, RegionIR.K_TEST_MUL, x, RegionIR.Literal(1); type = Int)
-        a = RegionIR.value!(b, RegionIR.K_TEST_ADD, m, x; type = Int)
+        m = RegionIR.value!(b, K_TEST_MUL, x, RegionIR.Literal(1); type = Int)
+        a = RegionIR.value!(b, K_TEST_ADD, m, x; type = Int)
         RegionIR.return!(b, a)
     end
-    kinds = RewriteRule[@rewrite RegionIR.K_TEST_MUL(~x, $(1)) => ~x]
+    kinds = RewriteRule[@rewrite K_TEST_MUL(~x, $(1)) => ~x]
     @test rewrite!(ir, kinds; result_type = RW_TYPE) == 1
     add = RegionIR.def(ir, a).op
     @test [o for o in RegionIR.operands(ir, add)] == [x, x]
@@ -131,10 +132,10 @@ const RW_ORDER = RegionIR.register_kind!(:rwtest, :order;
     ir, _ = only(RegionIR.code_structured((x::Int, y::Int) -> x + y, (Int, Int);
                                          profile = :exits))
     mixed = RewriteRule[@rewrite Base.add_int(~x, ~y) =>
-                                 RegionIR.K_TEST_ADD(~x, RegionIR.K_TEST_MUL(~y, $(2)))]
+                                 K_TEST_ADD(~x, K_TEST_MUL(~y, $(2)))]
     @test rewrite!(ir, mixed; result_type = RW_TYPE) == 1
     ks = [kind(ir, op) for op in (out = Op[]; walk(op -> push!(out, op), ir); out)]
-    @test count(==(RegionIR.K_TEST_ADD), ks) == 1 && count(==(RegionIR.K_TEST_MUL), ks) == 1
+    @test count(==(K_TEST_ADD), ks) == 1 && count(==(K_TEST_MUL), ks) == 1
     @test isempty(verify(ir; throw = false))
 
     # without Julia's facts a call of a value has no known head; a literal callee matches

@@ -1,11 +1,10 @@
 # Dead-code elimination (src/passes/dce.jl): what goes, what stays, and the IR verifies
 # after it.
 
-using RegionIR: IR, Op, Builder, Literal, Token, ROOT, add!, value!, if!, loop!, block!,
-                cfg!, yield!, br!, condbr!, continue!, break!, return!, unreachable!,
-                arguments, results, regions, operands, kind, walk, verify, isalive, dce!,
-                removable, K_TEST_ADD, K_TEST_LT, K_TEST_EFFECT, K_TEST_OPAQUE, K_TEST_REF,
-                K_IF, K_LOOP, K_BLOCK
+using RegionIR: IR, Op, Builder, Literal, Token, ROOT, add!, value!, if!, loop!, yield!,
+                continue!, break!, return!, unreachable!, arguments, results, regions,
+                operands, kind, walk, verify, isalive, dce!, removable, K_IF, K_LOOP,
+                K_BLOCK
 
 dce_ops(ir) = (out = Op[]; walk(op -> push!(out, op), ir); out)
 dce_count(ir, k) = count(op -> kind(ir, op) == k, dce_ops(ir))
@@ -19,7 +18,7 @@ const DCE_PICK = RegionIR.register_kind!(:ext, :dce_pick; operands = [:x], regio
         entry_successors = (ir, op) -> [RegionIR.entry(regions(ir, op)[RegionIR.attributes(ir, op).arm])],
         entry_operands = (ir, op, t) -> [1],
         region_successors = (ir, op, r) -> [RegionIR.completion(op)]),
-    removable = true)
+    summary = (; removable = true, speculatable = false, repeatable = false, memory = :write))
 
 # An explicit terminator without edges that owns a region, which yields its result.
 const DCE_TERM = RegionIR.register_kind!(:ext, :dce_term; results = 1, regions = 1,

@@ -1,11 +1,11 @@
 # If/else recovery on `:exits` output: the shapes it rewrites, what it leaves, and
 # execution through export against Julia.
 
-using RegionIR: IR, ROOT, Op, Literal, Builder, add!, kind, ops, regions, operands, results,
-                arguments, edges, target, walk, verify, completion, completed_op,
-                form_ifelse!, code_structured, loop!, if!, block!,
-                yield!, break!, continue!, return!, value!, unreachable!,
-                K_LOOP, K_BLOCK, K_IF, K_YIELD, K_BREAK, K_RETURN
+using RegionIR: IR, ROOT, Op, Literal, Builder, add!, kind, ops, regions, operands,
+                results, arguments, edges, target, walk, verify, completion, completed_op,
+                form_ifelse!, code_structured, loop!, if!, yield!, break!, continue!,
+                return!, value!, unreachable!, K_LOOP, K_BLOCK, K_IF, K_YIELD, K_BREAK,
+                K_RETURN
 
 ie_ops(ir) = (out = Op[]; walk(op -> push!(out, op), ir); out)
 ie_ops(ir, k) = filter(op -> kind(ir, op) == k, ie_ops(ir))
@@ -248,17 +248,17 @@ end
     blk = block!(b; types = (Any,)) do bb, blk
         if!(bb, c) do t, e, _
             loop!(t, Literal(0)) do body, (i,), lp
-                d = value!(body, RegionIR.K_TEST_LT, i, n)
+                d = value!(body, K_TEST_LT, i, n)
                 if!(body, d) do t2, e2, _
                     break!(t2, blk, i)
                     yield!(e2)
                 end
-                continue!(body, lp, value!(body, RegionIR.K_TEST_ADD, i, Literal(1)))
+                continue!(body, lp, value!(body, K_TEST_ADD, i, Literal(1)))
             end
             unreachable!(t)
             yield!(e)
         end
-        yield!(bb, value!(bb, RegionIR.K_TEST_ADD, n, Literal(1)))
+        yield!(bb, value!(bb, K_TEST_ADD, n, Literal(1)))
     end
     return!(b, only(results(ir, blk)))
     verify(ir; profile = :exits)
@@ -286,7 +286,7 @@ end
             end
             yield!(b2)
         end
-        yield!(bb, value!(bb, RegionIR.K_TEST_ADD, n, Literal(2)))
+        yield!(bb, value!(bb, K_TEST_ADD, n, Literal(2)))
     end
     return!(b, only(results(ir, blk)))
     verify(ir; profile = :exits)
@@ -315,7 +315,7 @@ end
             break!(t, blk, Literal(1))
             yield!(e)
         end
-        yield!(bb, value!(bb, RegionIR.K_TEST_ADD, n, Literal(2)))
+        yield!(bb, value!(bb, K_TEST_ADD, n, Literal(2)))
     end
     return!(b, only(results(ir, blk)))
     verify(ir; profile = :exits)
@@ -375,7 +375,7 @@ end
             end
             break!(ib, outer)
         end
-        add!(body, RegionIR.K_TEST_EFFECT, c)
+        add!(body, K_TEST_EFFECT, c)
         yield!(body)
     end
     return!(b, Literal(nothing))
@@ -405,11 +405,11 @@ end
                 brk = break!(t, blk, n)
                 yield!(e)
             end
-            y = yield!(bb, value!(bb, RegionIR.K_TEST_ADD, n, Literal(2)))
+            y = yield!(bb, value!(bb, K_TEST_ADD, n, Literal(2)))
         end
         return!(b, only(results(ir, blk)))
         it = named == :block ? blk : named == :break ? brk : y
-        insert!(ir, RegionIR.before(blk), RegionIR.K_TEST_REF, RegionIR.Token(it))
+        insert!(ir, RegionIR.before(blk), K_TEST_REF, RegionIR.Token(it))
         verify(ir; profile = :exits)
         return ir, blk, brk, y
     end
@@ -445,7 +445,7 @@ end
         yield!(body)
     end
     return!(b, Literal(2))
-    insert!(ir, RegionIR.before(blk), RegionIR.K_TEST_REF, RegionIR.Token(ret))
+    insert!(ir, RegionIR.before(blk), K_TEST_REF, RegionIR.Token(ret))
     verify(ir; profile = :exits)
     @test form_ifelse!(ir) == 1
     verify(ir; profile = :exits)
@@ -481,7 +481,7 @@ end
             yield!(e)
         end
         add!(bb, IE_CHECKED)
-        yield!(bb, value!(bb, RegionIR.K_TEST_ADD, n, Literal(2)))
+        yield!(bb, value!(bb, K_TEST_ADD, n, Literal(2)))
     end
     return!(b, only(results(ir, blk)))
     verify(ir; profile = :exits)
