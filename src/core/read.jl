@@ -221,6 +221,8 @@ end
     ResultOf(op, k)
 
 The definition of a value that is result `k` of operation `op` (see [`def`](@ref)).
+`d.op` and `d.k` are what a client reads; the constructor and the field order are not
+part of the API.
 """
 struct ResultOf
     op::Op
@@ -232,6 +234,8 @@ end
 The definition of a value that is argument `k` of `region` (see [`def`](@ref)): of the
 function for [`ROOT`](@ref), of a block of a `cfg`, of a loop's body (the first argument
 of an `scf.for` body is its induction variable, which the loop produces itself).
+`d.region` and `d.k` are what a client reads; the constructor and the field order are not
+part of the API.
 """
 struct ArgumentOf
     region::Region

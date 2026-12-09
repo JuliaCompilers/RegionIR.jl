@@ -127,7 +127,8 @@ The state of one [`rewrite!`](@ref), which guards and rewrite functions are give
 through the driver, with its methods of [`insert!`](@ref), [`replace!`](@ref),
 [`replace_uses!`](@ref) and [`erase!`](@ref), which queue what they change, and edits the
 IR in no other way: the driver keeps what it learned of each operation (its head) until
-one of these says it changed. A function that declines edits nothing.
+one of these says it changed. A function that declines edits nothing. `driver.ir` and
+`driver.context` are what a rule reads; the rest of the driver is private.
 """
 mutable struct RewriteDriver
     ir::IR
@@ -147,7 +148,8 @@ end
 What a rule's left-hand side bound, as given to its guard and rewrite function:
 `match.bindings` (by name: an operand as [`operands`](@ref) gives it, a `Vector` of them for
 `~x...`), and `match.ops`, the operations it matched: the root first, then the nested
-ones of the pattern in the order they are written.
+ones of the pattern in the order they are written. A rule reads them and does not modify
+them; the constructor and the container types are not part of the API.
 """
 struct MatchResult
     bindings::Dict{Symbol, Any}

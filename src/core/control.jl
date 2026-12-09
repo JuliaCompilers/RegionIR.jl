@@ -160,7 +160,10 @@ to it (which may be `Absent`), or `nothing` where the owner produces the value i
 (the induction variable of a counted loop). A transfer into a target without slots, such as a `return`
 to the function exit, has no inputs; what a `return` returns is an operand of its own.
 
-A `Transfer` describes the IR as it was when it was found: ask again after an edit.
+`t.source`, `t.target` and `t.inputs` (indexed like the signature) are what a client
+reads; the constructor, the field order and the container type of `inputs` are not part
+of the API, and a client does not modify them. A `Transfer` describes the IR as it was
+when it was found: ask again after an edit.
 Operand edits ([`setoperand!`](@ref), [`replace_uses!`](@ref)) leave the positions its
 `Use`s name in place, but which of an owner's operands it forwards where may depend on
 them.
