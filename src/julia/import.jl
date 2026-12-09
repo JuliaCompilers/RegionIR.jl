@@ -66,7 +66,11 @@ JuliaInfo(argtypes, sptypes, meta, debuginfo, valid_worlds) =
               OpMap{Bool}(false), ValueMap{UInt32}(UInt32(0)), ValueMap{Loc}(NO_LOC),
               nothing, Any[], nothing, false, 0)
 
-"""The Julia layer's data of `ir`."""
+"""
+    julia_info(ir) -> JuliaInfo
+
+The Julia layer's data of `ir`.
+"""
 function julia_info(ir::IR)
     ir.ext isa JuliaInfo || throw(ArgumentError("this IR was not imported from Julia IR"))
     return ir.ext::JuliaInfo

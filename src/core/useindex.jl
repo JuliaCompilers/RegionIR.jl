@@ -154,7 +154,11 @@ function unique_small!(xs::Vector)
     return resize!(xs, n)
 end
 
-"""The number of uses of `v`, each occurrence counted (see [`uses`](@ref))."""
+"""
+    nuses(ir, v) -> Int
+
+The number of uses of `v`, each occurrence counted (see [`uses`](@ref)).
+"""
 function nuses(ir::IR, v::Value)
     idx = useindex!(ir)
     grow!(idx, ir)

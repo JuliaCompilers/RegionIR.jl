@@ -436,8 +436,12 @@ end
 
 ## order: the linked list of a region
 
-"""Where to place an operation; see [`before`](@ref), [`after`](@ref), [`at_start`](@ref)
-and [`at_end`](@ref)."""
+"""
+    Position
+
+Where to place an operation; see [`before`](@ref), [`after`](@ref), [`at_start`](@ref)
+and [`at_end`](@ref).
+"""
 struct Position
     tag::UInt8
     id::Int32
@@ -447,13 +451,29 @@ const POS_AFTER = 0x02
 const POS_START = 0x03
 const POS_END = 0x04
 
-"""Just before `op`."""
+"""
+    before(op) -> Position
+
+Just before `op`.
+"""
 before(op::Op) = Position(POS_BEFORE, op.id)
-"""Just after `op`."""
+"""
+    after(op) -> Position
+
+Just after `op`.
+"""
 after(op::Op) = Position(POS_AFTER, op.id)
-"""At the start of region `r`."""
+"""
+    at_start(r) -> Position
+
+At the start of region `r`.
+"""
 at_start(r::Region) = Position(POS_START, r.id)
-"""At the very end of region `r`, where its terminator goes."""
+"""
+    at_end(r) -> Position
+
+At the very end of region `r`, where its terminator goes.
+"""
 at_end(r::Region) = Position(POS_END, r.id)
 
 """The region and the operations between which `pos` lies (0 for the region's ends)."""

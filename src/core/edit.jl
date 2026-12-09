@@ -991,7 +991,11 @@ end
 # The layer's data once `new` is installed over `old`; a layer that stays marks itself.
 install_layer(@nospecialize(old), @nospecialize(new)) = new
 
-"""Set some of `op`'s attributes, keeping the others."""
+"""
+    setattributes!(ir, op; attributes...)
+
+Set some of `op`'s attributes, keeping the others.
+"""
 function setattributes!(ir::IR, op::Op; kwargs...)
     checkop(ir, op)
     attrs = merge(ir.op_attrs[op.id], NamedTuple(kwargs))
