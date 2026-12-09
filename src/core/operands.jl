@@ -68,13 +68,16 @@ restores). It is not a value, and it is not "any value": where the slot's value 
 observed on that path (an `@isdefined`, a read that throws `UndefVarError`), the
 program says what happens. So a pass may replace a slot by its one defined input only
 where that is proved: where the lift built the padding itself and knows that no path
-that supplies none observes the slot, or where a guarded projection is shown to be the
-same value or plain literal on every defined input, visible at every use and claiming no
-more than the slot (the Julia layer's `aliasable`). An emitter whose target needs a value
-on every edge (MLIR's `scf.yield`) chooses its own filler for an absent input, knowing
-its types, where it can show the filler is never observed (the slot is read only under
-a guard that a defined input reached it), or keeps the undefined state its target can
-express.
+that supplies none observes the slot, or where it shows that every use that observes the
+slot is reached only from a defined input (a guarded projection: the loop that reads
+the counter Julia's `iterate` left undefined for an empty range is entered only where
+the range is not empty). That the defined inputs are one value or plain literal, visible
+at every use and claiming no more than the slot (the Julia layer's `aliasable`) makes
+the replacement valid there; it does not prove the guard. Removing a slot that nothing
+reads ([`dce!`](@ref)) removes its inputs with it, so an emitter whose target needs a
+value on every edge (MLIR's `scf.yield`) needs a filler only for a slot it keeps, and
+then only where it can show the filler is never observed; otherwise it keeps the
+undefined state its target can express, or refuses.
 """
 struct Absent end
 
