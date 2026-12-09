@@ -59,6 +59,12 @@ end
 Promote the `core.loop`s of single-exit IR to `scf.while` and `scf.for` where they are
 proved to do the same (see the top of `src/julia/promote.jl`), innermost first, and
 return how many became each. A loop that is not proved stays as it is.
+
+The proof holds over the IR's `valid_worlds`. A rewritten loop may read the callee of a
+call where the loop did not, or not read it where the loop did, when that callee is
+Julia's own spelling of a builtin or an intrinsic that no world in the range deprecates.
+A range open at the top is trusted as inference trusted it for the types the IR holds:
+were such a binding deprecated in a later world, the promoted IR would not know.
 """
 function promote_loops!(ir::IR)
     loops = Op[]
@@ -160,16 +166,85 @@ function movable(ir::IR, op::Op)
     return isbitstype(fieldtype(T, name))
 end
 
-# Whether `op` of the next arm may also run on the last iteration: a total call whose
-# results claim nothing beyond their types, since what inference knew inside the arm (a
-# constant, say) need not hold there.
-next_arm_op(ir::IR, op::Op) =
-    total_call(ir, op) && all(v -> lattice(ir, v) isa Type, results(ir, op))
+# Whether operand `o` is evaluated where it is used: a binding, which may be undefined,
+# warn or change, or a literal the layer runs or reads in place (an expression, a binding
+# partition). Promotion makes no such evaluation run where it did not, nor changes how
+# often it runs. (Task P3 is to let a binding that is proved defined, silent and constant
+# count as data.)
+evaluated(ir::IR, @nospecialize(o)) =
+    o isa GlobalRef || o isa Literal && in_place(ir.ext, o.value) !== nothing
 
-# Whether `op` can move to just before `lp`: it may run where it did not, and its value
-# operands are defined outside `lp` (no transitive hoisting).
+# Whether evaluating call `op`'s operands reads nothing that may be undefined, warn or
+# change: no argument is evaluated in place, and its callee is a spelling that reads the
+# function it names silently wherever the call runs (`silent_callee`).
+reads_nothing(ir::IR, op::Op) =
+    silent_callee(ir, op) && !any(o -> evaluated(ir, o), operands(ir, op, :args))
+
+# Whether the callee of call `op` is read silently and is the same function wherever the
+# call runs: the function itself as a literal; its own name in `Core` or
+# `Core.Intrinsics`, constants from Julia's first world that are never rebound; its own
+# name in `Base`, the spelling Julia's inlining gives builtins and intrinsics, unless that
+# binding is deprecated in a world of the IR's `valid_worlds` (in the current world
+# without them); or, where Julia names a callee by the binding partition it resolved
+# (1.14), a partition of a constant, not backdated, that carries no deprecation. Anything
+# else, an alias in another module for one, could warn or throw when read even though it
+# names the same function. A range of worlds open at the top is trusted as inference
+# trusted it. (Task P3 is to give the Julia layer one predicate for bindings that are
+# data, and to settle what an open range permits.)
+function silent_callee(ir::IR, op::Op)
+    c = callee(ir, op)
+    c === nothing && return false
+    f = something(c)
+    x = operand(ir, op, :callee)
+    if x isa GlobalRef
+        x.name === nameof(f) || return false
+        (x.mod === Core || x.mod === Core.Intrinsics) && return true
+        return x.mod === Base && never_deprecated(x, julia_info(ir).valid_worlds)
+    end
+    x isa Literal || return false
+    x.value === f && return true
+    return silent_partition(x.value, f)
+end
+
+@static if isdefined(Base, :partition_restriction)
+    const DEPRECATION_FLAGS = |(UInt8(0), (getfield(Base, n) for n in (:PARTITION_FLAG_DEPRECATED,
+        :PARTITION_FLAG_DEPWARN, :PARTITION_FLAG_IMPLICITLY_DEPRECATED) if isdefined(Base, n))...)
+    function silent_partition(@nospecialize(x), @nospecialize(f))
+        x isa Core.BindingPartition || return false
+        k = Base.binding_kind(x)
+        return Base.is_defined_const_binding(k) && k != Base.PARTITION_KIND_BACKDATED_CONST &&
+               x.kind & DEPRECATION_FLAGS == 0 && Base.partition_restriction(x) === f
+    end
+    # Whether binding `g` carries no deprecation in any world of `worlds`.
+    function never_deprecated(g::GlobalRef, worlds)
+        worlds === nothing && return !Base.isdeprecated(g.mod, g.name)
+        b = convert(Core.Binding, g)
+        w = worlds.min_world
+        while true
+            p = CC.lookup_binding_partition(w, b)
+            p.kind & DEPRECATION_FLAGS == 0 || return false
+            p.max_world >= worlds.max_world && return true
+            w = p.max_world + 1
+        end
+    end
+else
+    silent_partition(@nospecialize(x), @nospecialize(f)) = false
+    # (Julia 1.11 records no worlds: deprecation as it is now)
+    never_deprecated(g::GlobalRef, worlds) = !Base.isdeprecated(g.mod, g.name)
+end
+
+# Whether `op` of the next arm may also run on the last iteration: a total call that
+# evaluates no argument in place and whose results claim nothing beyond their types,
+# since what inference knew inside the arm (a constant, say) need not hold there.
+next_arm_op(ir::IR, op::Op) =
+    total_call(ir, op) && reads_nothing(ir, op) &&
+    all(v -> lattice(ir, v) isa Type, results(ir, op))
+
+# Whether `op` can move to just before `lp`: it may run where it did not, evaluates no
+# argument in place, and its value operands are defined outside `lp` (no transitive
+# hoisting).
 hoistable(ir::IR, op::Op, lp::Op) =
-    movable(ir, op) &&
+    movable(ir, op) && reads_nothing(ir, op) &&
     !any(o -> any(r -> inside(ir, o, r), regions(ir, lp)), operands(ir, op))
 
 # A field read `getfield(object, field)` with a constant field: `(object, field)`.
@@ -697,6 +772,10 @@ function for_from_loop!(ir::IR, lp::Op)
     # (new names: a closure below captures `cont`, which must be assigned once)
     cont = [on(next, o) for o in cont_args]
     brk = [on(done, o) for o in brk_args]
+    # the rewrite drops the done arm's transfer, runs the next arm's on the last iteration
+    # too and moves the loop's own: none of them may evaluate an operand in place
+    ev(os) = any(o -> evaluated(ir, o), os)
+    (ev(done) || ev(next) || ev(cont_args) || ev(brk_args)) && return false
 
     # which operand of the equality is the induction variable: a body argument whose
     # continuation is `add_int(iv, step)` defined in the body or the next arm
@@ -717,6 +796,12 @@ function for_from_loop!(ir::IR, lp::Op)
     iv = args[k]
     lower = init[k]
     step = operands(ir, inc, :args)[2]
+    # the loop read them at every iteration, the `scf.for` reads them once, and `lower`
+    # twice once expanded; the exit test, its `not_int`s and (unless the next arm holds it)
+    # the increment go
+    (evaluated(ir, upper) || evaluated(ir, step) || evaluated(ir, lower)) && return false
+    reads_nothing(ir, c) && reads_nothing(ir, inc) && all(op -> reads_nothing(ir, op), chain) ||
+        return false
     legal = iterate_legal(ir, lp, type(ir, iv), lower, upper, step)
     legal === nothing && return false
     T, st, guard = legal
@@ -742,12 +827,13 @@ function for_from_loop!(ir::IR, lp::Op)
         defining_op(ir, o) == gg || return o
         return operands(ir, terminator(ir, regions(ir, gg)[entered]))[respos(ir, o)]
     end
-    # shadows of the induction variable: carried as its increment from the same start
+    # shadows of the induction variable: carried as its increment from the same start (not
+    # one entered with a read, which would go with the shadow: it stays a carry)
     shadows = Int[]
     for j in eachindex(args)
         j == k && continue
-        cont[j] == cont[k] && same_value(ir, initial(init[j]), initial(lower)) &&
-            push!(shadows, j)
+        !evaluated(ir, init[j]) && cont[j] == cont[k] &&
+            same_value(ir, initial(init[j]), initial(lower)) && push!(shadows, j)
     end
     carried = [j for j in eachindex(args) if j != k && !(j in shadows)]
     ivs = Set(args[pushfirst!(copy(shadows), k)])
@@ -830,6 +916,8 @@ function while_from_loop!(ir::IR, lp::Op)
     reads_any(ir, stay, header) && return nothing
     brk = edge_args(ir, terminator(ir, leave))
     any(Base.Fix2(isa, Absent), brk) && return nothing
+    # what the loop breaks with becomes the condition's payload, passed on both ways
+    any(o -> evaluated(ir, o), brk) && return nothing
     # the payload: the arguments, then what the loop completes with if it is not one of
     # them already; every result gets a position of its own
     lres = collect(results(ir, lp))
@@ -949,6 +1037,10 @@ function for_from_while!(ir::IR, wh::Op)
         ir.op_parent[inc.id] == after_r || return false
     step = operands(ir, inc, :args)[2]
     lower = init[k]
+    # the loop read them at every iteration, the `scf.for` reads them once; `lower` may
+    # become an operand twice; the test and the increment go
+    (evaluated(ir, upper) || evaluated(ir, step) || evaluated(ir, lower)) && return false
+    reads_nothing(ir, cmp) && reads_nothing(ir, inc) || return false
     st = while_legal(ir, type(ir, A[k]), f, le, lower, upper, step)
     st === nothing && return false
     T = type(ir, A[k])
@@ -956,6 +1048,7 @@ function for_from_while!(ir::IR, wh::Op)
     # the rest removable
     hoist = Set{Op}()
     function invariant(o)
+        evaluated(ir, o) && return false
         inside(ir, o, before_r) || return true
         op = defining_op(ir, o)
         op !== nothing && ir.op_parent[op.id] == before_r && op != cmp &&
