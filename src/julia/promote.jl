@@ -793,7 +793,7 @@ function for_from_loop!(ir::IR, lp::Op)
     # the loop is where the exit test was, its yield where the increment was: expansion
     # puts what it makes of them there
     fo = add!(b, K_SCF_FOR, lower, upper, Literal(st), init[carried]...; types, regions = 1,
-              region_args = (Any[T; types],), attributes = (; inclusive = true),
+              region_args = (Any[T, types...],), attributes = (; inclusive = true),
               loc = ir.op_loc[c.id])
     fbody = only(regions(ir, fo))
     swap_bindings!(ir, entry(body), [k; carried], entry(fbody), 1:length(carried)+1)
@@ -1050,7 +1050,7 @@ function for_from_while!(ir::IR, wh::Op)
     types = Any[type(ir, A[i]) for i in carried]
     ivc && push!(types, T)
     fo = add!(b, K_SCF_FOR, lower, upper, Literal(st), init[carried]..., (ivc ? (lower,) : ())...;
-              types, regions = 1, region_args = (Any[T; types],), attributes = (; inclusive = le),
+              types, regions = 1, region_args = (Any[T, types...],), attributes = (; inclusive = le),
               loc = ir.op_loc[cmp.id])
     for (s, r) in adopted
         swap_bindings!(ir, completion(wh), (def(ir, r).k,), completion(fo), (s,))
