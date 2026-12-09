@@ -604,8 +604,7 @@ end
                                     RegionIR.parent(r, u) == RegionIR.entry_region(target(r, edges(r, op)[1])),
                                ups), all_ops(r)))
     skip = edges(r, br)[2]
-    RegionIR.replace_terminator!(r, RegionIR.parent(r, br), K_BR;
-                                 edges = ((target(r, skip), [o for o in arguments(r, skip)]),))
+    RegionIR.replace!(r, br, K_BR; edges = ((target(r, skip), [o for o in arguments(r, skip)]),))
     verify(r; profile = :cfg)
     back = CC.IRCode(r)
     CC.verify_ir(back)

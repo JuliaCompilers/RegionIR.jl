@@ -283,8 +283,8 @@ end
     # replacing the after region's yield by a return
     ir, wh = while_ir()
     after = regions(ir, wh)[2]
-    ret(ir, r) = RegionIR.replace_terminator!(ir, r, K_RETURN, Literal(1);
-                                              edges = ((RegionIR.function_exit, ()),))
+    ret(ir, r) = RegionIR.replace!(ir, terminator(ir, r), K_RETURN, Literal(1);
+                                   edges = ((RegionIR.function_exit, ()),))
     @test any(contains("leaves it"), problems_after(() -> ret(ir, after), ir))
     # and a yield of an `if` in a counted loop's body
     ir = IR([Any, Bool])

@@ -13,7 +13,7 @@ public IR, Op, Value, Region, Use, Edge, Target, Kind, Literal, Absent, Token, O
        Position, before, after, at_start, at_end, Builder, add!, build!, value!, result,
        region_builders, return!, if!, loop!, yield!, break!, continue!, unreachable!, verify,
        uses, users, nuses, token_uses,
-       setoperand!, replace_uses!, replace!, replace_terminator!, erase!, move!, move_body!,
+       setoperand!, replace_uses!, replace!, erase!, move!, move_body!,
        redirect!, add_input!, settype!, setattributes!, batch!, DEBUG,
        setlayer!, layer_problems, effects, removable, speculatable, interferes,
        dce!, cse!, licm!, rewrite!, RewriteRule, @rewrite, @rewriter,

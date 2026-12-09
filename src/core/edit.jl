@@ -324,7 +324,7 @@ end
 Remove `op` and everything nested in it. Refused while a result of `op` (or a value
 inside it) is still used elsewhere, or a token names it, whether or not the use index
 was built before (the first `erase!` builds it). A terminator is replaced, not erased:
-see [`replace_terminator!`](@ref).
+`replace!(ir, terminator(ir, r), kind, operands...; edges)`.
 """
 function erase!(ir::IR, op::Op)
     checkop(ir, op)
@@ -890,20 +890,6 @@ end
 
 isexplicit_terminator(ir::IR, op::Op) =
     kindinfo(ir.op_kind[op.id]).terminator == EXPLICIT
-
-"""
-    replace_terminator!(ir, r, kind, operands...; edges=(), kwargs...) -> Op
-
-Replace the terminator of region `r`; see [`replace!`](@ref).
-"""
-function replace_terminator!(ir::IR, r::Region, k::Kind, @nospecialize(operands...);
-                             kwargs...)
-    isalive(ir, r) || edit_error("region $r does not exist or was erased")
-    t = terminator(ir, r)
-    t === nothing && edit_error("region $r has no terminator")
-    return replace!(ir, t, k, operands...; kwargs...)
-end
-
 
 ## control
 
