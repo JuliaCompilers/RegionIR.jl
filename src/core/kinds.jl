@@ -214,8 +214,11 @@ the queries and passes derived from it, and is the only way a kind describes tha
 a `NamedTuple` `(; removable, speculatable, repeatable, memory)`, or a function
 `(ir, op) -> NamedTuple` for a kind whose operations differ. A constant answers for the
 operation's action on its operands; a function answers for its whole evaluation, operands
-included (see [`effects`](@ref) for what reading a binding operand adds). `removable`: it
-may be erased when nothing uses its results (it has no effect, does not throw, terminates).
+included (see [`effects`](@ref) for what reading a binding operand adds). `removable`: an
+unused evaluation may be discarded where it stands, under the dialect's semantics (for
+most kinds: it has no effect, does not throw and terminates; a Julia statement's is what
+Julia's own optimizer would erase, see [`removable`](@ref)). It says nothing about
+running the operation elsewhere or again.
 `speculatable`: it may also run where it did not, and then gives the same result as
 where it did. `repeatable`: run again with the same operands and the same memory, it
 gives the same result and has no effect (it may throw). `memory`: `:none` (it neither

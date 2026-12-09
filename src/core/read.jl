@@ -415,8 +415,15 @@ end
 """
     removable(ir, op) -> Bool
 
-Whether `op` may be erased when nothing uses its results: running it, operands included,
-has no effect, does not throw and terminates ([`effects`](@ref)). An operation that owns
+Whether `op` may be erased when nothing uses its results: permission to discard an unused
+evaluation, operands included, where it stands, under the dialect's semantics
+([`effects`](@ref)). For most kinds that means it has no effect, does not throw and
+terminates. For a Julia statement it means what Julia's own optimizer would erase:
+inference found it effect-free and nothrow (and, from Julia 1.12, terminating) and it
+does not end in `Union{}`. Inference on Julia 1.11 records no termination and its
+optimizer erases without it, so there an unused statement that might not terminate is
+removable too. Removability licenses deletion only: it says nothing about hoisting,
+speculating or repeating the operation. An operation that owns
 regions is removable only if everything nested in it is, terminators included (their
 effects speak of what they do besides the transfer, such as evaluating a binding they pass
 on), and nothing inside leaves it other than to complete it or an operation inside it (no

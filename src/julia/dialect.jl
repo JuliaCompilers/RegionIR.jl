@@ -29,11 +29,14 @@ const HEAD_OF = Dict{Kind, Symbol}()
 
 const REMOVABLE = UInt32(CC.IR_FLAGS_REMOVABLE)
 
-# A statement may be erased when nothing uses it if inference found it has no effect,
-# cannot throw and terminates (`IR_FLAGS_REMOVABLE`, and `terminates` for 1.11, whose
-# flags never say so).
-julia_removable(ir::IR, op::Op) =
-    ir.op_flags[op.id] & REMOVABLE == REMOVABLE && terminates(ir, op)
+# A statement may be erased when nothing uses it where Julia's own optimizer would erase
+# it: inference's flags say it has no effect, cannot throw and, from 1.12, terminates
+# (`IR_FLAGS_REMOVABLE`; inference on 1.11 records no termination, and its optimizer
+# erases without it), and it does not end in `Union{}` (it would never return).
+function julia_removable(ir::IR, op::Op)
+    ir.op_flags[op.id] & REMOVABLE == REMOVABLE || return false
+    return !any(v -> type(ir, v) === Union{}, results(ir, op))
+end
 
 # What a Julia statement does: removable from inference's flags, which saw the whole
 # statement where it was, operands included; nothing else claimed. (`effects` adds what

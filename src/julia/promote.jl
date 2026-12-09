@@ -122,20 +122,6 @@ substitute!(ir::IR, subst::Dict{Value, Any}, r) =
 # The counted-loop types: fixed-width integers (PLAN §3 of the branch).
 iv_type(@nospecialize(T)) = counted_type(T) ? T : nothing
 
-function terminates(ir::IR, op::Op)
-    ir.op_flags[op.id] & CC.IR_FLAG_TERMINATES != 0 && return true
-    # Julia 1.11 never sets the flag; trust builtins with bounded execution only
-    # (`llvmcall` and `atomic_pointermodify` can run user code)
-    VERSION >= v"1.12-" && return false
-    ir.op_kind[op.id] == K_JL_CALL || return false
-    c = callee(ir, op)
-    c === nothing && return false
-    f = something(c)
-    return f === Core.getfield || f === Core.tuple || f === Core.:(===) ||
-           f isa Core.IntrinsicFunction && f !== Core.Intrinsics.llvmcall &&
-           f !== Core.Intrinsics.atomic_pointermodify
-end
-
 isflat(ir::IR, op::Op) = !ownsregions(ir.op_kind[op.id]) && !isterminator(ir.op_kind[op.id])
 
 # Whether `op` cannot throw or have an effect wherever it runs: `===`, or an intrinsic

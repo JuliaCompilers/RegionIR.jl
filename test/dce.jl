@@ -324,4 +324,25 @@ end
     end
 end
 
+
+dce_checked(x) = (x > 0 || throw(ArgumentError("not positive")); x)
+
+@testset "a statement Julia's optimizer may erase" begin
+    # Inference flags the exception's construction effect-free and nothrow. Julia 1.11
+    # records no termination and erases such a statement without it, as later versions
+    # do with it: it is removable on every version.
+    ir, _ = only(RegionIR.code_structured(dce_checked, (Int,); profile = :single_exit))
+    # (a call or an invoke up to 1.14, a `new` on nightly: found by what it gives)
+    ctor = only(op for op in dce_ops(ir)
+                if length(results(ir, op)) == 1 && RegionIR.type(ir, RegionIR.result(ir, op)) === ArgumentError)
+    @test removable(ir, ctor)
+    # ... but not a call that never returns, whatever its flags (Julia's optimizer keeps
+    # those too)
+    thr = only(op for op in dce_ops(ir)
+               if length(results(ir, op)) == 1 && RegionIR.type(ir, RegionIR.result(ir, op)) === Union{})
+    RegionIR.replace!(ir, thr, RegionIR.K_JL_CALL, operands(ir, thr)...; types = (Union{},),
+                      flags = UInt32(Core.Compiler.IR_FLAGS_REMOVABLE))
+    @test !removable(ir, thr)
+end
+
 end
