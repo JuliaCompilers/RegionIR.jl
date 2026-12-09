@@ -643,9 +643,9 @@ function assemble(ex::Exporter)
     cfg = CC.CFG(bbs, Int[first(r) for r in ex.ranges[2:end]])
     info_ = Vector{CC.CallInfo}(undef, n)
     for i in 1:n
-        info_[i] = ex.info_[i]
+        info_[i] = ex.info_[i]::CC.CallInfo
     end
-    sptypes = CC.VarState[s for s in info.sptypes]
+    sptypes = CC.VarState[s::CC.VarState for s in info.sptypes]
     @static if VERSION >= v"1.12-"
         line = Vector{Int32}(undef, 3n)
         for (i, l) in enumerate(ex.loc)

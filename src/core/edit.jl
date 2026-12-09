@@ -570,7 +570,7 @@ function add_input!(ir::IR, t::Target, @nospecialize(T); value)
     st = Dict{Op, Staged}()
     for inc in strict_incoming(ir, t)
         src = inc.source
-        x = encode!(ir, value(src))
+        x = encode!(ir, value(src))::Operand
         istoken(x) && edit_error("a slot cannot be fed a token")
         check_alive(ir, (x,))
         if src isa Op
@@ -581,7 +581,7 @@ function add_input!(ir::IR, t::Target, @nospecialize(T); value)
             # over it would be an `Array` of unknown dimension)
             own = Operand[]
             for y in grow(ir, src, t, unpack(ir, x))
-                push!(own, encode!(ir, y))
+                push!(own, encode!(ir, y)::Operand)
             end
             check_alive(ir, own)
             s = staged!(st, ir, src)
@@ -937,13 +937,15 @@ function redirect!(ir::IR, e::Edge, t::Target, args)
     1 <= e.k <= ir.op_nedges[op.id] ||
         edit_error("$op has $(ir.op_nedges[op.id]) edges, not $(e.k)")
     check_row(ir, ir.op_kind[op.id], ir.op_parent[op.id], t, length(args))
-    newargs = Operand[encode!(ir, x) for x in args]
+    newargs = Operand[encode!(ir, x)::Operand for x in args]
     any(istoken, newargs) && edit_error("an edge argument cannot be a token")
     check_alive(ir, newargs)
     old = all_words(ir, op)
     slots = edge_slots(ir, e)
     words = sizehint!(Operand[], length(old) - length(slots) + length(newargs))
-    append!(words, view(old, 1:first(slots)-1), newargs, view(old, last(slots)+1:length(old)))
+    append!(words, view(old, 1:first(slots)-1))
+    append!(words, newargs)
+    append!(words, view(old, last(slots)+1:length(old)))
     lens = edge_lens(ir, op)
     lens[e.k] = length(newargs)
     set_words!(ir, op, words, lens)

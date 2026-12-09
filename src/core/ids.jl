@@ -197,7 +197,7 @@ function Base.setindex!(m::IdMap{H, T}, x, h::H) where {H, T}
             m.set[i] = false
         end
     end
-    m.data[h.id] = convert(T, x)
+    m.data[h.id] = T === Any ? x : convert(T, x)
     m.set[h.id] = true
     return m
 end

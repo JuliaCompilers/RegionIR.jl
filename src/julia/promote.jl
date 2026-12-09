@@ -130,7 +130,7 @@ end
 # The lifts' aliasing check and substitution, which take operand words.
 fits(ir::IR, r::Value, @nospecialize(x)) = aliasable(ir.ext, ir, r, encode!(ir, x))
 substitute!(ir::IR, subst::Dict{Value, Any}, r) =
-    substitute_values!(ir, Dict{Value, Operand}(v => encode!(ir, x) for (v, x) in subst), r)
+    substitute_values!(ir, Dict{Value, Operand}(v => encode!(ir, x)::Operand for (v, x) in subst), r)
 
 # The counted-loop types: fixed-width integers (PLAN §3 of the branch).
 iv_type(@nospecialize(T)) = counted_type(T) ? T : nothing
@@ -324,7 +324,7 @@ function loop_tail(ir::IR, lp::Op)
     target(ir, only(edges(ir, terminator(ir, leave)))) == completion(lp) || return nothing
     first_op(ir, leave) == terminator(ir, leave) || return nothing
     # nothing else leaves the body: no other transfer to the loop, out of it, or `return`
-    issetequal(leaves(ir, lp), (terminator(ir, stay), terminator(ir, leave))) || return nothing
+    issetequal(leaves(ir, lp), (terminator(ir, stay)::Op, terminator(ir, leave)::Op)) || return nothing
     return (; disp, stay, leave, stay_first = k == 1)
 end
 
@@ -373,10 +373,10 @@ struct RangeProof
     first::Any
     upper::Any
     step::Any
-    resolved::IdDict{Vector{Fact}, Dict{Any, Any}}
+    resolved::IdDict{Vector{Fact}, IdDict{Any, Any}}
 end
 RangeProof(ir, T, first, upper, step) =
-    RangeProof(ir, T, first, upper, step, IdDict{Vector{Fact}, Dict{Any, Any}}())
+    RangeProof(ir, T, first, upper, step, IdDict{Vector{Fact}, IdDict{Any, Any}}())
 
 less_than(T) = T <: Signed ? Core.Intrinsics.slt_int : Core.Intrinsics.ult_int
 less_equal(T) = T <: Signed ? Core.Intrinsics.sle_int : Core.Intrinsics.ule_int
@@ -451,7 +451,7 @@ end
 # What `o` is under `facts`: a result of an `if` whose condition they decide is what the
 # taken arm yields.
 function resolve(P::RangeProof, facts::Vector{Fact}, @nospecialize(o))
-    known = get!(Dict{Any, Any}, P.resolved, facts)
+    known = get!(IdDict{Any, Any}, P.resolved, facts)
     return get!(known, o) do
         op = defining_op(P.ir, o)
         ys = if_yields(P.ir, op)
@@ -464,8 +464,13 @@ function resolve(P::RangeProof, facts::Vector{Fact}, @nospecialize(o))
 end
 
 # `facts` and the conjunction `conj`, whose operands are resolved under `facts`.
-assume(P::RangeProof, facts::Vector{Fact}, conj) =
-    Fact[facts; [Atom(a.f, resolve(P, facts, a.a), resolve(P, facts, a.b)) => v for (a, v) in conj]]
+function assume(P::RangeProof, facts::Vector{Fact}, conj)
+    out = copy(facts)
+    for (a, v) in conj
+        push!(out, Atom(a.f, resolve(P, facts, a.a), resolve(P, facts, a.b)) => v::Bool)
+    end
+    return out
+end
 
 # Whether condition `c` is known under `facts`.
 function truth(P::RangeProof, facts::Vector{Fact}, @nospecialize(c))
@@ -748,7 +753,7 @@ function for_from_loop!(ir::IR, lp::Op)
     # the `not_int`s by nothing but each other and the dispatch
     skip = push!(Set{Op}(chain), disp)
     gres = Set(results(ir, g))
-    reads_any(ir, body, gres, union(skip, (terminator(ir, stay), terminator(ir, leave)))) &&
+    reads_any(ir, body, gres, union(skip, (terminator(ir, stay)::Op, terminator(ir, leave)::Op))) &&
         return false
     reads_any(ir, body, Set(v for op in chain for v in results(ir, op)), skip) && return false
     # what each transfer carries on its own path
@@ -1085,14 +1090,14 @@ function for_from_while!(ir::IR, wh::Op)
     ivc = any(j -> used[j] && role[j] == k, eachindex(P))
     # the results of the for: one per carried argument, then the induction variable's
     # final value if it is read
-    slot(i) = i == k ? length(carried) + 1 : findfirst(==(i), carried)
+    slot(i) = i == k ? length(carried) + 1 : findfirst(==(i), carried)::Int
     subst = Dict{Value, Any}()
     adopted = Dict{Int, Value}()
     for j in eachindex(P)
         used[j] || continue
         r = wres[j]
         if role[j] isa Int
-            s = slot(role[j])
+            s = slot(role[j]::Int)
             if haskey(adopted, s)
                 fits(ir, r, adopted[s]) || return false
                 subst[r] = adopted[s]
@@ -1109,7 +1114,7 @@ function for_from_while!(ir::IR, wh::Op)
     bargs = Dict{Int, Value}()          # argument `i` => the after argument it is
     for (j, b) in enumerate(B)
         if role[j] isa Int
-            i = role[j]
+            i = role[j]::Int
             if haskey(bargs, i)
                 fits(ir, b, bargs[i]) || return false
                 bsubst[b] = bargs[i]

@@ -295,7 +295,7 @@ Base.@nospecializeinfer function encode_op(
     words = Operand[]
     for (i, x) in enumerate(operands)
         o = try
-            encode!(ir, x)
+            encode!(ir, x)::Operand
         catch err
             err isa ArgumentError || rethrow()
             throw(ArgumentError(lazy"$k, operand $i$(at_loc(loc)): $(err.msg)"))
@@ -309,7 +309,7 @@ Base.@nospecializeinfer function encode_op(
         push!(edge_rows, (t, Int32(length(words)), Int32(length(args))))
         for x in args
             o = try
-                encode!(ir, x)
+                encode!(ir, x)::Operand
             catch err
                 err isa ArgumentError || rethrow()
                 throw(ArgumentError(lazy"$k, edge argument$(at_loc(loc)): $(err.msg)"))

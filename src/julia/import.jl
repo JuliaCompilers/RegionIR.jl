@@ -314,7 +314,7 @@ function import_block!(st::Importer, blk::Int, r::Region, rs, region_of, phis, l
     end
 
     # the terminator; the next block is reachable whenever control can fall into it
-    function target_args(t)
+    function target_args(t::Int)
         haskey(region_of, t) ||
             import_error(st, "branches to block $t, which is not a reachable block of the CFG")
         return rs[region_of[t]], edge_args(st, t, blk)

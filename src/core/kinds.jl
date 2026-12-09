@@ -286,7 +286,7 @@ function register_kind!(dialect::Symbol, name::Symbol;
     end
     regions != 0 && owner === nothing &&
         error("$dialect.$name: a kind that owns regions must describe them with a `RegionOwner`")
-    attrs = Pair{Symbol, Type}[Symbol(a) => T for (a, T) in attributes]
+    attrs = Pair{Symbol, Type}[Pair{Symbol, Type}(Symbol(a), T) for (a, T) in attributes]
 
     occursin('.', String(dialect)) && error("a dialect name cannot contain `.`: $dialect")
     k = Kind(kind_id(dialect, name))
