@@ -11,7 +11,7 @@ public IR, Op, Value, Region, Use, Edge, Target, Kind, Literal, Absent, Token, O
        edges, target, signature, incoming, transfers, Transfer, source_op, left_trys,
        register_kind!, OperandRole, RegionOwner, @k_str, isterminator, ownsregions,
        Position, before, after, at_start, at_end, Builder, add!, build!, value!, result,
-       region_builders, return!, verify,
+       region_builders, return!, if!, loop!, yield!, break!, continue!, unreachable!, verify,
        uses, users, nuses, token_uses,
        setoperand!, replace_uses!, replace!, replace_terminator!, erase!, move!, move_body!,
        redirect!, add_input!, settype!, setattributes!, batch!, DEBUG,
