@@ -446,8 +446,11 @@ function scan_payload(@nospecialize(x))
             push!(w.seen, y)
             changeable = true
         end
-        found = y isa Union{Array, Core.GenericMemory} ? visit_elements!(w, y) :
-                y isa Core.SimpleVector ? visit_elements!(w, y) : visit_fields!(w, y)
+        # the element loop is compiled for `Any`: inferred for an abstract `Array`, its
+        # bounds checks are invalidated by a package that adds an integer operator
+        # (CEnum's `|`, loaded with MLIR.jl), and with them `insert!` and every lift
+        found = y isa Union{Array, Core.GenericMemory, Core.SimpleVector} ?
+                visit_elements!(w, Base.inferencebarrier(y)) : visit_fields!(w, y)
         found && return true, changeable
     end
     return false, changeable
@@ -471,8 +474,8 @@ function visit!(w::PayloadWalk, @nospecialize(y))
     return false
 end
 
-function visit_elements!(w::PayloadWalk, a)
-    for i in eachindex(a)
+function visit_elements!(w::PayloadWalk, @nospecialize(a))
+    for i in 1:(length(a)::Int)
         isassigned(a, i) && visit!(w, a[i]) && return true
     end
     return false
