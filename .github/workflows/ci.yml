@@ -50,3 +50,22 @@ jobs:
           using Pkg
           # Instrument the package, not the test functions whose IR we inspect.
           Pkg.test(; coverage="@" * joinpath(pwd(), "src"))
+  invalidations:
+    # Which of RegionIR's compiled code loading other packages invalidates
+    # (bench/invalidations): fails if any method instance is lost, and if the positive
+    # control, in a process of its own, loses none. Julia and the packages are pinned
+    # (bench/invalidations/Manifest-v1.13.toml): changing either is a rebaselining.
+    name: Invalidation budget - Julia 1.13.4 - ubuntu-latest
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: julia-actions/setup-julia@v2
+        with:
+          version: '1.13.4'
+      - uses: julia-actions/cache@v3
+      - name: Instantiate the pinned environment
+        run: julia --project=bench/invalidations -e 'using Pkg; Pkg.instantiate()'
+      - name: Budget
+        run: julia --project=bench/invalidations bench/invalidations/invalidations.jl --max 0
+      - name: Control
+        run: julia --project=bench/invalidations bench/invalidations/invalidations.jl --min 1 CONTROL

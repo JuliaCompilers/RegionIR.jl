@@ -7,7 +7,13 @@
 # StaticArrays loaded). This counts RegionIR's method instances lost, package by package,
 # so that a new root shows up here first.
 #
-#     julia +1.13 --project=bench/invalidations bench/invalidations/invalidations.jl [PKG...]
+#     julia +1.13 --project=bench/invalidations bench/invalidations/invalidations.jl [--max N] [--min N] [PKG...]
+#
+# With `--max N` it exits with status 1 if more than N instances were lost in all, with
+# `--min N` if fewer than N were: CI runs it with `--max 0` (the budget) and, in a process
+# of its own, with `--min 1 CONTROL` (the check that it detects anything). The packages
+# and Julia are pinned there (`Manifest-v1.13.toml`, Julia 1.13.4): another version of a
+# package may add or remove a root, so a change of either is a deliberate rebaselining.
 #
 # RegionIR is loaded and exercised first (the lifts under both profiles, promotion, the
 # passes, the verifier, export), so that code compiled at run time is exposed as well as
@@ -124,6 +130,34 @@ function main(pkgs)
         end
     end
     println("total lost: ", total)
+    return total
 end
 
-main(isempty(ARGS) ? DEFAULT : Symbol.(ARGS))
+function parse_args(args)
+    max = min = nothing
+    pkgs = Symbol[]
+    i = 1
+    while i <= length(args)
+        a = args[i]
+        if a == "--max" || a == "--min"
+            n = parse(Int, args[i + 1])
+            a == "--max" ? (max = n) : (min = n)
+            i += 2
+        else
+            push!(pkgs, Symbol(a))
+            i += 1
+        end
+    end
+    return (isempty(pkgs) ? DEFAULT : pkgs), max, min
+end
+
+let (pkgs, max, min) = parse_args(ARGS)
+    total = main(pkgs)
+    if max !== nothing && total > max
+        println("FAIL: lost $total method instances of RegionIR, the budget is $max")
+        exit(1)
+    elseif min !== nothing && total < min
+        println("FAIL: lost $total method instances of RegionIR, expected at least $min")
+        exit(1)
+    end
+end
