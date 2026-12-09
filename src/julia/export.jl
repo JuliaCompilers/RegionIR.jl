@@ -31,6 +31,16 @@ location) is exported as part of that branch, as it was imported; one left on it
 when DCE removes the branch, becomes a branch of its own on the same value, whose two
 edges reach the code after it, so that it throws the `TypeError` a branch throws and
 evaluates its operand once; its result is a phi of `false` and `true` there.
+
+Julia's IR verifier takes a binding (a `GlobalRef`) where it checks an operand as a value
+only by the rule of the running version (its `check_op`): from Julia 1.14, a constant
+since world 1 of `Core` or `Core.Intrinsics`, or a constant of a top module such as
+`Base`; on 1.12 and 1.13, one of `Core` or `Base`, or a constant over the IR's worlds; on
+1.11, a constant. [`verify`](@ref) reports any other, naming the operation and the
+operand, and export does not repair it. An editor names a known object with
+`Literal(x)`, or reads the binding with a `julia.value` of it where the read should run
+and uses its value. (Julia's verifier refuses most unevaluated expressions there too;
+`verify` does not check expressions.)
 """
 function CC.IRCode(ir::IR)
     info = julia_semantics(ir)

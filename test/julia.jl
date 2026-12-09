@@ -867,3 +867,83 @@ end
 end
 
 end
+
+# Bindings an editor may put in a value position, for the differential test below: a
+# constant, one holding a mutable object, a constant imported with `using`, a global that
+# is not constant and a name that is not defined.
+module JLB
+const K = 3
+const KV = [1]
+global G = 4
+module Inner
+export IK
+const IK = 5
+end
+using .Inner
+end
+
+jl_positions(x::Int, c::Bool) = (c ? x : x + 1) * 2
+
+# `verify` reports a binding in a value position that Julia's own IR verifier refuses
+# after export, by Julia's rule of the running version, and nothing else: the two agree
+# on every binding in every position.
+@testset "bindings in value positions, against Julia's verifier" begin
+    bindings = [GlobalRef(JLB, :K), GlobalRef(JLB, :KV), GlobalRef(JLB, :IK),
+                GlobalRef(JLB, :G), GlobalRef(JLB, :undefined_name), GlobalRef(Base, :pi),
+                GlobalRef(Base, :identity), GlobalRef(Core, :Int),
+                GlobalRef(Core.Intrinsics, :add_int), GlobalRef(Base, :add_int)]
+    first_call(ir) = first(ops_of(ir, K_JL_CALL))
+    function ins!(ir, k, os...; attributes = (;), type = Any)
+        RegionIR.insert!(ir, RegionIR.after(first_call(ir)), k, os...; types = (type,), attributes)
+    end
+    positions = [
+        "callee" => (ir, g) -> ins!(ir, K_JL_CALL, g, Literal(1)),
+        "argument" => (ir, g) -> ins!(ir, K_JL_CALL, Literal(identity), g),
+        "new" => (ir, g) -> ins!(ir, RegionIR.Kind(:julia, :new), Literal(Some{Any}), g),
+        "pi" => (ir, g) -> ins!(ir, RegionIR.K_JL_PI, g; attributes = (; type = Any)),
+        "value" => (ir, g) -> ins!(ir, RegionIR.K_JL_VALUE, g),
+        "isdefined" => (ir, g) -> ins!(ir, RegionIR.K_JL_ISDEFINED, g),
+        "throw_undef_if_not" => (ir, g) -> ins!(ir, RegionIR.K_JL_THROW_UNDEF_IF_NOT, g, Literal(true)),
+        "assigned" => (ir, g) -> ins!(ir, RegionIR.K_JL_ASSIGN, GlobalRef(JLB, :G), g),
+        "assigned to" => (ir, g) -> ins!(ir, RegionIR.K_JL_ASSIGN, g, Literal(1)),
+        "cglobal's argument" => (ir, g) -> ins!(ir, K_JL_CALL, GlobalRef(Base, :cglobal), g),
+        "checked" => (ir, g) -> ins!(ir, RegionIR.K_JL_CHECK_BOOL, g; type = Bool),
+        "returned" => (ir, g) -> RegionIR.setoperand!(ir, RegionIR.Use(RegionIR.terminator(ir, ROOT), 1), g),
+        "yielded" => (ir, g) -> RegionIR.setoperand!(ir,
+            RegionIR.Use(RegionIR.terminator(ir, first(regions(ir, only(ops_of(ir, RegionIR.K_IF))))), 1), g),
+    ]
+    agree = refused = 0
+    # (IR that does not verify itself after each edit, which would refuse the edits this
+    # is about)
+    edited(edit!, x) = unchecked() do
+        ir = only(code_structured(jl_positions, Tuple{Int, Bool}; profile = :exits)).first
+        edit!(ir, x)
+        ir
+    end
+    refuses(ir) = try CC.verify_ir(CC.IRCode(ir), false); false catch; true end
+    for (where_, edit!) in positions
+        # (a position Julia refuses whatever it holds, such as an assignment from 1.12 on,
+        # says nothing about bindings)
+        refuses(edited(edit!, Literal(1))) && continue
+        for g in bindings
+        ir = edited(edit!, g)
+        problems = [i.message for i in verify(ir; throw = false)]
+        @test all(m -> occursin(string(g isa Literal ? g.value : g), m), problems)
+        julia_refuses = refuses(ir)
+        @test !isempty(problems) == julia_refuses
+        !isempty(problems) == julia_refuses || @error "verify and Julia's verifier differ" where_ g problems
+        agree += !isempty(problems) == julia_refuses
+        refused += julia_refuses
+        end
+    end
+    @info "bindings in value positions: $agree cases agree, $refused of them refused by Julia $VERSION"
+    # an operation without the operand an exemption looks at is not looked into
+    for k in (RegionIR.K_JL_ISDEFINED, RegionIR.K_JL_THROW_UNDEF_IF_NOT)
+        ir = edited((ir, _) -> ins!(ir, k), nothing)
+        @test verify(ir; throw = false) isa Vector
+    end
+    # imported IR is accepted as it was
+    for (f, tt) in ((jl_positions, Tuple{Int, Bool}), (sum, Tuple{Vector{Int}}))
+        @test isempty(verify(only(code_structured(f, tt; optimize_until = 3)).first; throw = false))
+    end
+end

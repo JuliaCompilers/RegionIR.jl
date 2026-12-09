@@ -431,6 +431,10 @@ mt_narrow(a::Int32, b::Int32) = (t = 0; for i in a:b; t = 3t + Int(i); end; t)
 end
 
 @testset "constant bindings" begin
+# (IR that does not verify itself after each edit: from Julia 1.14 Julia's own verifier
+# refuses a binding outside `Core` and `Base` as an argument, which `verify` reports, and
+# these tests are about such bindings)
+unchecked() do
     w = Base.get_world_counter()
     ir = mt_julia_ir(mt_worlds(w, w))
     # data: a constant, read silently, the same object in every world of the IR; a
@@ -542,6 +546,7 @@ end
         RegionIR.erase!(ir, lw)
         @test !mt_data(ir, g)
     end
+end
 end
 
 # Functions whose calls name constant bindings: two equal products, a product in a loop
