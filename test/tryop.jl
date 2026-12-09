@@ -243,6 +243,11 @@ end
     # a cell's handle is used by its accesses, and by nothing else
     @test sort([kind(ir, op).id for op in users(ir, c)]) == sort([K_CELL_SET.id, K_CELL_GET.id])
     x = arguments(ir, ROOT)[2]
+    # what it holds is declared by its handle, which a value of another type is not
+    @test RegionIR.cell_content(ir, c) === Int
+    @test_throws ArgumentError RegionIR.cell_content(ir, x)
+    t = IR(Any[Any, Cell{Int}])            # a value of a cell's type that is no handle
+    @test_throws ArgumentError RegionIR.cell_content(t, arguments(t, ROOT)[2])
     @test length(uses(ir, x)) == 2          # stored in the cell, and the call
     # the scope is an operand like any other
     ir = tryop_ir(Any[Any, Any]) do b, sc, ir
@@ -339,6 +344,10 @@ end
     t = only(tryop_of(ir))
     p = only(op for op in all_ops(ir) if kind(ir, op) == K_JL_POP_EXCEPTION)
     @test RegionIR.statement(x -> x, ir, p) == Expr(:pop_exception, Token(t))
+    # without an `f` that names the operation a token names, there is no statement: an
+    # emitter written for `IRCode` would not find the `SSAValue` it expects
+    @test_throws ArgumentError RegionIR.statement(ir, p)
+    @test_throws ArgumentError RegionIR.statement(x -> x isa Token ? RegionIR.julia_operand(x) : x, ir, p)
     for k in (K_CELL, K_CELL_SET, K_CELL_GET)
         op = first(op for op in all_ops(ir) if kind(ir, op) == k)
         @test_throws ArgumentError RegionIR.statement(ir, op)

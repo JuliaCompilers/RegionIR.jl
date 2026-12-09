@@ -8,7 +8,7 @@ public IR, Op, Value, Region, Use, Edge, Target, Kind, Literal, Absent, Token, O
        kind, operands, operand, results, attributes, regions, region, owner, arguments, ops,
        terminator, def, def_region, ResultOf, ArgumentOf, type, flags, encloses, walk, isalive,
        defining_op, next_op, prev_op, first_op, ROOT,
-       edges, target, signature, incoming, transfers, Transfer, source_op, left_trys,
+       edges, target, signature, incoming, transfers, Transfer, source_op, left_trys, cell_content,
        register_kind!, OperandRole, RegionOwner, @k_str, isterminator, ownsregions,
        Position, before, after, at_start, at_end, Builder, add!, build!, value!, result,
        region_builders, return!, if!, loop!, yield!, break!, continue!, unreachable!, verify,

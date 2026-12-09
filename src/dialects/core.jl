@@ -65,9 +65,30 @@ none. Only `cell_set` and `cell_get` take a handle.
 """
 struct Cell{T} end
 
-"""The type `T` of what the cell whose handle has type `C` holds."""
-cell_content(@nospecialize(C)) = C isa DataType && C <: Cell && !isempty(C.parameters) ?
-                                 C.parameters[1] : Any
+# The `T` of a handle type `Cell{T}`, or `nothing` for any other type.
+cell_type_content(@nospecialize(C)) =
+    C isa DataType && C <: Cell && !isempty(C.parameters) && C.parameters[1] isa Type ?
+    C.parameters[1] : nothing
+
+"""
+    cell_content(ir, c::Value) -> Type
+
+The declared type of the values the cell whose handle is `c` can hold: what an emitter
+allocates the cell's storage as. `c` is the result of a `core.cell`, and the `:cell`
+operand of the `cell_set`s and `cell_get`s that access it. A `cell_get` may give a
+narrower type. A `cell_set` may store a value whose type is not within it: Julia stores
+values in a phic's storage that the handler never reads (one assigned after the protected
+body's last operation that may throw), and an emitter whose storage cannot hold such a
+value may skip a store that is not of this type at run time. A `cell_set` without a value
+makes the cell unassigned. Throws an `ArgumentError` if `c` is not the result of a
+`core.cell`.
+"""
+function cell_content(ir::IR, c::Value)
+    d = def(ir, c)
+    T = d isa ResultOf && ir.op_kind[d.op.id] == K_CELL ? cell_type_content(type(ir, c)) : nothing
+    T === nothing && throw(ArgumentError("$c is not a cell's handle (the result of a `core.cell`)"))
+    return T
+end
 
 # Cells carry values into a handler, which no transfer can do (PLAN §3.9): `%c = cell`
 # declares one, unassigned, each time it runs; `cell_set %c, %v` stores `%v` and
@@ -80,8 +101,7 @@ is_cell(ir::IR, @nospecialize(o)) = o isa Value && (C = type(ir, o); C isa DataT
 
 function check_cell(ir::IR, op::Op)
     C = type(ir, only(results(ir, op)))
-    C isa DataType && C <: Cell && !isempty(C.parameters) && C.parameters[1] isa Type ||
-        return ["the handle's type $C is not a `Cell{T}`"]
+    cell_type_content(C) === nothing && return ["the handle's type $C is not a `Cell{T}`"]
     return String[]
 end
 
@@ -94,9 +114,10 @@ function check_cell_access(ir::IR, op::Op)
     problems = String[]
     is_cell(ir, os[1]) || return ["the first operand is not of a `Cell` type"]
     if ir.op_kind[op.id] == K_CELL_GET
-        T = cell_content(type(ir, os[1]))
+        # (a malformed handle type is the `cell`'s problem)
+        T = cell_type_content(type(ir, os[1]))
         R = type(ir, only(results(ir, op)))
-        R isa Type && T isa Type && R <: T ||
+        T === nothing || R isa Type && R <: T ||
             push!(problems, "a cell_get of a `Cell{$T}` gives a `$R`")
     end
     if ir.op_kind[op.id] == K_CELL_SET

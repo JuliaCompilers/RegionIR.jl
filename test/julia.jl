@@ -778,6 +778,7 @@ end
     s = statement(o -> o isa RegionIR.Token ? o.op : o, ir, phic)
     @test s isa Core.PhiCNode && s.values == Any[o.op for o in operands(ir, phic)] &&
           Set(s.values) == Set(ups)
+    @test_throws ArgumentError statement(ir, phic)
     f(x) = x > 0 ? x + 1 : Base.inferencebarrier(x)::Int
     ir = only(code_structured(f, Tuple{Int})).first
     x = arguments(ir, ROOT)[2]
