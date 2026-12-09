@@ -416,6 +416,25 @@ function effects(ir::IR, op::Op)
     return (; removable, speculatable = false, repeatable = t.repeatable, memory = m)
 end
 
+# `effects(ir, op).removable`, for DCE and `removable`, which ask nothing else: a summary
+# given as a function may answer it alone for less (`summary_removable`).
+function removable_effect(ir::IR, op::Op)
+    s = kindinfo(ir.op_kind[op.id]).summary
+    if s isa NamedTuple
+        s.removable || return false
+        for o in all_words(ir, op)
+            evaluation(ir, o) === nothing || return false
+        end
+        return true
+    end
+    return summary_removable(s, ir, op)::Bool
+end
+
+# The `removable` field of what summary function `s` answers for `op`: a layer adds a
+# method for a summary that can answer it without computing the other fields.
+summary_removable(@nospecialize(s), ir::IR, op::Op) =
+    checked_summary(ir, op, s(ir, op)).removable
+
 # What evaluating operand `o` where it is used does besides giving a value: `:read` for a
 # binding its layer does not prove to be data, or for a literal its layer reads a global
 # for; `:code` for a literal its layer runs as code; `nothing` for a value, a token or
@@ -478,13 +497,13 @@ removable.
 function removable(ir::IR, op::Op)
     checkop(ir, op)
     isterminator(ir.op_kind[op.id]) && return false
-    effects(ir, op).removable || return false
+    removable_effect(ir, op) || return false
     ir.op_regions[op.id] == 0 && return true
     ok = true
     for r in regions(ir, op)
         walk(ir, r) do inner
             ok || return
-            ok = effects(ir, inner).removable &&
+            ok = removable_effect(ir, inner) &&
                  (!isterminator(ir.op_kind[inner.id]) || stays_inside(ir, inner, op))
         end
         ok || return false

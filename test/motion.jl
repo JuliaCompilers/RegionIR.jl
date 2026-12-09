@@ -430,6 +430,39 @@ mt_narrow(a::Int32, b::Int32) = (t = 0; for i in a:b; t = 3t + Int(i); end; t)
                (typemin(Int32), typemin(Int32) + Int32(3))])
 end
 
+# what DCE asks of every operation is the `removable` of its effects, on the corpus (with
+# calls made flagless, as a pass makes them) and on calls with an operand evaluated in place
+@testset "the removable field DCE reads" begin
+    n = differ = 0
+    for (f, tt) in corpus(), profile in (:exits, :single_exit), flagless in (false, true)
+        irs = try
+            RegionIR.code_structured(f, tt; profile)
+        catch
+            continue
+        end
+        for (ir, _) in irs, op in mt_ops(ir)
+            flagless && RegionIR.kind(ir, op) == RegionIR.K_JL_CALL && (ir.op_flags[op.id] = 0)
+            same = RegionIR.removable_effect(ir, op) == effects(ir, op).removable
+            same || @error "removable differs" f profile op RegionIR.kind(ir, op)
+            differ += !same
+            n += 1
+        end
+    end
+    @test n > 10_000 && differ == 0
+    flags = UInt32(CC.IR_FLAGS_REMOVABLE | CC.IR_FLAG_CONSISTENT | CC.IR_FLAG_TERMINATES)
+    for fl in (UInt32(0), flags), (f, arg) in ((Literal(===), Literal(Expr(:static_parameter, 1))),
+                                               (Literal(===), GlobalRef(@__MODULE__, :mt_global)),
+                                               (Literal(Core.Intrinsics.add_int), Literal(1)))
+        local call
+        ir = mt_ir() do ir, b, (x,)
+            call = RegionIR.def(ir, value!(b, RegionIR.K_JL_CALL, f, x, arg; type = Int, flags = fl)).op
+            return!(b, x)
+        end
+        ir.ext = fresh_info(Any[Tuple{}])
+        @test RegionIR.removable_effect(ir, call) == effects(ir, call).removable
+    end
+end
+
 @testset "constant bindings" begin
 # (IR that does not verify itself after each edit: from Julia 1.14 Julia's own verifier
 # refuses a binding outside `Core` and `Base` as an argument, which `verify` reports, and

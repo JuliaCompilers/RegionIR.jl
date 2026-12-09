@@ -68,13 +68,12 @@ function dce!(ir::IR)
         end
     end
     walk(ir) do op
-        k = ir.op_kind[op.id]
-        if isterminator(k)
+        if isterminator(kind(ir, op))
             (isexplicit(ir, op) &&
              (ir.op_nedges[op.id] == 0 ||
               any(e -> owner(ir, target(ir, e)) === nothing, edges(ir, op))) ||
-             !effects(ir, op).removable) && mark_op!(L, op)
-        elseif !effects(ir, op).removable
+             !removable_effect(ir, op)) && mark_op!(L, op)
+        elseif !removable_effect(ir, op)
             mark_op!(L, op)
         end
     end

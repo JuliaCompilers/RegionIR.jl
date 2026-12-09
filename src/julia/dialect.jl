@@ -74,6 +74,14 @@ function julia_call_summary(ir::IR, op::Op)
     return (; removable, speculatable, repeatable, memory)
 end
 
+# The `removable` field of `julia_call_summary`, which DCE asks of every call: inference's
+# flags first, which answer for most imported calls without the proof.
+summary_removable(::typeof(julia_call_summary), ir::IR, op::Op) =
+    ir.ext isa JuliaInfo &&
+    (julia_removable(ir, op) ||
+     call_proof(ir, op) == TOTAL_CALL && !evaluates(ir, op) &&
+     !any(v -> type(ir, v) === Union{}, results(ir, op)))
+
 # A `pi` only refines its value's type, which rests on where it is: no memory, but never
 # speculatable.
 pi_summary(ir::IR, op::Op) = (; julia_summary(ir, op)..., memory = :none)
