@@ -19,7 +19,7 @@ public IR, Op, Value, Region, Use, Edge, Target, Kind, Literal, Absent, Token, O
        dce!, cse!, licm!, rewrite!, RewriteRule, @rewrite, @rewriter,
        JuliaInfo, julia_info, ImportError, structurize, code_structured, lattice,
        known_constant, operand_type, callee, source_location, SourceLocation, statement,
-       LiftError, expand_loops!, promote_loops!, add_carry!, add_payload!, form_ifelse!
+       LiftError, expand_loops!, exclusive_loops!, promote_loops!, add_carry!, add_payload!, form_ifelse!
 
 # the core: no dependency on the Julia compiler
 include("core/ids.jl")

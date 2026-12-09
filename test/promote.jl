@@ -4,7 +4,9 @@
 # its PLAN.md §1 and §8, and its tests).
 
 using RegionIR: IR, Op, ROOT, kind, ops, regions, arguments, results, operands, terminator,
-                attributes, walk, verify, structurize, expand_loops!, promote_loops!, operand,
+                attributes, walk, verify, structurize, expand_loops!, promote_loops!,
+                exclusive_loops!, type, region, setoperand!, setattributes!, Use, insert!,
+                before, operand, result,
                 Builder, add!, value!, yield!, return!, Literal, completion, entry,
                 K_SCF_FOR, K_SCF_WHILE, K_SCF_CONDITION, K_LOOP, K_IF, K_YIELD, K_BREAK,
                 K_CONTINUE, K_UNREACHABLE, K_JL_CALL
@@ -664,6 +666,215 @@ end
     @test pr_count(ir).fors == 0
     expand_loops!(ir)
     @test visits(rt_lower(CC.IRCode(ir)), Int8(0)) == native
+end
+
+@testset "exclusive loops" begin
+    # `exclusive_loops!` lowers counted loops for a target whose loop excludes its bound,
+    # compares signed and increments with wrap-around. Expanding an exclusive loop of a
+    # signed counter gives that target's loop (the test at the top, `add_int`, `slt_int`),
+    # so running the expanded IR runs what the target would. Each function folds the
+    # induction values into a carry.
+    seq(h, k) = 31h + (k % Int) + 1
+    shapes(ir) = [(attributes(ir, op).inclusive, type(ir, first(arguments(ir, region(ir, op, :body)))))
+                  for op in pr_ops(ir, K_SCF_FOR)]
+    function lowered(f, tt; plus_one = false)
+        ir = promoted(f, tt)
+        if plus_one         # what cuTile did before: `upper + 1`
+            for op in pr_ops(ir, K_SCF_FOR)
+                up = operand(ir, op, :upper)
+                T = type(ir, first(arguments(ir, region(ir, op, :body))))
+                add = insert!(ir, before(op), K_JL_CALL, Literal(Core.Intrinsics.add_int), up,
+                              Literal(one(T)); types = (T,))
+                setoperand!(ir, Use(op, 2), result(ir, add))
+                setattributes!(ir, op; inclusive = false)
+            end
+        else
+            exclusive_loops!(ir)
+        end
+        verify(ir; profile = :single_exit)
+        shape = shapes(ir)
+        plus_one || @test all(((inc, T),) -> !inc && T <: Signed, shape)
+        if !plus_one        # a second run changes nothing
+            once = sprint(show, MIME"text/plain"(), ir)
+            exclusive_loops!(ir)
+            @test sprint(show, MIME"text/plain"(), ir) == once
+        end
+        expand_loops!(ir)
+        return shape, rt_lower(CC.IRCode(ir))
+    end
+    matches(oc, f, inputs) = all(x -> oc(x...) == f(x...), inputs)
+    all2(T) = [(a, b) for a in typemin(T):typemax(T) for b in typemin(T):typemax(T)]
+    all1(T) = [(b,) for b in typemin(T):typemax(T)]
+
+    # every pair of 8-bit endpoints, `typemax` included: a counter of 32 bits or fewer
+    # counts in a wider signed type, unless a constant bound makes its own type exact
+    unit(a, b) = (h = 0; for k in a:b; h = seq(h, k); end; h)
+    step3(a, b) = (h = 0; for k in PrRange{:tile}(a, oftype(a, 3), b); h = seq(h, k); end; h)
+    step2(a, b) = (h = 0; for k in PrRange{:tile}(a, oftype(a, 2), b); h = seq(h, k); end; h)
+    from1(n) = (h = 0; for k in one(n):n; h = seq(h, k); end; h)
+    from_min(n) = (h = 0; for k in typemin(n)+one(n):n; h = seq(h, k); end; h)
+    to100(a) = (h = 0; for k in a:oftype(a, 100); h = seq(h, k); end; h)
+    le100(a) = (h = 0; k = a; while k <= oftype(a, 100); h = seq(h, k); k += one(a); end; h)
+    to_top(a) = (h = 0; for k in a:typemax(a); h = seq(h, k); end; h)
+    for (f, T, args, shape) in ((unit, Int8, all2, Int16), (unit, UInt8, all2, Int16),
+                                (step3, Int8, all2, Int16), (step2, UInt8, all2, Int16),
+                                (from1, Int8, all1, Int8), (from_min, Int8, all1, Int8),
+                                (to100, Int8, all1, Int16), (le100, Int8, all1, Int8),
+                                (to_top, Int8, all1, Int16),
+                                (from1, UInt8, all1, Int16))
+        tt = args === all1 ? Tuple{T} : Tuple{T, T}
+        s, oc = lowered(f, tt)
+        @test s == [(false, shape)]
+        @test matches(oc, f, args(T))
+        # `upper + 1` fails all but the bounds below `typemax` (with an even step it does
+        # not end)
+        f === step2 && continue
+        s, oc = lowered(f, tt; plus_one = true)
+        @test matches(oc, f, args(T)) == (f === to100 || f === le100)
+    end
+    # the two Int16 ranges that ran on from `typemin` (cuTile's GPU, before), an unsigned
+    # range across 2^31, a header-tested `<` over UInt32 (exclusive and unsigned)
+    lt(a::UInt32) = (h = 0; i = a; while i < 0x80000002; h = seq(h, i); i += 0x00000001; end; h)
+    for (f, tt, inputs, shape) in
+            ((step3, Tuple{Int16, Int16}, [(Int16(32760), Int16(32766)), (Int16(32759), Int16(32765))], Int32),
+             (step2, Tuple{Int16, Int16}, [(Int16(32760), Int16(32767)), (Int16(32761), Int16(32767))], Int32),
+             (unit, Tuple{UInt32, UInt32}, [(0x7ffffffe, 0x80000001), (0xfffffffe, 0xffffffff)], Int64),
+             (lt, Tuple{UInt32}, [(0x7ffffffe,), (0x80000002,), (0xffffffff,)], Int64))
+        s, oc = lowered(f, tt)
+        @test s == [(false, shape)]
+        @test matches(oc, f, inputs)
+    end
+    # 64 bits: `1:n` counts from 0 below `n`, at `typemax` too; a runtime start or step,
+    # or an unsigned counter, is a loop with the exit test before the increment
+    edges64 = [typemin(Int), typemin(Int) + 1, -1, 0, 1, 2, typemax(Int) - 2, typemax(Int)]
+    s, oc = lowered(from1, Tuple{Int})
+    @test s == [(false, Int)]
+    @test matches(oc, from1, [(n,) for n in edges64 if n < 100])
+    near_top(a) = (h = 0; for k in a:typemax(a); h = seq(h, k); end; h)
+    for (f, tt, inputs) in ((unit, Tuple{Int, Int}, [(typemax(Int) - 2, typemax(Int)), (typemax(Int), typemax(Int)),
+                                                     (typemin(Int), typemin(Int) + 2), (5, 4), (0, 3)]),
+                            (unit, Tuple{UInt, UInt}, [(typemax(UInt) - 2, typemax(UInt)), (UInt(2)^63 - 1, UInt(2)^63 + 1)]),
+                            (step3, Tuple{Int, Int}, [(typemax(Int) - 6, typemax(Int)), (typemax(Int) - 7, typemax(Int) - 1), (1, 0)]),
+                            (near_top, Tuple{Int}, [(typemax(Int) - 2,), (typemax(Int),)]))
+        s, oc = lowered(f, tt)
+        @test isempty(s)
+        @test matches(oc, f, inputs)
+    end
+    @test lowered(from1, Tuple{UInt})[1] == []
+    # `1:n` counted from a constant just below `typemax`: three trips at `n == typemax`
+    from_top3(n) = (h = 0; for k in typemax(Int)-2:n; h = seq(h, k); end; h)
+    s, oc = lowered(from_top3, Tuple{Int})
+    @test s == [(false, Int)]
+    @test matches(oc, from_top3, [(typemax(Int),), (typemax(Int) - 1,), (typemax(Int) - 3,), (0,)])
+    # an unsigned 64-bit loop that ends off its step grid: a loop tested at the top; also
+    # with nothing carried but what its body does
+    lt5(a::UInt) = (h = 0; i = a; while i < UInt(5); h = seq(h, i); i += UInt(2); end; h)
+    lt5_visits(a::UInt) = (i = a; while i < UInt(5); visit!(i); i += UInt(2); end; nothing)
+    s, oc = lowered(lt5, Tuple{UInt})
+    @test isempty(s)
+    @test matches(oc, lt5, [(a,) for a in UInt[0, 1, 4, 5, 6, typemax(UInt)]])
+    s, oc = lowered(lt5_visits, Tuple{UInt})
+    @test isempty(s)
+    @test visits(oc, UInt(0)) == visits(lt5_visits, UInt(0)) == (UInt[0, 2, 4], nothing)
+    # nested: the inner range starts at the outer induction variable
+    nested32(n::Int32, m::Int32) = (h = 0; for i in Int32(1):n, j in i:m; h = seq(h, j); end; h)
+    nested64(n::Int, m::Int) = (h = 0; for i in 1:n, j in i:m; h = seq(h, j); end; h)
+    s, oc = lowered(nested32, Tuple{Int32, Int32})
+    @test issetequal(s, [(false, Int32), (false, Int64)])
+    @test matches(oc, nested32, [(Int32(n), m) for n in (0, 1, 3) for m in (Int32(-1), Int32(2), typemax(Int32))])
+    s, oc = lowered(nested64, Tuple{Int, Int})
+    @test s == [(false, Int)]
+    @test matches(oc, nested64, [(n, m) for n in (0, 1, 3) for m in (-1, 2, 4)])
+
+    # hand-built loops: `scf.for lo, hi, st` counting its trips and folding its induction
+    # values, with each bound a literal or an argument (`:arg`), compared with the range
+    function counted(T, lo, hi, st; inclusive)
+        bounds = (lo, hi, st)
+        nargs = count(==(:arg), bounds)
+        ir = IR(Any[Any; fill(T, nargs)])
+        argv = Iterators.Stateful(arguments(ir, ROOT)[2:end])
+        b = Builder(ir)
+        fo = add!(b, K_SCF_FOR, (x === :arg ? popfirst!(argv) : Literal(T(x)) for x in bounds)...,
+                  Literal(0), Literal(zero(T)); types = (Int, T), regions = 1,
+                  region_args = ((T, Int, T),), attributes = (; inclusive))
+        iv, n, h = arguments(ir, region(ir, fo, :body))
+        bb = Builder(ir, region(ir, fo, :body))
+        I = Core.Intrinsics
+        h3 = value!(bb, K_JL_CALL, Literal(I.mul_int), h, Literal(T(3)); type = T)
+        yield!(bb, value!(bb, K_JL_CALL, Literal(I.add_int), n, Literal(1); type = Int),
+               value!(bb, K_JL_CALL, Literal(I.add_int), h3, iv; type = T))
+        return!(b, value!(b, K_JL_CALL, Literal(tuple), results(ir, fo)...; type = Tuple{Int, T}))
+        ir.ext = fresh_info(Any[Tuple{}; fill(T, nargs)])
+        return ir
+    end
+    function reference(T, lo, hi, st; inclusive)
+        n, h, i = 0, zero(T), big(lo)
+        while inclusive ? i <= hi : i < hi
+            n += 1; h = h * T(3) + T(i); i += st
+        end
+        return (n, h)
+    end
+    function run_counted(T, lo, hi, st; inclusive, args = ())
+        ir = counted(T, lo, hi, st; inclusive)
+        exclusive_loops!(ir)
+        verify(ir; profile = :single_exit)
+        shape = shapes(ir)
+        expand_loops!(ir)
+        return shape, rt_lower(CC.IRCode(ir))(args...)
+    end
+    # a constant upper bound: `u + 1` while `u + step` is representable, else wider
+    @test run_counted(Int8, 121, 124, 3; inclusive = true) ==
+          ([(false, Int8)], reference(Int8, 121, 124, 3; inclusive = true))
+    @test run_counted(Int8, 123, 126, 3; inclusive = true) ==
+          ([(false, Int16)], reference(Int8, 123, 126, 3; inclusive = true))
+    # a runtime step of a wider counter, with its high bit set
+    @test run_counted(UInt32, 1, 0x80000001, :arg; inclusive = true, args = (0x80000000,)) ==
+          ([(false, Int64)], reference(UInt32, 1, 0x80000001, 0x80000000; inclusive = true))
+    # an unsigned exclusive loop that ends off its grid, and an empty one
+    for (lo, hi) in ((0, 5), (5, 5), (6, 5))
+        @test run_counted(UInt64, lo, hi, 2; inclusive = false) ==
+              ([], reference(UInt64, lo, hi, 2; inclusive = false))
+    end
+
+    # an inner loop that starts at the outer induction variable, known to be constant: both
+    # count from one below their start, and the outer counter keeps no stale fact
+    M = typemax(Int)
+    ir = IR(Any[Any, Int])
+    b = Builder(ir)
+    for_op(b, lo, hi, init) = add!(b, K_SCF_FOR, lo, hi, Literal(1), init; types = (Int,),
+                                   regions = 1, region_args = ((Int, Int),),
+                                   attributes = (; inclusive = true))
+    outer = for_op(b, Literal(M), Literal(M), Literal(0))
+    oi, oh = arguments(ir, region(ir, outer, :body))
+    ob = Builder(ir, region(ir, outer, :body))
+    inner = for_op(ob, oi, arguments(ir, ROOT)[2], oh)
+    _, ih = arguments(ir, region(ir, inner, :body))
+    ib = Builder(ir, region(ir, inner, :body))
+    yield!(ib, value!(ib, K_JL_CALL, Literal(Core.Intrinsics.add_int), ih, Literal(1); type = Int))
+    yield!(ob, only(results(ir, inner)))
+    return!(b, only(results(ir, outer)))
+    ir.ext = fresh_info(Any[Tuple{}, Int])
+    RegionIR.julia_info(ir).lattice[oi] = Core.Const(M)
+    exclusive_loops!(ir)
+    verify(ir; profile = :single_exit)
+    @test shapes(ir) == [(false, Int), (false, Int)]
+    @test [operand(ir, op, :lower) for op in pr_ops(ir, K_SCF_FOR)] == [Literal(M - 1), Literal(M - 1)]
+    @test RegionIR.lattice(ir, oi) === Int
+    expand_loops!(ir)
+    oc = rt_lower(CC.IRCode(ir))
+    @test (oc(M), oc(M - 1)) == (1, 0)
+
+    # a bound read from a global that the body changes (`bound_read_ir`, test/scf.jl): the
+    # loop reads it once, on entry, whether it is expanded or counts in a wider type
+    for T in (Int, Int32)
+        ir = bound_read_ir(T)
+        exclusive_loops!(ir)
+        verify(ir; profile = :single_exit)
+        @test shapes(ir) == (T === Int ? [] : [(false, Int64)])
+        expand_loops!(ir)
+        @test rt_lower(CC.IRCode(ir))(one(T)) == 2
+        @test excl_upper == one(T)
+    end
 end
 
 # loops whose test and increment are on lines of their own

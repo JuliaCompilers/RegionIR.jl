@@ -20,6 +20,9 @@
 # the body, then the increment, which its contract makes representable. Comparisons
 # are signed or unsigned as the induction variable's type is. The results of the loop
 # operations keep their ids, and so do the region arguments and the operations moved.
+#
+# `exclusive_loops!` (at the end) is for a target with a counted loop of its own: it
+# leaves counted loops that such a loop runs exactly and expands only the others.
 
 # The types a counted loop counts in, which order its range: fixed-width integers. The
 # bounds and the step have the induction variable's type.
@@ -212,4 +215,141 @@ function expand_for!(ir::IR, fo::Op)
         swap_bindings!(ir, completion(fo), eachindex(restypes), completion(lp), eachindex(restypes))
     end
     discard!(ir, fo)
+end
+
+
+## counted loops for a target's exclusive loop
+
+# The signed type a counter of type `T` (32 bits or fewer) counts in exactly: with at
+# least two more bits, it holds every element of a range of `T` and the increment past
+# the last, `typemax(T) + typemax(T)` at most.
+const WIDER_COUNTER = Dict{DataType, DataType}(Int8 => Int16, UInt8 => Int16,
+    Int16 => Int32, UInt16 => Int32, Int32 => Int64, UInt32 => Int64)
+
+"""
+    exclusive_loops!(ir) -> ir
+
+Lower the counted loops of `ir` for a target whose counted loop excludes its upper bound
+and compares signed: Tile IR's `for`, which increments with wrap-around, and MLIR's
+`scf.for`, whose behavior is undefined when the first value past the end does not fit.
+Afterwards every `scf.for` is exclusive, its induction variable's type is signed, and its
+last increment is representable (the exclusive contract of `scf.for`), so either loop
+runs it exactly; `scf.while` is left as it is. A loop is rewritten by the first of:
+
+- exclusive with a signed induction variable: kept;
+- inclusive and signed, with a constant upper bound `u`, a constant positive step `s` and
+  `u + s` representable: the bound becomes `u + 1`;
+- inclusive and signed, with a unit step and a constant lower bound `c > typemin`: the
+  loop counts `k` from `c - 1` below the upper bound, and the body reads `k + 1`;
+- of 32 bits or fewer: the loop counts in a signed type at least two bits wider (bounds
+  and step sign- or zero-extended, the upper bound plus one if inclusive), and the body
+  reads the counter truncated to its type;
+- the rest (a counter of 64 bits or more with a runtime start or step, an unsigned one,
+  a constant range whose last increment does not fit): it is expanded into `core`
+  control flow as by [`expand_loops!`](@ref), which compares unsigned counters with
+  Julia's unsigned intrinsics.
+
+So `for i in 1:n` stays a counted loop at any `n`, and no target needs a counted loop
+that compares unsigned. Operands the layer evaluates in place (a binding) are read into
+values just before a loop that is widened or expanded, once and in order, as the loop
+reads them. What a body reads in place of its induction variable is a new operation at its
+start; the loop's results, carries and the other ids stay. Running it again changes
+nothing. Refused for IR that has left Julia's semantics (see [`setlayer!`](@ref)).
+"""
+function exclusive_loops!(ir::IR)
+    julia_semantics(ir)
+    fors = Op[]
+    walk(op -> ir.op_kind[op.id] == K_SCF_FOR && push!(fors, op), ir)
+    # (decided before anything changes: a rewrite of an outer loop changes what an inner
+    # one's bounds are known to be)
+    forms = [for_form(ir, op) for op in fors]
+    # (expansion refuses before it changes anything)
+    expand!(ir, [op for (op, (form, _)) in zip(fors, forms) if form === :expand])
+    batch!(ir) do
+        for (op, (form, c)) in zip(fors, forms)
+            form === :shift ? shift_for!(ir, op, c) :
+            form === :bound ? bound_for!(ir, op, c) :
+            form === :widen ? widen_for!(ir, op) : nothing
+        end
+    end
+    return ir
+end
+
+# The constant operand `o` holds if it is one of type `T` and reads nothing in place.
+for_const(ir::IR, @nospecialize(o), ::Type{T}) where {T} =
+    evaluated(ir, o) ? nothing : typed_const(ir, o, T)
+
+# How `exclusive_loops!` lowers counted loop `op` (see there), and the constant bound the
+# form rests on.
+function for_form(ir::IR, op::Op)
+    T = type(ir, first(arguments(ir, region(ir, op, :body))))
+    counted_type(T) || return (:expand, nothing)      # which `expand!` refuses
+    inclusive = attributes(ir, op).inclusive
+    if T <: Signed
+        inclusive || return (:keep, nothing)
+        s = for_const(ir, operand(ir, op, :step), T)
+        u = for_const(ir, operand(ir, op, :upper), T)
+        s !== nothing && u !== nothing && s > zero(T) && !Base.add_with_overflow(u, s)[2] &&
+            return (:bound, u)
+        c = for_const(ir, operand(ir, op, :lower), T)
+        s == one(T) && c !== nothing && c > typemin(T) && return (:shift, c)
+    end
+    haskey(WIDER_COUNTER, T) && return (:widen, nothing)
+    return (:expand, nothing)
+end
+
+# Make the body of `fo` read what `f(iv, args...)` (or `f(args..., iv)` unless `iv_first`)
+# computes where it read the induction variable `iv`, which now counts something else: what
+# the layer knew about it goes.
+function rebind_iv!(ir::IR, fo::Op, @nospecialize(f), args...; type, iv_first::Bool = true)
+    body = region(ir, fo, :body)
+    iv = first(arguments(ir, body))
+    drop_facts!(ir.ext, ir, iv, false)
+    b = Builder(ir, at_start(body); loc = ir.op_loc[fo.id])
+    ops = iv_first ? (iv, args...) : (args..., iv)
+    x = jl_call!(b, f, ops...; type)
+    substitute!(ir, Dict{Value, Any}(iv => x), body)
+    # (which made `x` read itself)
+    setoperand!(ir, Use(defining_op(ir, x), iv_first ? 2 : 2 + length(args)), iv)
+    return x
+end
+
+# A constant upper bound `u`: `u + 1`, exclusive.
+function bound_for!(ir::IR, fo::Op, u)
+    setoperand!(ir, Use(fo, 2), Literal(u + one(u)))
+    setattributes!(ir, fo; inclusive = false)
+end
+
+# A unit step from a constant `c`: count `k` from `c - 1` below the upper bound, and give
+# the body `k + 1`.
+function shift_for!(ir::IR, fo::Op, c)
+    setoperand!(ir, Use(fo, 1), Literal(c - one(c)))
+    setattributes!(ir, fo; inclusive = false)
+    rebind_iv!(ir, fo, Core.Intrinsics.add_int, Literal(one(c)); type = typeof(c))
+end
+
+# A counter of 32 bits or fewer: count in a wider signed type.
+function widen_for!(ir::IR, fo::Op)
+    materialize_operands!(ir, fo)
+    body = region(ir, fo, :body)
+    iv = first(arguments(ir, body))
+    T = type(ir, iv)
+    W = WIDER_COUNTER[T]
+    ext = T <: Signed ? Core.Intrinsics.sext_int : Core.Intrinsics.zext_int
+    b = Builder(ir, before(fo); loc = ir.op_loc[fo.id])
+    function widen(o)
+        c = for_const(ir, o, T)
+        return c === nothing ? jl_call!(b, ext, Literal(W), o; type = W) : Literal(W(c))
+    end
+    lower, upper, step = (widen(operand(ir, fo, name)) for name in (:lower, :upper, :step))
+    if attributes(ir, fo).inclusive
+        upper = upper isa Literal ? Literal(upper.value + one(W)) :
+                jl_call!(b, Core.Intrinsics.add_int, upper, Literal(one(W)); type = W)
+    end
+    for (i, o) in enumerate((lower, upper, step))
+        setoperand!(ir, Use(fo, i), o)
+    end
+    setattributes!(ir, fo; inclusive = false)
+    settype!(ir, iv, W)
+    rebind_iv!(ir, fo, Core.Intrinsics.trunc_int, Literal(T); type = T, iv_first = false)
 end
