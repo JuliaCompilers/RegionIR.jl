@@ -372,6 +372,10 @@ end
     ir = structurize(code; profile = :single_exit)
     @test pr_count(ir).fors == 1
     @test run_promoted(ir) == 7
+    # (IR that does not verify itself after each edit: Julia's own verifier refuses a
+    # binding that is not constant as an argument, which `verify` reports, and the edits
+    # here make one)
+    unchecked() do
     ir = structurize(code; profile = :single_exit, promote = false)
     cmp = only(op for op in pr_ops(ir, K_JL_CALL)
                if RegionIR.callee(ir, op) == Some(Core.:(===)) && operands(ir, op, :args)[2] == Literal(5))
@@ -408,6 +412,7 @@ end
             k = findfirst(o -> o isa RegionIR.Absent, collect(operands(ir, done)))
             RegionIR.setoperand!(ir, RegionIR.Use(done, k), GlobalRef(Main, name))
         end == fors
+    end
     end
     # the next arm, run only for iv = 1, knows its index is the constant 1 and reads a
     # tuple with it; on the last iteration (iv = 2) neither would hold

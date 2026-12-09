@@ -45,9 +45,6 @@ function for_problems(ir::IR, op::Op)
     return problems
 end
 
-const ARITH_FLAGS = UInt32((isdefined(CC, :IR_FLAGS_REMOVABLE) ? CC.IR_FLAGS_REMOVABLE : 0) |
-                           (isdefined(CC, :IR_FLAG_CONSISTENT) ? CC.IR_FLAG_CONSISTENT : 0))
-
 """
     expand_loops!(ir) -> ir
 
@@ -103,9 +100,10 @@ function expand!(ir::IR, loops::Vector{Op})
     return ir
 end
 
-function jl_call!(b::Builder, @nospecialize(f), args...; type)
-    return value!(b, K_JL_CALL, Literal(f), args...; type, flags = ARITH_FLAGS)
-end
+# (The calls made here are total on the operands they get, which are values or data, so
+# their effects need no flags: see `julia_call_summary`.)
+jl_call!(b::Builder, @nospecialize(f), args...; type) =
+    value!(b, K_JL_CALL, Literal(f), args...; type)
 
 function expand_while!(ir::IR, wh::Op, subst::Dict{Value, Operand})
     test_r, after = regions(ir, wh)

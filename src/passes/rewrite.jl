@@ -127,7 +127,8 @@ The state of one [`rewrite!`](@ref), which guards and rewrite functions are give
 through the driver, with its methods of [`insert!`](@ref), [`replace!`](@ref),
 [`replace_uses!`](@ref) and [`erase!`](@ref), which queue what they change, and edits the
 IR in no other way: the driver keeps what it learned of each operation (its head) until
-one of these says it changed. A function that declines edits nothing.
+one of these says it changed. A function that declines edits nothing. `driver.ir` and
+`driver.context` are what a rule reads; the rest of the driver is private.
 """
 mutable struct RewriteDriver
     ir::IR
@@ -147,7 +148,8 @@ end
 What a rule's left-hand side bound, as given to its guard and rewrite function:
 `match.bindings` (by name: an operand as [`operands`](@ref) gives it, a `Vector` of them for
 `~x...`), and `match.ops`, the operations it matched: the root first, then the nested
-ones of the pattern in the order they are written.
+ones of the pattern in the order they are written. A rule reads them and does not modify
+them; the constructor and the container types are not part of the API.
 """
 struct MatchResult
     bindings::Dict{Symbol, Any}
@@ -414,11 +416,10 @@ function apply!(d::RewriteDriver, op::Op, rule::RewriteRule, m::MatchResult)
 end
 
 """
-    rewrite!(ir, rules; result_type, constant=nothing, context=nothing,
-             max_rewrites=10_000) -> Int
+    rewrite!(ir, rules; result_type, constant=nothing, context=nothing) -> Int
 
-Apply `rules` ([`RewriteRule`](@ref)s) to the operations of `ir` until none fires, or
-`max_rewrites` have (see below); returns how many fired. An operation whose result is unused, that
+Apply `rules` ([`RewriteRule`](@ref)s) to the operations of `ir` until none fires;
+returns how many fired. An operation whose result is unused, that
 no token names and that is [`removable`](@ref) is erased when the driver meets it, so
 that `one_use` counts what is live. `constant(driver, v)` says what constant a value is
 known to be (`\$(v)` patterns), `result_type(driver, h, args, root)` the type of an
@@ -426,14 +427,14 @@ operation of head `h` a right-hand side makes inside the outermost one (`root` i
 matched operation's result); `context` is for the rules' guards and functions
 (`driver.context`).
 
-`max_rewrites` bounds a rule set that does not reach a fixed point (two rules that undo
-each other): once that many have fired, `rewrite!` returns with the edits made so far,
-and rules that could still fire, or unused operations it would have erased, may remain;
-the IR is as valid as the rules left it. A count equal to `max_rewrites` does not tell
-whether a fixed point was reached. Erasing unused operations does not count.
+A rule set that does not reach a fixed point (two rules that undo each other) is an
+error: when a rule fires once more than 100,000 times plus 100 times per operation of
+`ir`, `rewrite!` throws, and the rewrites made until then stay, that one included, the
+IR as valid as the rules left it. Erasing unused operations, and a rewrite function that
+declines, do not count.
 """
 function rewrite!(ir::IR, rules::AbstractVector{RewriteRule}; result_type,
-                  constant = nothing, context = nothing, max_rewrites::Int = 10_000)
+                  constant = nothing, context = nothing)
     byfunc = IdDict{Any, Vector{RewriteRule}}()
     for r in rules
         r.lhs.func in (K_JL_CALL, K_JL_INVOKE) &&
@@ -443,21 +444,27 @@ function rewrite!(ir::IR, rules::AbstractVector{RewriteRule}; result_type,
     d = RewriteDriver(ir, byfunc, OpMap{Any}(UNRESOLVED), Op[], falses(nops(ir)), constant,
                       result_type, context, 0)
     n = 0
-    while n < max_rewrites
+    limit = MAX_REWRITES + 100 * nops(ir)
+    while true
         seed = Op[]
         walk(op -> matchable(ir, op) && push!(seed, op), ir)
         foreach(op -> requeue!(d, op), Iterators.reverse(seed))
         edits = d.edits
-        n = drain!(d, n, max_rewrites)
+        n = drain!(d, n, limit)
         d.edits == edits && break
     end
     return n
 end
 
-# Process the worklist until it is empty or `max` rules have fired in all.
-function drain!(d::RewriteDriver, n::Int, max::Int)
+# How many rewrites one `rewrite!` makes, besides 100 per operation, before it takes its
+# rules not to reach a fixed point: far more than a rule set that does reach one makes.
+const MAX_REWRITES = 100_000
+
+# Process the worklist until it is empty, `n` rules having fired before; more than
+# `limit` in all is an error.
+function drain!(d::RewriteDriver, n::Int, limit::Int)
     ir = d.ir
-    while !isempty(d.work) && n < max
+    while !isempty(d.work)
         op = pop!(d.work)
         op.id <= length(d.queued) && (d.queued[op.id] = false)
         isalive(ir, op) || continue
@@ -471,6 +478,8 @@ function drain!(d::RewriteDriver, n::Int, max::Int)
             rule.guard === nothing || rule.guard(m, d)::Bool || continue
             apply!(d, op, rule, m) || continue
             n += 1
+            n > limit && error("rewrite! made more than $limit rewrites, its bound: its " *
+                               "rules may not reach a fixed point")
             break
         end
     end

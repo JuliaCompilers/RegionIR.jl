@@ -137,8 +137,7 @@ function evaluable(ir::IR, o::Operand)
     return c !== nothing && c.class == FIELDS
 end
 
-# The multiplexer's dispatch: `d === k`, a builtin call that has no effect and cannot
-# throw.
+# The multiplexer's dispatch: `d === k`, total (`julia_call_summary`). The builtin itself,
+# not a binding that names it, which would make it depend on the binding's worlds.
 discriminator_test!(info::JuliaInfo, b::Builder, d::Value, k::Int) =
-    value!(b, K_JL_CALL, GlobalRef(Core, :(===)), d, Literal(k); type = Bool,
-           flags = ARITH_FLAGS)
+    value!(b, K_JL_CALL, Literal(Core.:(===)), d, Literal(k); type = Bool)

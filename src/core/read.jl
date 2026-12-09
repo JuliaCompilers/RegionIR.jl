@@ -221,6 +221,8 @@ end
     ResultOf(op, k)
 
 The definition of a value that is result `k` of operation `op` (see [`def`](@ref)).
+`d.op` and `d.k` are what a client reads; the constructor and the field order are not
+part of the API.
 """
 struct ResultOf
     op::Op
@@ -232,6 +234,8 @@ end
 The definition of a value that is argument `k` of `region` (see [`def`](@ref)): of the
 function for [`ROOT`](@ref), of a block of a `cfg`, of a loop's body (the first argument
 of an `scf.for` body is its induction variable, which the loop produces itself).
+`d.region` and `d.k` are what a client reads; the constructor and the field order are not
+part of the API.
 """
 struct ArgumentOf
     region::Region
@@ -412,6 +416,25 @@ function effects(ir::IR, op::Op)
     return (; removable, speculatable = false, repeatable = t.repeatable, memory = m)
 end
 
+# `effects(ir, op).removable`, for DCE and `removable`, which ask nothing else: a summary
+# given as a function may answer it alone for less (`summary_removable`).
+function removable_effect(ir::IR, op::Op)
+    s = kindinfo(ir.op_kind[op.id]).summary
+    if s isa NamedTuple
+        s.removable || return false
+        for o in all_words(ir, op)
+            evaluation(ir, o) === nothing || return false
+        end
+        return true
+    end
+    return summary_removable(s, ir, op)::Bool
+end
+
+# The `removable` field of what summary function `s` answers for `op`: a layer adds a
+# method for a summary that can answer it without computing the other fields.
+summary_removable(@nospecialize(s), ir::IR, op::Op) =
+    checked_summary(ir, op, s(ir, op)).removable
+
 # What evaluating operand `o` where it is used does besides giving a value: `:read` for a
 # binding its layer does not prove to be data, or for a literal its layer reads a global
 # for; `:code` for a literal its layer runs as code; `nothing` for a value, a token or
@@ -460,7 +483,10 @@ terminates. For a Julia statement it means what Julia's own optimizer would eras
 inference found it effect-free and nothrow (and, from Julia 1.12, terminating) and it
 does not end in `Union{}`. Inference on Julia 1.11 records no termination and its
 optimizer erases without it, so there an unused statement that might not terminate is
-removable too. Removability licenses deletion only: it says nothing about hoisting,
+removable too. A Julia call whose callee and operand types prove it total (`===`, the
+integer intrinsics that cannot throw, shifts, `sext_int`/`zext_int`/`trunc_int` between
+fixed-width integers, see [`speculatable`](@ref)) on operands that are values or data is
+removable without flags, so a call a pass creates needs none. Removability licenses deletion only: it says nothing about hoisting,
 speculating or repeating the operation. An operation that owns
 regions is removable only if everything nested in it is, terminators included (their
 effects speak of what they do besides the transfer, such as evaluating a binding they pass
@@ -471,13 +497,13 @@ removable.
 function removable(ir::IR, op::Op)
     checkop(ir, op)
     isterminator(ir.op_kind[op.id]) && return false
-    effects(ir, op).removable || return false
+    removable_effect(ir, op) || return false
     ir.op_regions[op.id] == 0 && return true
     ok = true
     for r in regions(ir, op)
         walk(ir, r) do inner
             ok || return
-            ok = effects(ir, inner).removable &&
+            ok = removable_effect(ir, inner) &&
                  (!isterminator(ir.op_kind[inner.id]) || stays_inside(ir, inner, op))
         end
         ok || return false
@@ -491,9 +517,14 @@ end
 Whether `op` may also run where it did not run before (hoisted out of a branch or a loop),
 and then gives the same result as where it did ([`effects`](@ref)). An operation that owns
 regions is not speculatable. Julia's statements are speculatable only where the kind and
-the operand types prove it (total intrinsics, `===`, a bits field of an immutable object,
-a value statement of a literal or a constant), never from inference's flags, which hold
-where it saw the statement, and only where every operand is a value or data (a binding the
+the operand types prove it, never from inference's flags, which hold where it saw the
+statement: a call of `===`; of an integer intrinsic that cannot throw (`add_int`,
+`sub_int`, `mul_int`, `and_int`, `or_int`, `xor_int`, `neg_int`, `not_int` and the
+comparisons) on operands of one primitive type; of a shift (`shl_int`, `lshr_int`,
+`ashr_int`) of a fixed-width integer by a fixed-width integer count no wider; of
+`sext_int`/`zext_int` (`trunc_int`) to a constant fixed-width integer type wider
+(narrower) than its fixed-width integer operand; a read of a bits field of an immutable
+object; a value statement of a literal or a constant. And only where every operand is a value or data (a binding the
 Julia layer proves constant and silent over the IR's worlds, see [`effects`](@ref)). It
 says nothing about memory order (whether moving `op`
 across another conflicts, see [`interferes`](@ref)), nor about whether its operands are

@@ -51,7 +51,7 @@ A literal operand: the Julia object `x`, interned by `===`. Any object can be a 
 including a `GlobalRef` or an `SSAValue`, which as literals are data and never a binding
 reference or a use. It may not hold an IR handle: one that does is refused when it is
 first given to the IR, and if a mutable object it holds comes to hold one afterwards,
-[`verify`](@ref) reports it.
+[`verify`](@ref) reports it. `l.value` is the object, quoted as it was found.
 """
 struct Literal
     value::Any
@@ -62,7 +62,19 @@ Base.hash(a::Literal, h::UInt) = hash(objectid(a.value), h)
 """
     Absent()
 
-An input that no path defines.
+An input that this path supplies no definition for: an edge whose predecessor in the
+source defined nothing for the slot (Julia's phi without that edge, which export
+restores). It is not a value, and it is not "any value": where the slot's value is
+observed on that path (an `@isdefined`, a read that throws `UndefVarError`), the
+program says what happens. So a pass may replace a slot by its one defined input only
+where that is proved: where the lift built the padding itself and knows that no path
+that supplies none observes the slot, or where a guarded projection is shown to be the
+same value or plain literal on every defined input, visible at every use and claiming no
+more than the slot (the Julia layer's `aliasable`). An emitter whose target needs a value
+on every edge (MLIR's `scf.yield`) chooses its own filler for an absent input, knowing
+its types, where it can show the filler is never observed (the slot is read only under
+a guard that a defined input reached it), or keeps the undefined state its target can
+express.
 """
 struct Absent end
 
@@ -71,7 +83,7 @@ struct Absent end
 
 A reference to an operation that is not an SSA use: it is not subject to visibility and
 is not in the use index, but traversal, cloning and erasure see it. Only operand roles
-declared as tokens accept one.
+declared as tokens accept one. `t.op` is the operation it names.
 """
 struct Token
     op::Op

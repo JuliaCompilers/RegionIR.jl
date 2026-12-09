@@ -49,23 +49,38 @@ const STABLE = UInt32(CC.IR_FLAG_CONSISTENT | CC.IR_FLAG_EFFECT_FREE)
 const julia_unknown = (; removable = false, speculatable = false, repeatable = false,
                        memory = :write)
 
-# What a call does. Speculation needs a proof that holds wherever the call runs, which
-# imported flags are not (they may rest on a test that dominated the call): the callee
-# and the operand types give it (`movable`). Inference's consistency and effect-freedom
-# say the call gives the same result for the same operands, without effects; a removable
-# one of those, or a movable one, touches no memory. (`effects` adds what evaluating a
+# What a call does. A call that is total, deterministic and independent of memory
+# (`call_proof`: the callee, the number of arguments and the operand types prove it) on operands
+# none of which is evaluated in place is removable (unless it is typed `Union{}`, so never
+# returns), speculatable, repeatable and touches no memory, whoever made it: such a proof
+# holds wherever the call runs, which imported flags do not (they may rest on a test that
+# dominated the call). A bits-field read of an immutable object is speculatable too.
+# Otherwise inference's flags answer: removable as for any statement, and consistency
+# and effect-freedom say the call gives the same result for the same operands, without
+# effects; a removable one of those touches no memory. (`effects` adds what evaluating a
 # binding, a binding partition or an expression among the operands does.)
 function julia_call_summary(ir::IR, op::Op)
     ir.ext isa JuliaInfo || return julia_unknown       # no facts: claim nothing
+    p = call_proof(ir, op)
+    proved = p != NO_PROOF && !evaluates(ir, op)
+    if proved && p == TOTAL_CALL
+        removable = !any(v -> type(ir, v) === Union{}, results(ir, op))
+        return (; removable, speculatable = true, repeatable = true, memory = :none)
+    end
     removable = julia_removable(ir, op)
-    # (a call whose callee or an argument is evaluated in place, such as a binding that
-    # is not data, is never speculated, see `effects`: the proof is not made, and the
-    # memory class rests on inference's flags alone)
-    speculatable = movable(ir, op) && all(o -> evaluation(ir, o) === nothing, words(ir, op))
+    speculatable = proved                               # (a bits-field read)
     repeatable = ir.op_flags[op.id] & STABLE == STABLE
     memory = speculatable || repeatable && removable ? :none : :write
     return (; removable, speculatable, repeatable, memory)
 end
+
+# The `removable` field of `julia_call_summary`, which DCE asks of every call: inference's
+# flags first, which answer for most imported calls without the proof.
+summary_removable(::typeof(julia_call_summary), ir::IR, op::Op) =
+    ir.ext isa JuliaInfo &&
+    (julia_removable(ir, op) ||
+     call_proof(ir, op) == TOTAL_CALL && !evaluates(ir, op) &&
+     !any(v -> type(ir, v) === Union{}, results(ir, op)))
 
 # A `pi` only refines its value's type, which rests on where it is: no memory, but never
 # speculatable.
@@ -111,6 +126,10 @@ const K_JL_CALL = Kind(:julia, :call)
 const K_JL_LEAVE = Kind(:julia, :leave)
 const K_JL_THE_EXCEPTION = Kind(:julia, :the_exception)
 const K_JL_GC_PRESERVE_BEGIN = Kind(:julia, :gc_preserve_begin)
+const K_JL_GC_PRESERVE_END = Kind(:julia, :gc_preserve_end)
+const K_JL_ISDEFINED = Kind(:julia, :isdefined)
+const K_JL_THROW_UNDEF_IF_NOT = Kind(:julia, :throw_undef_if_not)
+const K_JL_ASSIGN = Kind(:julia, :assign)
 
 # `invoke` keeps its target (a `MethodInstance` or `CodeInstance`) as an attribute; its
 # operands are those of a call. `invoke_modify` is the same shape.

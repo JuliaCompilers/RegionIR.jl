@@ -215,6 +215,128 @@ end
 
 binding_read(::JuliaInfo, ir::IR, id::Int32) = data_binding(ir, id) ? nothing : :read
 
+# Whether Julia's IR verifier (`verify_ir`, its `check_op`) takes binding `g` as an
+# operand in a value position (a call's callee or argument, a phi's input, a returned
+# value, ...) of IR valid over `worlds`. Its rule differs by version:
+@static if isdefined(CC, :value_position_globalref_from_lowering)
+    # 1.14 on: a world-1 constant, or a constant of a top module (`Core`, `Base`)
+    value_binding(g::GlobalRef, worlds) = CC.world1_const(g) ||
+        CC.value_position_globalref_from_lowering(g) && CC.is_const_globalref_now(g)
+elseif VERSION >= v"1.12-"
+    # 1.12, 1.13: `Core`, `Base`, or a constant defined in every world of the IR
+    function value_binding(g::GlobalRef, worlds)
+        (g.mod === Core || g.mod === Base) && return true
+        if worlds === nothing
+            w = Base.get_world_counter()
+            worlds = CC.WorldRange(w, w)
+        end
+        found, alldef = CC.scan_leaf_partitions(nothing, g,
+                                                CC.WorldWithRange(CC.min_world(worlds), worlds)) do _, _, bpart
+            CC.is_defined_const_binding(CC.binding_kind(bpart))
+        end
+        return alldef && CC.max_world(found) >= CC.max_world(worlds) &&
+               CC.min_world(found) <= CC.min_world(worlds)
+    end
+else
+    # 1.11: a constant now
+    value_binding(g::GlobalRef, worlds) = isdefined(g.mod, g.name) && isconst(g.mod, g.name)
+end
+
+# The operands of `op` (as indices into `all_words`) that Julia's IR verifier checks as
+# values once exported: all of them, but where the statement is the binding itself (a
+# `julia.value`, a global read of its own), the binding an assignment writes, the
+# function's own entry into a `cfg` at its start (phis on the entry edge are not
+# checked), or Julia skips the statement: `gc_preserve_end`; an `isdefined` of a binding
+# (on 1.11 one with no field); from 1.12 a `throw_undef_if_not` of one, and on 1.11 an
+# assignment from one; up to 1.13 a call whose callee is a binding named `cglobal`; on
+# 1.12 and 1.13 a `leave`, and the operand of what exports as a terminator (`ReturnNode`,
+# `GotoIfNot`, `EnterNode`: a return, a branch, the check of a branch's condition, a
+# try's scope).
+function value_operands(ir::IR, op::Op)
+    k = ir.op_kind[op.id]
+    n = Int(ir.op_nopnd[op.id])
+    nown = Int(ir.op_nown[op.id])
+    ws = all_words(ir, op)
+    (k == K_JL_VALUE || k == K_JL_GC_PRESERVE_END) && return 1:0
+    k == K_CFG && enters_function(ir, op) && return nown+1:n
+    @static if VERSION >= v"1.12-"
+        k == K_JL_ISDEFINED && nown >= 1 && isbinding(ws[1]) && return 1:0
+        k == K_JL_THROW_UNDEF_IF_NOT && nown >= 1 && isbinding(ws[1]) && return 1:0
+    else
+        k == K_JL_ISDEFINED && nown == 1 && isbinding(ws[1]) && return 1:0
+        k == K_JL_ASSIGN && nown >= 2 && isbinding(ws[2]) && return 1:0
+    end
+    k == K_JL_ASSIGN && return 2:n          # (the binding written is not a use)
+    @static if !isdefined(CC, :value_position_globalref_from_lowering)
+        if k == K_JL_CALL && nown >= 1
+            f = ws[1]
+            isbinding(f) && ir.bindings[payload(f)].name === :cglobal && return 1:0
+        end
+    end
+    @static if VERSION >= v"1.12-" && !isdefined(CC, :value_position_globalref_from_lowering)
+        k == K_JL_LEAVE && return 1:0
+        if k == K_RETURN || k == K_IF || k == K_CONDBR || k == K_TRY || k == K_JL_ENTER ||
+           k == K_JL_CHECK_BOOL
+            return nown+1:n                     # (the arguments of its edges are phis')
+        elseif k == K_SCF_CONDITION
+            return 2:n
+        end
+    end
+    return 1:n
+end
+
+# Whether `cfg` is the first thing the function does, so that export makes its entry the
+# function's own (`layout_owner!`): nothing comes before it but cells of the function's
+# region, which are not exported there, and `block`s it starts, which export lays out
+# where they are.
+function enters_function(ir::IR, cfg::Op)
+    op = cfg
+    while true
+        r = ir.op_parent[op.id]
+        p = prev_op(ir, op)
+        while p !== nothing
+            r == ROOT && ir.op_kind[p.id] == K_CELL || return false
+            p = prev_op(ir, p)
+        end
+        r == ROOT && return true
+        op = owner(ir, r)
+        ir.op_kind[op.id] == K_BLOCK || return false
+    end
+end
+
+operand_name(ir::IR, op::Op, i::Int) =
+    i <= ir.op_nown[op.id] ? "operand `$(role_of(kindinfo(ir.op_kind[op.id]), i).name)`" :
+                             "an argument of an edge"
+
+# A binding in a value position that Julia's IR verifier would refuse once exported
+# (`value_binding`), as problems of `verify`: an editor names a known object with a
+# literal, or reads the binding with an operation of its own where the read should run.
+# (The operands of a head that holds only data are literals.) Code that export leaves
+# out, which nothing reaches, is checked as well. An expression among the operands, which
+# the Julia layer evaluates in place (`in_place`), is not checked: a consumer builds such
+# IR on purpose (cuTile's tests), and Julia's own IR holds few (a `static_parameter`
+# before 1.14, the library name of a `foreigncall`).
+function binding_problems!(out::Vector{Pair{Op, String}}, info::JuliaInfo, ir::IR, op::Op,
+                           ok::Dict{Int32, Bool})
+    ws = all_words(ir, op)
+    k = ir.op_kind[op.id]
+    h = get(HEAD_OF, k, nothing)
+    c = h === nothing ? nothing : get(CODECS, h, nothing)
+    c === nothing || c.class == OPERANDS || return        # (literals that are data)
+    for i in value_operands(ir, op)
+        o = @inbounds ws[i]
+        isbinding(o) || continue
+        id = payload(o)
+        k != K_JL_LEAVE &&      # (a `leave` names enters, which no binding is)
+            get!(() -> value_binding(ir.bindings[id], info.valid_worlds), ok, id) && continue
+        g = ir.bindings[id]
+        push!(out, op => "$(operand_name(ir, op, i)) is the binding $g, which Julia $(VERSION.major).$(VERSION.minor) " *
+                         "does not take as a value there: use `Literal(x)` for the object `x` it " *
+                         "names, or read it with a `julia.value` of the binding where the read " *
+                         "should run and use its result")
+    end
+end
+
 """
     operand_type(ir, x) -> Type
 

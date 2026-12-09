@@ -6,6 +6,10 @@
     Op
 
 An operation of an [`IR`](@ref). Terminators are operations too.
+
+Handles of one kind compare with `isless`, so a pass can sort them (`sort(ops)`). The
+order is deterministic for the handles of one `IR` and means nothing else: not
+dominance, not source order, and nothing across two `IR`s.
 """
 struct Op
     id::Int32
@@ -15,7 +19,7 @@ end
     Value
 
 An SSA value: result *k* of an operation, or argument *k* of a region. Function arguments
-are the root region's arguments.
+are the root region's arguments. Ordered as [`Op`](@ref)s are.
 """
 struct Value
     id::Int32
@@ -25,7 +29,7 @@ end
     Region
 
 An ordered list of operations, with arguments, that ends in exactly one terminator.
-Every region except the root is owned by an operation.
+Every region except the root is owned by an operation. Ordered as [`Op`](@ref)s are.
 """
 struct Region
     id::Int32

@@ -237,6 +237,11 @@ end
     verify(ir)
 end
 
+# What `verify` finds besides a binding in a position where Julia's own verifier refuses
+# one: the tests below put bindings that are not data there on purpose.
+beyond_bindings(ir) =
+    filter(i -> !occursin("does not take as a value", i.message), verify(ir; throw = false))
+
 @testset "a binding read stays" begin
     # a dead operation of a kind that claims removability for its action
     ir = IR([Int])
@@ -278,9 +283,9 @@ end
             yield!(e, x, x)
         end
         return!(b, results(ir, iff)[2])
-        verify(ir)
+        @test isempty(beyond_bindings(ir))
         @test dce!(ir) == (; ops = 0, slots)
-        @test isempty(verify(ir; throw = false))
+        @test isempty(beyond_bindings(ir))
     end
     # a loop carry fed by it on the back edge stays too
     ir = IR([Int, Bool])
