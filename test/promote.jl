@@ -4,7 +4,7 @@
 # its PLAN.md §1 and §8, and its tests).
 
 using RegionIR: IR, Op, ROOT, kind, ops, regions, arguments, results, operands, terminator,
-                attributes, walk, verify, structurize, expand_loops!, promote_loops!,
+                attributes, walk, verify, structurize, expand_loops!, promote_loops!, operand,
                 Builder, add!, value!, yield!, return!, Literal, completion, entry,
                 K_SCF_FOR, K_SCF_WHILE, K_SCF_CONDITION, K_LOOP, K_IF, K_YIELD, K_BREAK,
                 K_CONTINUE, K_UNREACHABLE, K_JL_CALL
@@ -512,6 +512,9 @@ end
         @test all(inclusive_flags(ir))
         @test promoted_matches(f, inputs)
     end
+    # the loops start from the range's first element, not from the guard's result
+    ir = promoted(nested_dep, Tuple{Int})
+    @test [operand(ir, op, :lower) for op in pr_ops(ir, K_SCF_FOR)] == [Literal(1), Literal(1)]
 end
 
 # Julia 1.15 tests a `StepRange` for emptiness on its endpoints (`_isemptyrange`) and

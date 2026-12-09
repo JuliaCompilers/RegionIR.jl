@@ -861,6 +861,18 @@ function for_from_loop!(ir::IR, lp::Op)
         end
     end
 
+    # The loop runs only on the guard's entered arm, where `lower` is the range's first
+    # element: start from that when it is visible at the loop and read nothing in place,
+    # so that a consumer lowering the loop sees a constant start as one.
+    start = lower
+    if guard !== nothing
+        x = initial(lower)
+        if (x isa Literal || x isa Value && encloses(ir, def_region(ir, x), ir.op_parent[guard[1].id])) &&
+           !evaluated(ir, x) && operand_type(ir, x) === T
+            start = x
+        end
+    end
+
     # rewrite
     loc = ir.op_loc[lp.id]
     hoist === nothing || move!(ir, hoist, before(lp))
@@ -868,7 +880,7 @@ function for_from_loop!(ir::IR, lp::Op)
     types = Any[type(ir, args[j]) for j in carried]
     # the loop is where the exit test was, its yield where the increment was: expansion
     # puts what it makes of them there
-    fo = add!(b, K_SCF_FOR, lower, upper, Literal(st), init[carried]...; types, regions = 1,
+    fo = add!(b, K_SCF_FOR, start, upper, Literal(st), init[carried]...; types, regions = 1,
               region_args = (Any[T, types...],), attributes = (; inclusive = true),
               loc = ir.op_loc[c.id])
     fbody = region(ir, fo, :body)
