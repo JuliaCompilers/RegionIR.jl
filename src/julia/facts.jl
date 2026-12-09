@@ -7,10 +7,9 @@
 # again.
 
 # `IR_FLAG_UNUSED` says a statement's result has no use. It describes the IR rather than
-# the value, so the layer does not keep it as a flag: where import finds it, it is
-# recorded apart, and export sets it again only if the statement's values still have no
-# use (Julia's `irinterp` deletes a removable statement so flagged, used or not). Export
-# never copies it from an operation's flags.
+# the value, and an edit can make it false (Julia's `irinterp` deletes a removable
+# statement so flagged, used or not): import strips it and export never sets it, not even
+# from an operation's flags.
 const UNUSED_FLAG = isdefined(CC, :IR_FLAG_UNUSED) ? UInt32(CC.IR_FLAG_UNUSED) : UInt32(0)
 
 # What the layer knows an operand to be, as a lattice element; `nothing` for absent. An
@@ -44,25 +43,21 @@ end
 
 # A call's call info rests on its callee and operands. A replaced operation keeps
 # nothing that inference or import said about the statement it was: no call info,
-# terminator type, `GotoNode` origin or unused mark. (Which statement it was imported from
-# stays: `imported_statement` answers for the life of the id.)
+# terminator type or `GotoNode` origin.
 function drop_facts!(info::JuliaInfo, ir::IR, op::Op, fits::Bool)
     delete!(info.info, op)
     fits && return
     delete!(info.stmt_type, op)
     delete!(info.goto, op)
-    delete!(info.unused, op)
     return
 end
 
-# A redefined value keeps no lattice element, nor the flags and unused mark of the phi
-# it stood for (its location, like an operation's import origin, stays); a retyped one
-# keeps a lattice element within its new type (any type: one from another type system
-# is not a Julia lattice's).
+# A redefined value keeps no lattice element, nor the flags of the phi it stood for (its
+# location stays); a retyped one keeps a lattice element within its new type (any type:
+# one from another type system is not a Julia lattice's).
 function drop_facts!(info::JuliaInfo, ir::IR, v::Value, fits::Bool)
     if !fits
         delete!(info.arg_flags, v)
-        delete!(info.arg_unused, v)
     end
     l = info.lattice[v]
     l === nothing && return
@@ -70,22 +65,6 @@ function drop_facts!(info::JuliaInfo, ir::IR, v::Value, fits::Bool)
     fits && T isa Type && CC.widenconst(l) <: T && return
     info.lattice[v] = nothing
     return
-end
-
-# The values something uses, phic tokens included (they name an upsilon, whose value
-# the phic takes; a `pop_exception`'s token names a handler, not a value).
-function used_values(ir::IR)
-    used = falses(nvalues(ir))
-    walk(ir) do op
-        for o in all_words(ir, op)
-            if isvalue(o)
-                used[value(o).id] = true
-            elseif istoken(o) && ir.op_kind[token(o).id] == K_JL_UPSILON
-                foreach(v -> used[v.id] = true, results(ir, token(o)))
-            end
-        end
-    end
-    return used
 end
 
 # A block argument with one input is replaced by it (by a lift) only where the input is a
@@ -113,27 +92,13 @@ carriable(info::JuliaInfo, ir::IR, v::Value) =
 # constant over the IR's worlds; any other binding, and an expression Julia evaluates in
 # place of an argument (`static_parameter`), is first evaluated into a value just before
 # the original, which then preserves that value.
-function rematerializable(info::JuliaInfo, ir::IR, v::Value)
-    d = ir.val_def[v.id]
-    d > 0 && ir.op_kind[d] == K_JL_GC_PRESERVE_BEGIN || return false
-    return all(o -> isvalue(o) || isbinding(o) || isliteral(o) && evaluable(ir, o),
-               words(ir, Op(d)))
-end
-
-# A literal operand that is data, or an expression that a statement of its own can
-# evaluate (one whose arguments are all fields).
-function evaluable(ir::IR, o::Operand)
-    x = literal(ir, o)
-    x isa Expr || return true
-    c = get(CODECS, x.head, nothing)
-    return c !== nothing && c.class == FIELDS
-end
-
 function rematerialize!(info::JuliaInfo, b::Builder, v::Value)
     ir = b.ir
-    rematerializable(info, ir, v) || return nothing
     d = ir.val_def[v.id]
+    d > 0 && ir.op_kind[d] == K_JL_GC_PRESERVE_BEGIN || return nothing
     def = Op(d)
+    all(o -> isvalue(o) || isbinding(o) || isliteral(o) && evaluable(ir, o),
+        words(ir, def)) || return nothing
     os = collect(words(ir, def))
     for (i, o) in enumerate(os)
         before_def = Builder(ir, before(def); loc = ir.op_loc[d])
@@ -151,6 +116,15 @@ function rematerialize!(info::JuliaInfo, b::Builder, v::Value)
     end
     return value!(b, K_JL_GC_PRESERVE_BEGIN, os...; type = type(ir, v),
                   flags = ir.op_flags[d], loc = ir.op_loc[d])
+end
+
+# A literal operand that is data, or an expression that a statement of its own can
+# evaluate (one whose arguments are all fields).
+function evaluable(ir::IR, o::Operand)
+    x = literal(ir, o)
+    x isa Expr || return true
+    c = get(CODECS, x.head, nothing)
+    return c !== nothing && c.class == FIELDS
 end
 
 # The multiplexer's dispatch: `d === k`, a builtin call that has no effect and cannot

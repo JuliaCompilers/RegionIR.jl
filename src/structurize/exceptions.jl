@@ -40,14 +40,6 @@
 # try's continuation. A block of H that returns, in a loop it does not continue, has the
 # return split off, so that the return follows the loop.
 
-"""
-    adopt_handler!(ext, ir, from::Op, to::Op)
-
-Told, by a lift, that `try` `to` takes the place of the handler-installing terminator
-`from`: the layer moves what it keeps about `from` to `to`.
-"""
-adopt_handler!(@nospecialize(ext), ir::IR, from::Op, to::Op) = nothing
-
 """What the lifts know about a `cfg`'s handlers once `take_handlers!` ran."""
 mutable struct Handlers
     pops::Dict{Region, Vector{Op}}      # the handlers each block removes at its end,
@@ -255,26 +247,13 @@ function eh_graph(ir::IR, H::Handlers, blocks::Vector{Region}, index::BlockIndex
                                      stack[b][1:end-length(get(H.pops, blocks[b], Op[]))]
                                      for b in 1:n]
     plain = Dict(h => copy(body) for (h, body) in loops)
-    innermost(b) = innermost_loop_body(plain, b)
-    # the trys, the innermost first (an inner try's block is deeper in the dominator
-    # tree), so that the handler of an outer one holds the inner ones whole
-    # (by walking the tree: a block made by normalization comes after the blocks it
-    # dominates in number)
-    ddepth = zeros(Int, n)
-    w = [1]
-    while !isempty(w)
-        x = pop!(w)
-        for c in children[x]
-            ddepth[c] = ddepth[x] + 1
-            push!(w, c)
-        end
-    end
     blocks_of = Dict{Int, Op}()
     for b in 1:n
         stack[b] === nothing && continue
         t = terminator(ir, blocks[b])
         t !== nothing && haskey(H.tokens, t) && (blocks_of[b] = t)
     end
+    depth = Dict(b => domdepth(idom, b) for b in keys(blocks_of))
     cont_of = Dict{Int, Int}()          # K => B
     for (b, t) in blocks_of
         haskey(H.cont, t) && H.cont[t] != NO_REGION && haskey(index, H.cont[t]) &&
@@ -283,20 +262,24 @@ function eh_graph(ir::IR, H::Handlers, blocks::Vector{Region}, index::BlockIndex
     # The loop a try is in: the innermost one around its block, or, for a try in the
     # handler of another (whose handler block a loop need not contain), that one's.
     function around(b)
-        l = innermost(b)
-        l === nothing || return l
+        l = innermost_loop(plain, b)
+        l === nothing || return l[2]
         best = 0
         for (u, tu) in blocks_of
             es = edges(ir, tu)
             length(es) == 2 || continue
             Cu = index[entry_region(target(ir, es[2]))]
-            u != b && dominates(idom, Cu, b) && (best == 0 || ddepth[u] > ddepth[best]) && (best = u)
+            u != b && dominates(idom, Cu, b) &&
+                (best == 0 || depth[u] > depth[best]) && (best = u)
         end
         return best == 0 ? nothing : around(best)
     end
     tries = Dict{Int, TryInfo}()
-    # (the trys with a continuation first: their handlers do not depend on the others)
-    for b in sort!(collect(keys(blocks_of)); by = b -> (!haskey(H.cont, blocks_of[b]), -ddepth[b]))
+    # the trys, the innermost first (an inner try's block is deeper in the dominator
+    # tree), so that the handler of an outer one holds the inner ones whole; those with
+    # a continuation before the others, whose handlers do not depend on them
+    for b in sort!(collect(keys(blocks_of));
+                   by = b -> (!haskey(H.cont, blocks_of[b]), -depth[b]))
         t = blocks_of[b]
         es = edges(ir, t)
         body = index[entry_region(target(ir, es[1]))]
@@ -463,7 +446,7 @@ function normalize_trys!(ir::IR, cfg::Op, H::Handlers; once::Bool = false)
         pending = [ti for ti in values(g.eh.tries) if !haskey(H.cont, ti.enter)]
         isempty(pending) && return nmux
         # the innermost first: an inner try's block is deeper in the dominator tree
-        ti = pending[argmax([domdepth(g, ti.block) for ti in pending])]
+        ti = pending[argmax([domdepth(g.idom, ti.block) for ti in pending])]
         # a block of the handler that returns, in a loop it does not continue (the
         # handler block, or one that names the handler): the return follows the try,
         # so that it leaves the loop through its exit
@@ -518,22 +501,14 @@ function normalize_trys!(ir::IR, cfg::Op, H::Handlers; once::Bool = false)
     return nmux
 end
 
-function domdepth(g, b::Int)
+# The depth of block `b` in the dominator tree `idom`.
+function domdepth(idom::Vector{Int}, b::Int)
     d = 0
     while b != 1
-        b = g.idom[b]
+        b = idom[b]
         d += 1
     end
     return d
-end
-
-# The smallest of `loops` that holds block `b`, or `nothing`.
-function innermost_loop_body(loops::Dict{Int, Set{Int}}, b::Int)
-    best = nothing
-    for body in values(loops)
-        b in body && (best === nothing || length(body) < length(best)) && (best = body)
-    end
-    return best
 end
 
 # The reduce form for a try's continuation K: each value defined in the try's body or
@@ -560,13 +535,12 @@ function reduce_try!(ir::IR, cfg::Op, H::Handlers, enter::Op)
     # a value that may not cross a transfer (`carriable`) is evaluated again where it is
     # read instead, if the layer can (`rematerialize!`); what that reads is read there
     for v in filter(v -> !carriable(ir.ext, ir, v), escaping)
-        rematerializable(ir.ext, ir, v) ||
-            eh_error(ir, "$v may not cross a transfer out of the try, and the layer cannot " *
-                         "evaluate it again", Op(ir.val_def[v.id] > 0 ? ir.val_def[v.id] : 0))
         for y in past, (op, i) in block_words(ir, g.blocks[y])
             o = word(ir, op, i)
             isvalue(o) && value(o) == v || continue
             w = rematerialize!(ir.ext, Builder(ir, before(op); loc = ir.op_loc[op.id]), v)
+            w === nothing && eh_error(ir, "$v may not cross a transfer out of the try, and " *
+                                          "the layer cannot evaluate it again", op)
             write_word!(ir, Use(op, i), Operand(w))
         end
     end
@@ -624,10 +598,9 @@ function carry_try_values!(ir::IR)
     while k <= length(late)
         op, i, v = late[k]
         if !carriable(ir.ext, ir, v)
-            rematerializable(ir.ext, ir, v) ||
-                eh_error(ir, "$v may not cross a transfer out of its try, and the layer " *
-                             "cannot evaluate it again", op)
             w = rematerialize!(ir.ext, Builder(ir, before(op); loc = ir.op_loc[op.id]), v)
+            w === nothing && eh_error(ir, "$v may not cross a transfer out of its try, and " *
+                                          "the layer cannot evaluate it again", op)
             setoperand!(ir, Use(op, i), w)
             d = Op(ir.val_def[w.id])
             for (j, o) in enumerate(all_words(ir, d))

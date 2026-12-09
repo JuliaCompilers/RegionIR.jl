@@ -5,8 +5,7 @@ const EH_KINDS = (K_JL_ENTER, K_JL_LEAVE, K_JL_POP_EXCEPTION, K_JL_THE_EXCEPTION
                   K_JL_UPSILON, K_JL_PHIC)
 
 """
-    lift!(ir; profile=:exits, islands=:forbid, promote=profile === :single_exit)
-        -> Union{LiftStats, Nothing}
+    lift!(ir; profile=:exits, promote=profile === :single_exit) -> LiftStats
 
 Lift imported IR (in `:cfg` form) to `profile`, `:exits` or `:single_exit`. Irreducible
 control flow is made reducible with multiplexers (counted in `LiftStats.muxes`), whose
@@ -15,17 +14,13 @@ also routes multi-entry continuations, multi-exit loops and the exits of each tr
 through multiplexers. Exception handling becomes `try`s and cells (see
 src/structurize/exceptions.jl and src/julia/exceptions.jl); under `:exits`, a value
 defined in a protected body and read after its `try` leaves through the try's results
-(counted in `LiftStats.try_carries`). With `islands=:allow`, irreducible control flow
-is kept as one `cfg` island (returning `nothing`); otherwise it gets multiplexers.
-Exception handling a lift cannot structure is a [`LiftError`](@ref), found while
-lifting: `ir` is then partly lifted, and only good for diagnosis ([`structurize`](@ref)
-imports again for its island). With `promote`, which only
-`:single_exit` takes, its loops then become `scf.while` and `scf.for` where that is
-proved to do the same ([`promote_loops!`](@ref)).
+(counted in `LiftStats.try_carries`). Exception handling a lift cannot structure is a
+[`LiftError`](@ref), found while lifting: `ir` is then partly lifted, and only good for
+diagnosis. With `promote`, which only `:single_exit` takes, its loops then become
+`scf.while` and `scf.for` where that is proved to do the same ([`promote_loops!`](@ref)).
 """
-function lift!(ir::IR; profile::Symbol = :exits, islands::Symbol = :forbid,
-               promote::Bool = profile === :single_exit)
-    check_profile_args(profile, islands, promote)
+function lift!(ir::IR; profile::Symbol = :exits, promote::Bool = profile === :single_exit)
+    check_profile_args(profile, promote)
     profile in (:exits, :single_exit) ||
         throw(ArgumentError("lift! lifts to :exits or :single_exit, not :$profile"))
     os = collect(ops(ir, ROOT))
@@ -39,7 +34,6 @@ function lift!(ir::IR; profile::Symbol = :exits, islands::Symbol = :forbid,
     a = CFGBlocks(ir, cfg)
     check_terminators(ir, a; handlers = julia_enters(ir, cfg))
     reducible = isreducible(a)
-    !reducible && islands === :allow && return nothing
     st = batch!(ir) do
         H = eh === nothing ? nothing : prepare_handlers!(ir, cfg)
         if profile === :single_exit
@@ -59,8 +53,7 @@ function lift!(ir::IR; profile::Symbol = :exits, islands::Symbol = :forbid,
 end
 
 """
-    structurize(code::IRCode; profile=:exits, islands=:forbid,
-                promote=profile === :single_exit) -> IR
+    structurize(code::IRCode; profile=:exits, promote=profile === :single_exit) -> IR
 
 Import `code` and bring it to `profile`, verifying the result:
 
@@ -76,37 +69,28 @@ Import `code` and bring it to `profile`, verifying the result:
 Irreducible control flow is made reducible first, with multiplexers that dispatch on a
 discriminator. Exception handling becomes `try`s, whose handlers read what crosses into
 them from cells. Exception handling the lift cannot structure is a
-[`LiftError`](@ref). With `islands=:allow`, a function with irreducible control flow, or
-with exception handling that is not lifted, stays one unstructured `cfg` island instead.
+[`LiftError`](@ref) (a caller that can take the `:cfg` form instead asks for it).
 """
-function structurize(code::CC.IRCode; profile::Symbol = :exits, islands::Symbol = :forbid,
+function structurize(code::CC.IRCode; profile::Symbol = :exits,
                      promote::Bool = profile === :single_exit)
-    check_profile_args(profile, islands, promote)
+    check_profile_args(profile, promote)
     ir = IR(code)
-    if profile !== :cfg
-        try
-            lift!(ir; profile, islands, promote)
-        catch err
-            # the lift may have changed `ir` before it found what it cannot structure
-            islands === :allow && err isa LiftError && err.reason === :exceptions || rethrow()
-            ir = IR(code)
-        end
-    end
-    verify(ir; profile, islands)
+    profile === :cfg || lift!(ir; profile, promote)
+    verify(ir; profile)
     return ir
 end
 
 """
-    code_structured(f, argtypes; profile=:exits, islands=:forbid,
-                    promote=profile === :single_exit, kwargs...) -> Vector{Pair{IR, Any}}
+    code_structured(f, argtypes; profile=:exits, promote=profile === :single_exit,
+                    kwargs...) -> Vector{Pair{IR, Any}}
 
 [`structurize`](@ref) the result of `Base.code_ircode(f, argtypes; kwargs...)`: one `IR`
 and return type per matching method.
 """
 function code_structured(@nospecialize(f), @nospecialize(argtypes = Tuple);
-                         profile::Symbol = :exits, islands::Symbol = :forbid,
-                         promote::Bool = profile === :single_exit, kwargs...)
-    return Pair{IR, Any}[structurize(code; profile, islands, promote) => rt
+                         profile::Symbol = :exits, promote::Bool = profile === :single_exit,
+                         kwargs...)
+    return Pair{IR, Any}[structurize(code; profile, promote) => rt
                          for (code, rt) in Base.code_ircode(f, argtypes; kwargs...)]
 end
 

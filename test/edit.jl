@@ -1232,20 +1232,17 @@ end
     r = IR(current_worlds(code))
     call, res = parts(r)
     julia_info(r).info[call] = EditTestInfo()
-    stmt = RegionIR.imported_statement(r, call)
     @test replace!(r, call, K_JL_CALL, GlobalRef(Base, :add_int),
                    operands(r, call)[2], Literal(2)) === call
     @test def(r, res) == ResultOf(call, 1) && type(r, res) === Int
     @test lattice(r, res) === Int && known_constant(r, res) === nothing
     @test julia_info(r).info[call] === CC.NoCallInfo()
     @test RegionIR.flags(r, call) == 0
-    @test stmt !== nothing && RegionIR.imported_statement(r, call) == stmt
-    # ... nor the flags and unused mark of a phi its result stood for
+    # ... nor the flags of a phi its result stood for
     info = julia_info(r)
     info.arg_flags[res] = UInt32(0x10)
-    info.arg_unused[res] = true
     replace!(r, call, K_JL_CALL, (o for o in operands(r, call))...)
-    @test !haskey(info.arg_flags, res) && !haskey(info.arg_unused, res)
+    @test !haskey(info.arg_flags, res)
     back = CC.IRCode(r)
     CC.verify_ir(back)
     @test back.stmts.type[4] === Int && execute(back, true) == 3
@@ -1272,15 +1269,16 @@ end
     settype!(re, v, Val{:tile})
     @test lattice(re, v) === Val{:tile}
 
-    # `IR_FLAG_UNUSED` is not a flag of the IR: export sets it where the value is unused,
-    # and never copies it from an operation's flags
+    # `IR_FLAG_UNUSED` is not a flag of the IR: import strips it, and export never sets
+    # it, not even from an operation's flags, so a value an edit made used is not
+    # exported as unused
     uc = build_ir([(stmts = [(Expr(:call, GlobalRef(Base, :add_int), Argument(2), 1), Int),
                              (ReturnNode(Argument(2)), Any)], succs = Int[])], Any[Tuple{}, Int])
     uc.stmts.flag[1] = UInt32(CC.IR_FLAGS_EFFECTS) | RegionIR.UNUSED_FLAG
     r = IR(current_worlds(uc))
     call = only(ops_of(r, K_JL_CALL))
     @test RegionIR.flags(r, call) & RegionIR.UNUSED_FLAG == 0
-    @test CC.IRCode(r).stmts.flag[1] & RegionIR.UNUSED_FLAG != 0
+    @test CC.IRCode(r).stmts.flag[1] == CC.IR_FLAGS_EFFECTS
     ret = terminator(r, ROOT)
     ret = RegionIR.kind(r, ret) == RegionIR.K_RETURN ? ret :
           terminator(r, only(regions(r, first(ops(r, ROOT)))))
@@ -1291,13 +1289,14 @@ end
     replace!(r, call, K_JL_CALL, (o for o in operands(r, call))...;
              flags = RegionIR.UNUSED_FLAG | UInt32(CC.IR_FLAGS_EFFECTS))
     @test CC.IRCode(r).stmts.flag[1] & RegionIR.UNUSED_FLAG == 0
-    # a replacement is not the statement import marked unused, nor a terminator's type
-    # or `GotoNode`
+    # ... nor from the flags of the phi a block argument stands for
+    r = IR(current_worlds(code))
+    v = only(arguments(r, regions(r, first(ops(r, ROOT)))[3]))
+    julia_info(r).arg_flags[v] |= RegionIR.UNUSED_FLAG
+    back = CC.IRCode(r)
+    @test back.stmts.stmt[3] isa PhiNode && back.stmts.flag[3] & RegionIR.UNUSED_FLAG == 0
+    # a replacement is not a terminator's type or `GotoNode`
     r = IR(current_worlds(uc))
-    call = only(ops_of(r, K_JL_CALL))
-    @test CC.IRCode(r).stmts.flag[1] & RegionIR.UNUSED_FLAG != 0
-    replace!(r, call, K_JL_CALL, (o for o in operands(r, call))...)
-    @test CC.IRCode(r).stmts.flag[1] & RegionIR.UNUSED_FLAG == 0
     info = julia_info(r)
     ret = terminator(r, ROOT)
     ret = RegionIR.kind(r, ret) == RegionIR.K_RETURN ? ret :

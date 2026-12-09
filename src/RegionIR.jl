@@ -2,31 +2,24 @@ module RegionIR
 
 # Nothing is exported: names such as `kind`, `type` and `entry` are too generic to put in
 # a user's namespace. The public API is declared below.
-public IR, Op, Value, Region, Use, Edge, Target, Kind,
-       Literal, Absent, Token, OpMap, ValueMap,
-       entry, completion, function_exit, isentry, iscompletion, isexit,
+public IR, Op, Value, Region, Use, Edge, Target, Kind, Literal, Absent, Token, OpMap,
+       ValueMap, entry, completion, function_exit, isentry, iscompletion, isexit,
        entry_region, completed_op,
-       kind, operands, operand, results, attributes, regions, region, owner,
-       parent_region, arguments, ops, terminator, def, ResultOf, ArgumentOf, type, flags,
-       location, encloses, walk, isalive, defining_op, next_op, prev_op, first_op, last_op,
+       kind, operands, operand, results, attributes, regions, region, owner, arguments, ops,
+       terminator, def, ResultOf, ArgumentOf, type, flags, encloses, walk, isalive,
+       defining_op, next_op, prev_op, first_op, ROOT,
        edges, target, signature, incoming, transfers, Transfer, source_op, left_trys,
-       register_kind!, OperandRole, RegionOwner, KindInfo, kindinfo, dialect, kindname,
-       EdgeClass, TerminatorClass, @k_str, isterminator, ownsregions,
-       Position, before, after, at_start, at_end,
-       Builder, add!, build!, value!, result, region_builders,
-       if!, loop!, block!, cfg!, try!, cell!, cell_set!, cell_get!, Cell, yield!, br!, condbr!, continue!, break!, return!,
-       unreachable!,
-       verify, VerifierError, VerifierIssue, ROOT,
+       register_kind!, OperandRole, RegionOwner, @k_str, isterminator, ownsregions,
+       Position, before, after, at_start, at_end, Builder, add!, build!, value!, result,
+       region_builders, return!, verify,
        uses, users, nuses, token_uses,
-       setoperand!, replace_uses!, replace!, replace_terminator!, erase!, move!,
-       move_body!, redirect!, add_input!, settype!, setattributes!, batch!, DEBUG,
-       setlayer!, layer_problems, effects, removable, speculatable, interferes, dce!, cse!, licm!,
-       rewrite!, RewriteRule, @rewrite, @rewriter,
+       setoperand!, replace_uses!, replace!, replace_terminator!, erase!, move!, move_body!,
+       redirect!, add_input!, settype!, setattributes!, batch!, DEBUG,
+       setlayer!, layer_problems, effects, removable, speculatable, interferes,
+       dce!, cse!, licm!, rewrite!, RewriteRule, @rewrite, @rewriter,
        JuliaInfo, julia_info, ImportError, structurize, code_structured, lattice,
-       known_constant, operand_type, callee, source_location, SourceLocation, imported_statement,
-       statement,
-       LiftError, expand_loops!, promote_loops!,
-       add_carry!, remove_carry!, add_payload!, remove_payload!, form_ifelse!
+       known_constant, operand_type, callee, source_location, SourceLocation, statement,
+       LiftError, expand_loops!, promote_loops!, add_carry!, add_payload!, form_ifelse!
 
 # the core: no dependency on the Julia compiler
 include("core/ids.jl")

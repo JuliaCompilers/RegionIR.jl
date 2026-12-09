@@ -297,6 +297,10 @@ end
     k = findfirst(st -> Meta.isexpr(st, :gc_preserve_begin), code.stmts.stmt)
     code.stmts.stmt[k] = Expr(:gc_preserve_begin, Expr(:static_parameter, 1))
     check(nothing, code, [])
+    # an expression that is not one statement of its own: not evaluated again, refused
+    code.stmts.stmt[k] = Expr(:gc_preserve_begin, Expr(:call, GlobalRef(Base, :identity), 1))
+    err = try RegionIR.lift!(IR(code); profile = :single_exit) catch e; e end
+    @test err isa RegionIR.LiftError && contains(err.message, "evaluate it again")
 end
 
 @testset "profile" begin
@@ -326,12 +330,10 @@ end
         end
     end
     code, _ = only(Base.code_ircode(h, Tuple{Int}))
-    for islands in (:forbid, :allow)
-        ir = structurize(code; profile = :single_exit, islands)
-        @test count(op -> kind(ir, op) == RegionIR.K_TRY, all_ops(ir)) == 1
-        @test rt_lower(CC.IRCode(ir))(1) == 2
-        @test rt_lower(CC.IRCode(ir))(0) == 1
-    end
+    ir = structurize(code; profile = :single_exit)
+    @test count(op -> kind(ir, op) == RegionIR.K_TRY, all_ops(ir)) == 1
+    @test rt_lower(CC.IRCode(ir))(1) == 2
+    @test rt_lower(CC.IRCode(ir))(0) == 1
 end
 
 end

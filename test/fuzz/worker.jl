@@ -8,9 +8,8 @@
 # test/setup.jl) at a few argument types and optimization stops, runs it, and appends one
 # line per configuration to OUT: seed, argument type, `optimize_until`, `promote`,
 # class, message. For `exits`, `single` and `ifelse` the `promote` column
-# holds how the lift went instead: `accepted`, `muxed` (irreducible, made reducible with
-# a multiplexer first), or why the function stayed a `cfg` island (`exceptions`). The
-# class is `pass`, `mismatch`, `reject` (the backend refused the input), `internal_*` (it
+# holds how the lift went instead: `accepted` or `muxed` (irreducible, made reducible
+# with a multiplexer first). The class is `pass`, `mismatch`, `reject` (the backend refused the input), `internal_*` (it
 # failed), or `invalid` (the generated program does not compile).
 
 using Test, Random

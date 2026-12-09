@@ -77,14 +77,6 @@ function lift_single!(ir::IR, cfg::Op, H::Union{Handlers, Nothing} = nothing)
     for r in regions(ir, cfg), op in ops(ir, r)
         ownsregions(ir.op_kind[op.id]) &&
             throw(LiftError(ir, :unsupported, "the single-exit lift takes flat blocks only", op))
-        # a value that may not cross a transfer, used in another block, may have to be
-        # evaluated again there (`localize_uncarriable!`)
-        for v in results(ir, op)
-            carriable(ir.ext, ir, v) || rematerializable(ir.ext, ir, v) ||
-                !used_elsewhere(ir, cfg, r, v) ||
-                throw(LiftError(ir, :unsupported, "$v may not cross a transfer, and the " *
-                                "layer cannot evaluate it again", op))
-        end
         isterminator(ir.op_kind[op.id]) && isexplicit(ir, op) &&
             any(e -> target(ir, e) == completion(cfg), edges(ir, op)) &&
             throw(LiftError(ir, :unsupported, "a block breaks out of the cfg", op))
@@ -117,17 +109,6 @@ function lift_single!(ir::IR, cfg::Op, H::Union{Handlers, Nothing} = nothing)
     return stats
 end
 
-# Whether a block of `cfg` other than `r` reads `v`.
-function used_elsewhere(ir::IR, cfg::Op, r::Region, v::Value)
-    for b in regions(ir, cfg)
-        b == r && continue
-        for (op, i) in block_words(ir, b)
-            o = word(ir, op, i)
-            isvalue(o) && value(o) == v && return true
-        end
-    end
-    return false
-end
 
 # Walk the blocks of `blocks` from `entry`, building at `b`; returns the last block
 # walked. The region may be left without a terminator, for the caller to end.
@@ -432,7 +413,6 @@ function emit_try!(S::SingleLift, x::Int, b::Builder)
     loc, flags = ir.op_loc[E.id], ir.op_flags[E.id]
     op = add!(b, K_TRY, words(ir, E)...; regions = ti.handler == 0 ? 1 : 2, loc, flags)
     S.stats.trys += 1
-    adopt_handler!(ir.ext, ir, E, op)
     retoken!(ir, g.eh.handlers, E, op)
     rs = regions(ir, op)
     push!(S.trys, TryFrame(op, K, ti.R))

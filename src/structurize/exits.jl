@@ -490,7 +490,6 @@ function try!(L::Lift, x::Int, b::Builder, y::Int, types::Vector{Any})
     op = emit!(b, K_TRY, Any[words(ir, t)...], types;
                regions = length(es), loc, flags)
     L.stats.trys += 1
-    adopt_handler!(ir.ext, ir, t, op)
     retoken!(ir, L.handlers, t, op)
     if y != 0
         L.header[y] || move_bindings!(ir, entry(a.blocks[y]),

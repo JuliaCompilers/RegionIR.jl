@@ -18,8 +18,7 @@ function profile_fixture(f)
     return ir
 end
 
-single_exit_ok(ir; islands = :forbid) =
-    isempty(verify(ir; profile = :single_exit, islands, throw = false))
+single_exit_ok(ir) = isempty(verify(ir; profile = :single_exit, throw = false))
 
 # IRStructurizer 0.8's verdict on a structured body.
 function legacy_ok(blk::Old.Block)
@@ -208,13 +207,12 @@ const PROFILE_TABLE = Any[
                               "return in an if arm inside a loop", "unreachable in a loop's body",
                               "return in a try's handler inside a loop"])
 
-    # an unstructured island only where islands are allowed
+    # no unstructured `cfg`
     ir = profile_fixture() do b, c, ir
         cfg!(b, [Type[]]) do (b1,), _; return!(b1, Literal(0)); end
         unreachable!(b)
     end
     @test !single_exit_ok(ir)
-    @test single_exit_ok(ir; islands = :allow)
 
 @testset "malformed IR is reported, not a crash" begin
     # an `if` arm without a terminator: the profile is not checked on it

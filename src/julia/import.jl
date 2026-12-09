@@ -31,9 +31,6 @@ mutable struct JuliaInfo
     arg_flags::ValueMap{UInt32}     # flags of the phi a value stands for (a block
                                     # argument, or a result of a `block` or `if`)
     arg_loc::ValueMap{Loc}          # location of that phi
-    unused::OpMap{Bool}             # imported with `IR_FLAG_UNUSED` (see facts.jl)
-    arg_unused::ValueMap{Bool}      # the same for a phi
-    origins::Any                    # `Origins`, or `nothing` if import compacted first
     rules::Any                      # `nothing` (Julia's semantics), or the verifier rules of
                                     # the consumer that converted the IR (see `setlayer!`)
     constants::Vector{Any}          # per binding of the IR's pool: what `known_constant`
@@ -42,19 +39,11 @@ mutable struct JuliaInfo
                                     # what they were then (`nothing`: not filled)
 end
 
-# The statement of the imported `IRCode` each operation and value came from (0: none), as
-# import made them; see `imported_statement`. Never updated.
-struct Origins
-    op::OpMap{Int32}
-    value::ValueMap{Int32}
-end
-Origins() = Origins(OpMap{Int32}(0), ValueMap{Int32}(0))
-
 JuliaInfo(argtypes, sptypes, meta, debuginfo, valid_worlds) =
     JuliaInfo(argtypes, sptypes, meta, debuginfo, valid_worlds,
               ValueMap{Any}(nothing), OpMap{Any}(CC.NoCallInfo()), OpMap{Any}(Any),
               OpMap{Bool}(false), ValueMap{UInt32}(UInt32(0)), ValueMap{Loc}(NO_LOC),
-              OpMap{Bool}(false), ValueMap{Bool}(false), Origins(), nothing, Any[], nothing)
+              nothing, Any[], nothing)
 
 """The Julia layer's data of `ir`."""
 function julia_info(ir::IR)
@@ -141,8 +130,7 @@ Import Julia IR. The result is in `:cfg` form: a root region holding one `cfg` o
 and an `unreachable`, with one block of the `cfg` per reachable basic block.
 """
 function IR(code::CC.IRCode)
-    compacted = !isempty(code.new_nodes.stmts)
-    if compacted
+    if !isempty(code.new_nodes.stmts)
         code = CC.compact!(CC.copy(code))
     end
     stmts = code.stmts
@@ -161,7 +149,11 @@ function IR(code::CC.IRCode)
         if i <= length(ss)
             stack[end] = (b, i + 1)
             s = ss[i]
-            if !live[s]
+            if !(1 <= s <= nb)
+                t = last(blocks[b].stmts)
+                throw(ImportError("block $b has a successor $s, which does not exist", t,
+                                  stmt_loc(code, t)))
+            elseif !live[s]
                 live[s] = true
                 push!(stack, (s, 1))
             end
@@ -190,7 +182,6 @@ function IR(code::CC.IRCode)
     debuginfo = @static VERSION >= v"1.12-" ? code.debuginfo : code.linetable
     info = JuliaInfo(copy(code.argtypes), copy(code.sptypes), copy(code.meta), debuginfo,
                      valid_worlds)
-    origins = info.origins::Origins
     ir = IR(Any[CC.widenconst(T) for T in code.argtypes]; ext = info)
     for (k, T) in enumerate(code.argtypes)
         T === CC.widenconst(T) || (info.lattice[arguments(ir, ROOT)[k]] = T)
@@ -206,10 +197,9 @@ function IR(code::CC.IRCode)
     for (k, blk) in enumerate(layout), (j, i) in enumerate(phis[blk])
         v = arguments(ir, rs[k])[j]
         st.ssa[i] = v
-        origins.value[v] = i
         T = stmts.type[i]
         T === CC.widenconst(T) || (info.lattice[v] = T)
-        info.arg_flags[v] = stmts.flag[i]
+        info.arg_flags[v] = stmts.flag[i] & ~UNUSED_FLAG
         info.arg_loc[v] = stmt_loc(code, i)
     end
 
@@ -222,17 +212,6 @@ function IR(code::CC.IRCode)
     end
     for (op, ids) in phics, (k, id) in enumerate(ids)
         write_word!(ir, Use(op, k), Operand(TAG_TOKEN, def(ir, st.ssa[id]).op.id))
-    end
-    # the statement numbers are those of the compacted copy, which the caller does not have
-    compacted && (info.origins = nothing)
-    # `IR_FLAG_UNUSED` is recorded apart from the flags (see facts.jl)
-    walk(ir) do op
-        for r in regions(ir, op), a in arguments(ir, r)
-            if info.arg_flags[a] & UNUSED_FLAG != 0
-                info.arg_unused[a] = true
-                info.arg_flags[a] &= ~UNUSED_FLAG
-            end
-        end
     end
     return ir
 end
@@ -306,26 +285,20 @@ function import_block!(st::Importer, blk::Int, r::Region, rs, region_of, phis, l
         else
             emit!(b, K_JL_VALUE, Any[import_operand(st, stmt)], Any[W]; flags)
         end
-        if stmts.flag[i] & UNUSED_FLAG != 0
-            info.unused[op] = true
-            st.info_op == NO_OP || (info.unused[st.info_op] = true)
-        end
         res = only(results(ir, op))
         st.ssa[i] = res
-        origins = info.origins::Origins
-        origins.op[op] = i
-        origins.value[res] = i
         T === W || (info.lattice[res] = T)
         inf = stmts.info[i]
-        if st.info_op != NO_OP
-            origins.op[st.info_op] = i      # the expression a 1.11 global assignment assigns
-        end
         inf isa CC.NoCallInfo || (info.info[st.info_op == NO_OP ? op : st.info_op] = inf)
         st.info_op = NO_OP
     end
 
     # the terminator; the next block is reachable whenever control can fall into it
-    target_args(t) = (rs[region_of[t]], edge_args(st, t, blk))
+    function target_args(t)
+        haskey(region_of, t) ||
+            import_error(st, "branches to block $t, which is not a reachable block of the CFG")
+        return rs[region_of[t]], edge_args(st, t, blk)
+    end
     if term === nothing
         # a block that ends without a terminator goes to its one successor, or nowhere
         # (after a call that does not return)
@@ -390,10 +363,6 @@ function import_block!(st::Importer, blk::Int, r::Region, rs, region_of, phis, l
         end
         op
     end
-    stmts.flag[term] & UNUSED_FLAG == 0 || (info.unused[op] = true)
-    origins = info.origins::Origins
-    origins.op[op] = term
-    ir.op_nres[op.id] == 0 || (origins.value[only(results(ir, op))] = term)
     T = stmts.type[term]
     if ir.op_nres[op.id] == 0
         T === Any || (info.stmt_type[op] = T)

@@ -81,13 +81,6 @@ function layer_problems(info::JuliaInfo, ir::IR)
     return out
 end
 
-# The `try` takes the enter's statement type and call info.
-function adopt_handler!(info::JuliaInfo, ir::IR, from::Op, to::Op)
-    v = only(results(ir, from))
-    info.stmt_type[to] = something(info.lattice[v], ir.val_type[v.id])
-    info.info[to] = info.info[from]
-end
-
 """
     prepare_handlers!(ir, cfg) -> Union{Handlers, Nothing}
 
@@ -142,7 +135,6 @@ function phics_to_cells!(ir::IR, cfg::Op, phics, upsilons, named)
         g = emit!(Builder(ir, before(p); loc = ir.op_loc[p.id]), K_CELL_GET, Any[cells[p]],
                   Any[T])
         swap_bindings!(ir, completion(p), (1,), completion(g), (1,))
-        info.unused[g] = info.unused[p]
         discard!(ir, p)
     end
     for u in upsilons
@@ -221,7 +213,6 @@ function hoist_pops_over_leaves!(ir::IR, cfg::Op, enters::Set{Op}, leaves)
                                   Any[type(ir, v) for v in results(ir, p)];
                                   flags = ir.op_flags[p.id])
                         info = julia_info(ir)
-                        info.unused[q] = info.unused[p]
                         foreach((a, b) -> (info.lattice[b] = info.lattice[a]), results(ir, p), results(ir, q))
                     end
                 end

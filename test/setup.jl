@@ -102,8 +102,8 @@ struct CFGBackend <: Backend end
 """
 RegionIR: `IRCode` to an `IR` lifted to the `:exits` profile, verified, and back.
 Irreducible control flow gets a multiplexer first (`:muxed`); exception handling becomes
-`try`s; what the lift cannot structure stays a `cfg` island (`:exceptions`).
-`EXITS_OUTCOMES` counts how each input went.
+`try`s; what the lift cannot structure is a `LiftError`. `EXITS_OUTCOMES` counts how
+each input went.
 """
 struct ExitsBackend <: Backend end
 
@@ -116,9 +116,9 @@ struct IfElseBackend <: Backend end
 """
 RegionIR: `IRCode` to an `IR` lifted to the `:single_exit` profile with its loops
 promoted, verified, its `scf` loops expanded (`expand_loops!`), and back. Exception
-handling becomes `try`s; what the lift cannot structure stays a `cfg` island
-(`:exceptions`). `SINGLE_OUTCOMES` counts how each input went, and `SINGLE_PROMOTED` the
-loops promoted to `scf.for` (`:fors`) and `scf.while` (`:whiles`).
+handling becomes `try`s; what the lift cannot structure is a `LiftError`.
+`SINGLE_OUTCOMES` counts how each input went, and `SINGLE_PROMOTED` the loops promoted to
+`scf.for` (`:fors`) and `scf.while` (`:whiles`).
 """
 struct SingleBackend <: Backend end
 
@@ -173,51 +173,34 @@ end
 function lift_exits(ir::CC.IRCode; warm::Bool = false)
     r = RegionIR.IR(ir)
     warm && RegionIR.useindex!(r)
-    outcome = try
-        st = RegionIR.lift!(r)
-        st.muxes == 0 ? :accepted : :muxed
-    catch err
-        # (the lift may have changed `r` before it failed: the island is imported again)
-        err isa RegionIR.LiftError && err.reason === :exceptions || rethrow()
-        r = RegionIR.IR(ir)
-        warm && RegionIR.useindex!(r)
-        err.reason
-    end
+    st = RegionIR.lift!(r)
+    outcome = st.muxes == 0 ? :accepted : :muxed
     EXITS_LAST[] = outcome
     return r, outcome
 end
 function roundtrip(::ExitsBackend, ir::CC.IRCode; kwargs...)
     r, outcome = lift_exits(ir)
     EXITS_OUTCOMES[outcome] = get(EXITS_OUTCOMES, outcome, 0) + 1
-    RegionIR.verify(r; profile = :exits, islands = outcome in (:accepted, :muxed) ? :forbid : :allow)
+    RegionIR.verify(r; profile = :exits)
     return CC.IRCode(r)
 end
 function roundtrip(::IfElseBackend, ir::CC.IRCode; kwargs...)
     r, outcome = lift_exits(ir; warm = true)
     IFELSE_CONVERTED[] += RegionIR.form_ifelse!(r)
     check_kept_index(r)
-    RegionIR.verify(r; profile = :exits, islands = outcome in (:accepted, :muxed) ? :forbid : :allow)
+    RegionIR.verify(r; profile = :exits)
     return CC.IRCode(r)
 end
 function roundtrip(::SingleBackend, ir::CC.IRCode; kwargs...)
     r = RegionIR.IR(ir)
     RegionIR.useindex!(r)
-    outcome = try
-        st = RegionIR.lift!(r; profile = :single_exit)
-        SINGLE_PROMOTED[:fors] += st.fors
-        SINGLE_PROMOTED[:whiles] += st.whiles
-        st.muxes == 0 ? :accepted : :muxed
-    catch err
-        # (the lift may have changed `r` before it failed: the island is imported again)
-        err isa RegionIR.LiftError && err.reason === :exceptions || rethrow()
-        r = RegionIR.IR(ir)
-        RegionIR.useindex!(r)
-        err.reason
-    end
+    st = RegionIR.lift!(r; profile = :single_exit)
+    SINGLE_PROMOTED[:fors] += st.fors
+    SINGLE_PROMOTED[:whiles] += st.whiles
+    outcome = st.muxes == 0 ? :accepted : :muxed
     SINGLE_OUTCOMES[outcome] = get(SINGLE_OUTCOMES, outcome, 0) + 1
     EXITS_LAST[] = outcome
-    RegionIR.verify(r; profile = :single_exit,
-                    islands = outcome in (:accepted, :muxed) ? :forbid : :allow)
+    RegionIR.verify(r; profile = :single_exit)
     RegionIR.expand_loops!(r)
     check_kept_index(r)
     return CC.IRCode(r)
