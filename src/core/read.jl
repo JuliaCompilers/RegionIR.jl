@@ -469,7 +469,7 @@ in_place(@nospecialize(ext), @nospecialize(x)) = nothing
 function checked_summary(ir::IR, op::Op, @nospecialize(t))
     t = t::Summary
     t.memory in MEMORY_CLASSES ||
-        throw(ArgumentError("$(ir.op_kind[op.id]): memory class $(t.memory) is not one of $MEMORY_CLASSES"))
+        throw(ArgumentError(lazy"$(ir.op_kind[op.id]): memory class $(t.memory) is not one of $MEMORY_CLASSES"))
     return t
 end
 

@@ -350,6 +350,22 @@ end
 end
 
 
+dce_range_sum(n) = (s = 0; for i in 1:n; s += i; end; s)
+dce_absent(ir) = count(op -> any(o -> o isa RegionIR.Absent, operands(ir, op)), dce_ops(ir))
+
+@testset "an unread result that a path leaves undefined" begin
+    # Julia's `iterate` leaves the counter undefined when the range is empty; once the
+    # loop is counted nothing reads it, and the slot goes with the input that is absent
+    # (an emitter whose `yield` needs a value then has none to invent).
+    ir, _ = only(RegionIR.code_structured(dce_range_sum, (Int,); profile = :single_exit))
+    RegionIR.exclusive_loops!(ir)
+    @test dce_absent(ir) > 0
+    dce!(ir)
+    @test dce_absent(ir) == 0
+    verify(ir; profile = :single_exit)
+    @test runs_as(dce_range_sum, ir, [(-1,), (0,), (1,), (10,)])
+end
+
 dce_checked(x) = (x > 0 || throw(ArgumentError("not positive")); x)
 
 @testset "a statement Julia's optimizer may erase" begin

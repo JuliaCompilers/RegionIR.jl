@@ -186,7 +186,7 @@ function check_summary(dialect, name, s::NamedTuple)
     keys(s) == (:removable, :speculatable, :repeatable, :memory) &&
         removable isa Bool && speculatable isa Bool && repeatable isa Bool &&
         memory in MEMORY_CLASSES ||
-        error("$dialect.$name: a summary is `(; removable::Bool, speculatable::Bool, repeatable::Bool, memory)` with `memory` one of $MEMORY_CLASSES")
+        error(lazy"$dialect.$name: a summary is `(; removable::Bool, speculatable::Bool, repeatable::Bool, memory)` with `memory` one of $MEMORY_CLASSES")
     return Summary((removable, speculatable, repeatable, memory))
 end
 
@@ -286,7 +286,7 @@ function register_kind!(dialect::Symbol, name::Symbol;
     end
     regions != 0 && owner === nothing &&
         error("$dialect.$name: a kind that owns regions must describe them with a `RegionOwner`")
-    attrs = Pair{Symbol, Type}[Symbol(a) => T for (a, T) in attributes]
+    attrs = Pair{Symbol, Type}[Pair{Symbol, Type}(Symbol(a), T) for (a, T) in attributes]
 
     occursin('.', String(dialect)) && error("a dialect name cannot contain `.`: $dialect")
     k = Kind(kind_id(dialect, name))
@@ -446,8 +446,11 @@ function scan_payload(@nospecialize(x))
             push!(w.seen, y)
             changeable = true
         end
-        found = y isa Union{Array, Core.GenericMemory} ? visit_elements!(w, y) :
-                y isa Core.SimpleVector ? visit_elements!(w, y) : visit_fields!(w, y)
+        # the element loop is compiled for `Any`: inferred for an abstract `Array`, its
+        # bounds checks are invalidated by a package that adds an integer operator
+        # (CEnum's `|`, loaded with MLIR.jl), and with them `insert!` and every lift
+        found = y isa Union{Array, Core.GenericMemory, Core.SimpleVector} ?
+                visit_elements!(w, Base.inferencebarrier(y)) : visit_fields!(w, y)
         found && return true, changeable
     end
     return false, changeable
@@ -471,8 +474,8 @@ function visit!(w::PayloadWalk, @nospecialize(y))
     return false
 end
 
-function visit_elements!(w::PayloadWalk, a)
-    for i in eachindex(a)
+function visit_elements!(w::PayloadWalk, @nospecialize(a))
+    for i in 1:(length(a)::Int)
         isassigned(a, i) && visit!(w, a[i]) && return true
     end
     return false

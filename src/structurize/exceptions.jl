@@ -360,7 +360,7 @@ function eh_graph(ir::IR, H::Handlers, blocks::Vector{Region}, index::BlockIndex
                 length(reach) < length(Hs) && (intersect!(Hs, reach); changed = true)
             end
         end
-        tries[b] = TryInfo(t, b, body, C, K, R, Hs, loop)
+        tries[b] = TryInfo(t, b, body, C, K, R, Hs, loop::Union{Nothing, Set{Int}})
     end
     # a loop around a try's block holds the whole try
     grew = true

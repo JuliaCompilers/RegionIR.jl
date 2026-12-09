@@ -279,7 +279,7 @@ function push_edge_transfers!(out::Vector{Transfer}, ir::IR, term::Op, want::F,
         o === nothing && return out
         ownsregions(ir.op_kind[o.id]) || return out
         for (k, t) in enumerate(region_successors(ir, o, r))
-            want(t) || continue
+            want(t::Target) || continue
             e = Edge(term, k)
             inputs = forward(ir, o, t, term, edge_slots(ir, e))
             inputs === nothing ? malformed(strict, e, t) : push!(out, Transfer(e, t, inputs))
@@ -299,7 +299,11 @@ function push_entry_transfers!(out::Vector{Transfer}, ir::IR, op::Op, want::F, s
     for j in 1:length(succs)::Int
         t = succs[j]::Target
         # (once per target, however often the owner names it)
-        any(u -> succs[u]::Target == t, 1:j-1) && continue
+        named = false
+        for u in 1:j-1
+            succs[u]::Target == t && (named = true; break)
+        end
+        named && continue
         want(t) || continue
         idx = entry_operands(ir, op, t)
         own = true

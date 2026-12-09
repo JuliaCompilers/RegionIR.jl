@@ -116,7 +116,7 @@ function rematerialize!(info::JuliaInfo, b::Builder, v::Value)
                        type = CC.widenconst(operand_lattice(info, ir, o)))
         elseif isliteral(o) && literal(ir, o) isa Expr
             e = literal(ir, o)
-            x = value!(before_def, CODECS[e.head].kind, map(Literal, e.args)...;
+            x = value!(before_def, CODECS[e.head::Symbol].kind, map(Literal, e.args)...;
                        type = CC.widenconst(operand_lattice(info, ir, o)))
         else
             continue

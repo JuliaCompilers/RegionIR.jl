@@ -49,6 +49,8 @@ if ccall(:jl_generating_output, Cint, ()) == 1
             ir = structurize(code; profile)
             sprint(show, MIME"text/plain"(), ir)
             transfers(ir)           # an emitter's first question (what each owner answers)
+            # what an MLIR or Tile IR emitter runs first (1.1 s on its first call otherwise)
+            profile === :single_exit && exclusive_loops!(ir)
             workload_edits!(ir)
         end
     end
