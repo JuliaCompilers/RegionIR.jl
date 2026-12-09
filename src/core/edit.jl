@@ -104,7 +104,7 @@ end
 # Whether an edge in region `r` may go to `t`: `t` is the function exit, or belongs to an
 # operation that has `r` in one of its regions.
 function encloses_edge(ir::IR, t::Target, r::Region)
-    o = target_owner(ir, t)
+    o = owner(ir, t)
     o === nothing && return !isentry(t)        # the exit, not the function's arguments
     while r != ROOT
         own = ir.reg_owner[r.id]
@@ -457,7 +457,7 @@ function plan_removal(ir::IR, slots, dead::Set{Op})
             ki.nresults < 0 ||
                 edit_error("$(ki.kind) $(Op(t.id)) has $(ki.nresults) results, always")
         end
-        push!(get!(Set{Target}, owners, target_owner(ir, t)), t)
+        push!(get!(Set{Target}, owners, owner(ir, t)), t)
     end
     rows = Dict{Op, Vector{Int}}()
     incoming = Transfer[]
@@ -641,7 +641,7 @@ function check_edges_follow(ir::IR, op::Op, dest::Region)
             isexplicit_terminator(ir, t) || return
             for e in edges(ir, t)
                 tg = target(ir, e)
-                o = target_owner(ir, tg)
+                o = owner(ir, tg)
                 o === nothing || o == op || any(x -> encloses(ir, x, ir.op_parent[o.id]), regions(ir, op)) ||
                     encloses_edge(ir, tg, dest) ||
                     edit_error("moving $op takes $(ir.op_kind[t.id]) $t away from $tg")

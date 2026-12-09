@@ -259,7 +259,7 @@ out of a handler leaves nothing of that try.
 """
 function left_trys(ir::IR, e::Edge)
     t = target(ir, e)
-    X = isentry(t) ? owner(ir, entry_region(t)) : iscompletion(t) ? completed_op(t) : nothing
+    X = owner(ir, t)
     out = Op[]
     r = ir.op_parent[e.op.id]
     while true

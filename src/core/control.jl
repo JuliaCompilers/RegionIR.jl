@@ -123,9 +123,16 @@ function binding(ir::IR, s::Slot)
     throw(ArgumentError("the function exit has no slots"))
 end
 
-# The operation whose target `t` is (its completion, or the entry of one of its regions),
-# or `nothing` for the function exit and the function's own arguments.
-function target_owner(ir::IR, t::Target)
+"""
+    owner(ir, t::Target) -> Union{Op, Nothing}
+
+The operation target `t` belongs to: the one it completes ([`completion`](@ref)), or the
+one that owns the region it enters ([`entry`](@ref)): the `if` of an arm, the loop a
+`continue` re-enters, the `cfg` of a block. `nothing` for the entry of the function's
+root region and for the [`function_exit`](@ref), which belong to no operation. `t` is a
+target of `ir`'s live operations and regions (as [`target`](@ref) gives them).
+"""
+function owner(ir::IR, t::Target)
     iscompletion(t) && return Op(t.id)
     isentry(t) && return owner(ir, Region(t.id))
     return nothing
@@ -309,7 +316,7 @@ end
 function collect_incoming!(result::Vector{Transfer}, ir::IR, t::Target, strict::Bool)
     # (the root is entered by the caller)
     isentry(t) && owner(ir, Region(t.id)) === nothing && return result
-    return collect_incoming!(result, ir, target_owner(ir, t), ==(t), strict)
+    return collect_incoming!(result, ir, owner(ir, t), ==(t), strict)
 end
 
 # The transfers into the targets `want` accepts, all of which belong to `scope` (or to

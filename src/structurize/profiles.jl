@@ -128,7 +128,7 @@ function single_exit_problem(ir::IR, t::Op, k::Kind)
         end
     elseif k == K_CONTINUE || k == K_BREAK
         tg = target(ir, only(edges(ir, t)))
-        lp = k == K_CONTINUE ? owner(ir, entry_region(tg)) : completed_op(tg)
+        lp = owner(ir, tg)::Op
         ir.op_kind[lp.id] == K_LOOP ||
             return "$k to $(ir.op_kind[lp.id]), which is not a loop or try"
         all(o -> ir.op_kind[o.id] == K_IF, owners_between(ir, t, lp)) ||

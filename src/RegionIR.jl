@@ -6,7 +6,7 @@ public IR, Op, Value, Region, Use, Edge, Target, Kind, Literal, Absent, Token, O
        ValueMap, entry, completion, function_exit, isentry, iscompletion, isexit,
        entry_region, completed_op,
        kind, operands, operand, results, attributes, regions, region, owner, arguments, ops,
-       terminator, def, ResultOf, ArgumentOf, type, flags, encloses, walk, isalive,
+       terminator, def, def_region, ResultOf, ArgumentOf, type, flags, encloses, walk, isalive,
        defining_op, next_op, prev_op, first_op, ROOT,
        edges, target, signature, incoming, transfers, Transfer, source_op, left_trys,
        register_kind!, OperandRole, RegionOwner, @k_str, isterminator, ownsregions,

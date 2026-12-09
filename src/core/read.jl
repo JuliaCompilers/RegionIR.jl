@@ -259,8 +259,19 @@ function defining_op(ir::IR, x::Value)
 end
 defining_op(::IR, @nospecialize(x)) = nothing
 
-"""The region in which `v` is defined."""
+"""
+    def_region(ir, v) -> Region
+
+The region in which `v` is defined: the one its defining operation sits in, or the region
+whose argument it is. "Is `v` defined outside loop `lp`" is
+`!any(r -> encloses(ir, r, def_region(ir, v)), regions(ir, lp))`. Containment is what it
+answers, not visibility (DESIGN §3.5): `v` is visible only after its definition in that
+region and the regions nested in it ([`encloses`](@ref)), a result not inside the regions
+of its own operation, and between the blocks of a `cfg` by dominance; [`verify`](@ref)
+checks that.
+"""
 function def_region(ir::IR, v::Value)
+    isalive(ir, v) || throw(ArgumentError("$v does not exist or was erased"))
     d = ir.val_def[v.id]
     return d > 0 ? ir.op_parent[d] : Region(-d)
 end
@@ -516,7 +527,7 @@ function stays_inside(ir::IR, t::Op, op::Op)
     for e in edges(ir, t)
         tg = target(ir, e)
         isexit(tg) && return false
-        o = iscompletion(tg) ? Op(tg.id) : owner(ir, Region(tg.id))
+        o = owner(ir, tg)
         o === nothing && return false
         o == op || any(r -> encloses(ir, r, ir.op_parent[o.id]), regions(ir, op)) ||
             return false

@@ -303,6 +303,15 @@ end
     @test collect(entry_successors(ir, ifop)) == [entry(then_r), entry(else_r)]
     @test collect(region_successors(ir, ifop, then_r)) == [completion(ifop)]
     @test isempty(region_successors(ir, lp, body))
+    # the operation a target belongs to; none for the function's entry and exit
+    @test owner(ir, entry(body)) == lp && owner(ir, completion(lp)) == lp
+    @test owner(ir, completion(ifop)) == ifop && owner(ir, entry(else_r)) == ifop
+    @test owner(ir, entry(ROOT)) === nothing && owner(ir, function_exit) === nothing
+    # where a value is defined: an argument in its region, a result where its operation is
+    i, acc = arguments(ir, body)
+    @test RegionIR.def_region(ir, i) == body && RegionIR.def_region(ir, arguments(ir, ROOT)[1]) == ROOT
+    @test RegionIR.def_region(ir, only(results(ir, lp))) == ROOT
+    @test RegionIR.def_region(ir, arguments(ir, only(edges(ir, cont)))[1]) == then_r
 
     # the loop body is entered by the loop itself and by the continue
     inc = incoming(ir, entry(body))
