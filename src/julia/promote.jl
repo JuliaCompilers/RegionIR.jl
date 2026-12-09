@@ -746,7 +746,7 @@ function for_from_loop!(ir::IR, lp::Op)
     iscall(ir, c, Core.:(===), 2) && ir.op_parent[c.id] == body || return false
     # the results of `g` are read by nothing but the dispatch and its transfers, those of
     # the `not_int`s by nothing but each other and the dispatch
-    skip = Set([chain; disp])
+    skip = push!(Set{Op}(chain), disp)
     gres = Set(results(ir, g))
     reads_any(ir, body, gres, union(skip, (terminator(ir, stay), terminator(ir, leave)))) &&
         return false

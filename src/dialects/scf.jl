@@ -82,7 +82,9 @@ function check_scf_for(ir::IR, op::Op)
     st = operand(ir, op, :step)
     if st isa Literal
         s = st.value
-        s isa Integer && s <= 0 && push!(problems, "the step $s is not positive")
+        # (the message prints the literal's object, of a type not known here: printing an
+        # `Integer` instead would be compiled against the methods loaded now)
+        s isa Integer && s <= 0 && push!(problems, "the step $(st.value) is not positive")
     end
     # constant bounds the range cannot have: an inclusive end off the step grid, an
     # exclusive range whose last increment wraps
