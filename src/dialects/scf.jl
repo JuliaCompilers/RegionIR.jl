@@ -215,3 +215,116 @@ function add_payload!(ir::IR, wh::Op, @nospecialize(T); value)
     edited!(ir)
     return arg, res
 end
+
+
+## threading state through a loop
+
+"""
+    add_loop_state!(f, ir, loop, T, inits) -> Vector{Value}
+
+Thread `length(inits)` values of type `T` through `loop` (an `scf.for`, a `core.loop` or
+an `scf.while`), entered with `inits`: the state of a pass that walks the loop's regions,
+such as the tokens that order memory operations or the counter of a random number
+generator. Returns the loop's new results, the states after it.
+
+The edit adds a slot per state where the loop's signatures need one and calls
+`f(regions, args)` once, with the loop's regions and, for each region, the values that
+bind the states there (`args[i]`, in the order of `inits`). `f` walks the regions and may
+edit the IR, but must leave the loop, its regions and the added slots as they are, and
+the transfers into the loop well formed. It returns a function `state(term)` that gives
+the state (one operand per state, visible at `term`) where each terminator `term` that
+continues the loop or completes it is reached; `state` must only read the IR. The edit
+then makes each such transfer pass that row:
+
+- `scf.for`: a carry per state (`add_carry!`). The body's yield passes its row to the
+  next iteration and to the results; a loop that skips its body completes with `inits`.
+- `core.loop`: an argument of the body and a result per state (`add_input!`). Each
+  `continue` to the loop passes its row to the next iteration, each `break` to it its row
+  to the results.
+- `scf.while`: an argument of the before region (`add_input!`) and a payload slot
+  (`add_payload!`) per state; `args` holds the before region's and the after region's.
+  The after region's yield passes its row to the before region, the `scf.condition` one
+  row to the after region and to the results.
+
+A `return` or an exit to an operation around the loop carries none of these states.
+
+Refused before anything changes: another owner, a region without a terminator, a
+malformed transfer into the loop, an initial value that is a token or does not exist.
+Until `f` has answered, the new slots are fed placeholders (an `scf.for` body passes its
+carries on, a `continue` or `break` passes the initial values). The rows are written once
+all are known: if `f` or `state` throws, a transfer into the loop is malformed after `f`,
+or `state` gives a row of another length or with a token or a value that does not exist,
+none is written, and the slots, their placeholders and what `f` changed stay. With no
+states, `f` is called and the transfers are not collected again. The edit runs in one
+`batch!`, so `DEBUG` verifies the IR once, when the outermost `batch!` ends without an
+error.
+"""
+function add_loop_state!(f, ir::IR, loop::Op, @nospecialize(T), inits)
+    checkop(ir, loop)
+    k = ir.op_kind[loop.id]
+    k == K_SCF_FOR || k == K_LOOP || k == K_SCF_WHILE ||
+        edit_error("$k $loop is not an scf.for, a core.loop or an scf.while")
+    inits = collect(Any, inits)
+    foreach(x -> slot_operand(ir, x), inits)
+    rs = collect(regions(ir, loop))
+    for r in rs
+        terminator(ir, r) === nothing && edit_error("region $r of $loop has no terminator")
+    end
+    loop_transfers(ir, loop, rs)
+    return batch!(ir) do
+        args = [Value[] for _ in rs]
+        res = Value[]
+        for init in inits
+            if k == K_SCF_FOR
+                a, r = add_carry!(ir, loop, T; init)
+                push!(args[1], a)
+            elseif k == K_LOOP
+                push!(args[1], add_input!(ir, entry(rs[1]), T; value = _ -> init))
+                r = add_input!(ir, completion(loop), T; value = _ -> init)
+            else
+                a = add_input!(ir, entry(rs[1]), T; value = _ -> init)
+                b, r = add_payload!(ir, loop, T; value = a)
+                push!(args[1], a)
+                push!(args[2], b)
+            end
+            push!(res, r)
+        end
+        state = f(copy(rs), map(copy, args))
+        isempty(res) || pass_state!(ir, loop, rs, args, res, state)
+        res
+    end
+end
+
+# The transfers into `loop`'s regions and to its completion, in one walk; a malformed one
+# throws.
+function loop_transfers(ir::IR, loop::Op, rs)
+    ts = Target[entry.(rs); completion(loop)]
+    trs = Transfer[]
+    collect_incoming!(trs, ir, loop, t -> t in ts, true)
+    return trs
+end
+
+# Make each transfer from inside `loop` into one of its regions or to its completion
+# pass, in the slots `args` and `res`, the row `state` gives for its terminator. An
+# operand that feeds two targets (an `scf.for` yield, an `scf.condition` payload) is
+# written once.
+function pass_state!(ir::IR, loop::Op, rs, args, res, state)
+    n = length(res)
+    slots = Dict{Target, Vector{Value}}(zip([entry.(rs); completion(loop)], [args; [res]]))
+    rows = Dict{Op, Vector{Operand}}()
+    todo = Dict{Use, Operand}()
+    for tr in loop_transfers(ir, loop, rs)
+        src = source_op(tr)
+        src == loop && continue
+        row = get!(rows, src) do
+            xs = collect(Any, state(src))
+            length(xs) == n ||
+                edit_error("the state at $(ir.op_kind[src.id]) $src has $(length(xs)) values, not $n")
+            Operand[slot_operand(ir, x) for x in xs]
+        end
+        for (i, v) in enumerate(slots[tr.target])
+            todo[tr.inputs[def(ir, v).k]::Use] = row[i]
+        end
+    end
+    write_operands!(ir, Tuple{Use, Operand}[(u, o) for (u, o) in todo])
+end
