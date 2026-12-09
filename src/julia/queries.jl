@@ -310,8 +310,14 @@ function source_location(ir::IR, op::Op)
 end
 
 # The operand as the statements of the default `statement` hold it: a literal's object
-# (quoted as it was found), everything else as `operands` gives it.
-julia_operand(@nospecialize(x)) = x isa Literal ? x.value : x
+# (quoted as it was found), a token refused (the caller names the operation it names:
+# `IRCode` has an `SSAValue` there), everything else as `operands` gives it.
+function julia_operand(@nospecialize(x))
+    x isa Literal && return x.value
+    x isa Token && throw(ArgumentError("no default Julia operand for a token naming $(x.op): " *
+                                       "pass `statement` an `f` that names that operation"))
+    return x
+end
 
 """
     statement(f, ir, op)
@@ -321,10 +327,15 @@ The Julia IR statement `op`, an operation of the `julia` dialect, stands for: wh
 emitter written for `IRCode` statements takes. Each operand `x`, as [`operands`](@ref) gives
 it (a `Value`, a `Literal`, a `GlobalRef` for a binding reference, `Absent()`, or a
 `Token`), is replaced by `f(x)`, in order. Without `f`, a literal is replaced by the
-object it holds (quoted as it was found) and every other operand stays as it is, so the
-statement holds `Value`s where `IRCode` has `SSAValue`s and `Argument`s; an `f` that maps
-a function argument (`def(ir, v) == ArgumentOf(ROOT, n)`) to `Core.Argument(n)` and
-other values to the emitter's names for them gives a statement of the original shape.
+object it holds (quoted as it was found), a `Token` is refused with an `ArgumentError`,
+and every other operand stays as it is, so the statement holds `Value`s where `IRCode`
+has `SSAValue`s and `Argument`s; an `f` that maps a function argument (`def(ir, v) ==
+ArgumentOf(ROOT, n)`) to `Core.Argument(n)` and other values to the emitter's names for
+them gives a statement of the original shape. A token names an operation (the `try` or
+`enter` a `pop_exception` restores the exception stack of, the upsilons of a `phic`),
+for which `IRCode` has an `SSAValue` that only the caller can name: an `f` that names it
+gives `Expr(:pop_exception, f(token))` and `PhiCNode(Any[f(token)...])`; an emitter that
+reads the operation itself takes `operand(ir, op, :handler).op`.
 
 The statement is built anew: an `Expr` for a call, `invoke` (its target, an attribute,
 first, as Julia has it), `new`, `foreigncall` and every other `Expr` head, including the

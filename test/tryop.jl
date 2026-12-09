@@ -344,6 +344,10 @@ end
     t = only(tryop_of(ir))
     p = only(op for op in all_ops(ir) if kind(ir, op) == K_JL_POP_EXCEPTION)
     @test RegionIR.statement(x -> x, ir, p) == Expr(:pop_exception, Token(t))
+    # without an `f` that names the operation a token names, there is no statement: an
+    # emitter written for `IRCode` would not find the `SSAValue` it expects
+    @test_throws ArgumentError RegionIR.statement(ir, p)
+    @test_throws ArgumentError RegionIR.statement(x -> x isa Token ? RegionIR.julia_operand(x) : x, ir, p)
     for k in (K_CELL, K_CELL_SET, K_CELL_GET)
         op = first(op for op in all_ops(ir) if kind(ir, op) == k)
         @test_throws ArgumentError RegionIR.statement(ir, op)
