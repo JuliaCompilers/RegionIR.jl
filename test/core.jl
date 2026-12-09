@@ -309,6 +309,9 @@ end
     @test RegionIR.def_region(ir, i) == body && RegionIR.def_region(ir, arguments(ir, ROOT)[1]) == ROOT
     @test RegionIR.def_region(ir, only(results(ir, lp))) == ROOT
     @test RegionIR.def_region(ir, arguments(ir, only(edges(ir, cont)))[1]) == then_r
+    # an edge the terminator does not have has no arguments
+    @test_throws BoundsError arguments(ir, Edge(cont, 2))
+    @test_throws BoundsError arguments(ir, Edge(terminator(ir, body), 1))
 
     # the loop body is entered by the loop itself and by the continue
     inc = incoming(ir, entry(body))

@@ -93,8 +93,19 @@ function edge_words(ir::IR, e::Edge)
     return ReadView(ir.operands, ir.op_opnd[e.op.id] + Int32(first(s) - 1), Int32(length(s)))
 end
 
-"""The arguments `e` carries, as [`operands`](@ref) gives them."""
+"""
+The arguments `e` carries, as [`operands`](@ref) gives them. Throws a `BoundsError` for an
+edge an explicit terminator no longer has (an `Edge` expires when the terminator is
+edited). Every edge of an owner-directed terminator (`yield`) carries the same operands,
+those it forwards, which are what this gives for any of them.
+"""
 function arguments(ir::IR, e::Edge)
+    checkop(ir, e.op)
+    if isexplicit(ir, e.op)
+        1 <= e.k <= ir.op_nedges[e.op.id] || throw(BoundsError(edges(ir, e.op), e.k))
+    else
+        isterminator(ir.op_kind[e.op.id]) || throw(ArgumentError("$(e.op) is not a terminator"))
+    end
     s = edge_slots(ir, e)
     return OperandView(ir, ir.op_opnd[e.op.id] + Int32(first(s) - 1), Int32(length(s)))
 end
