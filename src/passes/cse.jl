@@ -9,7 +9,7 @@
 # An operation qualifies when its effects say it is removable and repeatable and touches
 # no memory, so the earlier one gives the same result and the later one can go, and when
 # it owns no regions, is not a terminator and no token names it. (Reading a binding
-# operand is a memory read, see `effects`.) It computes the same as another operation of
+# operand that its layer does not prove to be data is a memory read, see `effects`.) It computes the same as another operation of
 # its kind with the same operands, attributes and result types. Everything compares by
 # identity (`===`: literals are interned so).
 
@@ -31,10 +31,8 @@ many operations went.
 It merges what [`effects`](@ref) says is removable, repeatable and touches no memory: a
 consumer's own kinds whose summaries say so, and of Julia's statements those whose
 operands are values and data. On Julia IR as imported, nearly every call names its
-function through a binding (`Base.add_int`), which `effects` counts as a memory read, so
-`cse!` merges few of them (484 of 150,708 calls in a sweep of Base's functions with
-Julia 1.13); it serves a consumer that converts its calls to kinds of its own, or names
-their functions by literals.
+function through a binding (`Base.add_int`); one the Julia layer proves constant and
+silent over the IR's worlds is data, any other a memory read (see [`effects`](@ref)).
 """
 function cse!(ir::IR)
     n = Ref(0)

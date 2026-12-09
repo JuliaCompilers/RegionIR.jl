@@ -51,17 +51,20 @@ mutable struct JuliaInfo
     arg_loc::ValueMap{Loc}          # location of that phi
     rules::Any                      # `nothing` (Julia's semantics), or the verifier rules of
                                     # the consumer that converted the IR (see `setlayer!`)
-    constants::Vector{Any}          # per binding of the IR's pool: what `known_constant`
-                                    # found over `valid_worlds` (`UNSEEN` until asked)...
+    constants::Vector{Any}          # per binding of the IR's pool: its `BindingFacts`
+                                    # over `valid_worlds` (`UNSEEN` until asked)...
     constants_at::Union{Nothing, Tuple{CC.WorldRange, UInt}}  # ... while `valid_worlds` and the world counter are
                                     # what they were then (`nothing`: not filled)
+    advances_world::Bool            # the IR has held a `latestworld` (no binding is
+                                    # data, see `advances_world`)...
+    world_scanned::Int              # ... among its first operations, by id
 end
 
 JuliaInfo(argtypes, sptypes, meta, debuginfo, valid_worlds) =
     JuliaInfo(argtypes, sptypes, meta, debuginfo, valid_worlds,
               ValueMap{Any}(nothing), OpMap{Any}(CC.NoCallInfo()), OpMap{Any}(Any),
               OpMap{Bool}(false), ValueMap{UInt32}(UInt32(0)), ValueMap{Loc}(NO_LOC),
-              nothing, Any[], nothing)
+              nothing, Any[], nothing, false, 0)
 
 """The Julia layer's data of `ir`."""
 function julia_info(ir::IR)

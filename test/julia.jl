@@ -553,6 +553,17 @@ end
     @test t[4] == Expr(:call, :f, SSAValue(1))
     @test known_constant(r, q) == Some(GlobalRef(Base, :pi))
     @test something(known_constant(r, g)) === Base.pi
+    # a literal that is such an object without its quote (an edit can make one) is data
+    # too: export quotes it, so Julia does not read the global or the value it names
+    RegionIR.setoperand!(r, RegionIR.Use(call, 3), Literal(GlobalRef(@__MODULE__, :jl_never_defined)))
+    RegionIR.setoperand!(r, RegionIR.Use(call, 4), Literal(SSAValue(1)))
+    t = execute(CC.IRCode(r))
+    @test t[2] == GlobalRef(@__MODULE__, :jl_never_defined) && t[3] == SSAValue(1)
+    # ... where Julia evaluates a value: the arguments of a head that holds only data
+    # (`meta`) stay as they were
+    meta = Expr(:meta, :probe, GlobalRef(Base, :pi))
+    ir = build_ir([(stmts = [(meta, Any), (ReturnNode(nothing), Any)], succs = Int[])], Any[Tuple{}])
+    @test CC.IRCode(IR(current_worlds(ir))).stmts.stmt[1] == meta
 
     # a value hidden inside an unquoted expression has no codec
     ir = build_ir([
