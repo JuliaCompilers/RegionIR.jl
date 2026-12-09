@@ -26,9 +26,11 @@
     IRCode(ir::IR) -> IRCode
 
 Export `ir`, imported from Julia IR and then possibly edited or lifted, to Julia IR.
-A `julia.check_bool` is exported only as part of the branch it checks (right before it,
-its only use, at the same location), as it was imported; one left on its own, as when
-DCE removes the branch, is refused.
+A `julia.check_bool` right before the branch it checks (its only use, at the same
+location) is exported as part of that branch, as it was imported; one left on its own, as
+when DCE removes the branch, becomes a branch of its own on the same value, whose two
+edges reach the code after it, so that it throws the `TypeError` a branch throws and
+evaluates its operand once; its result is a phi of `false` and `true` there.
 """
 function CC.IRCode(ir::IR)
     info = julia_semantics(ir)
@@ -47,6 +49,9 @@ const END_STMT = 0x03       # the statement of terminator `op` (`return`, `unrea
 const END_ENTER = 0x04      # the `EnterNode` of `try` `op`; falls through to its body
 const END_LEAVE = 0x05      # `leave` of the trys `leave` (a transfer leaves their bodies);
                             # falls through to the next block, which makes the transfer
+const END_CHECK = 0x06      # `GotoIfNot cond` to the block after the next: the branch of
+                            # `julia.check_bool` `op`, which no branch of its own folds
+const END_SKIP = 0x07       # a jump to the next block: the other edge of an END_CHECK
 
 mutable struct OutBlock
     phis::Vector{Value}         # values defined at its start
@@ -88,6 +93,7 @@ mutable struct Exporter
     opssa::Dict{Op, Int}                # the statement of an operation without results
                                         # (`cell_set`), or the `EnterNode` of a `try`
     sets::Dict{Value, Vector{Op}}       # the `cell_set`s of each cell
+    checks::Dict{Op, Int}               # a check with a branch of its own: the branch's block
 end
 
 function Exporter(ir::IR, info::JuliaInfo)
@@ -105,7 +111,7 @@ function Exporter(ir::IR, info::JuliaInfo)
     end
     return Exporter(ir, info, OutBlock[], Dict{Target, Int}(), ExportTransfer[], Set{Target}(),
                     Set{Region}(), Any[], Any[], UInt32[], Any[], Loc[], UnitRange{Int}[],
-                    Dict{Value, Int}(), Dict{Op, Int}(), sets)
+                    Dict{Value, Int}(), Dict{Op, Int}(), sets, Dict{Op, Int}())
 end
 
 const NO_TARGET = Target(0x00, 0)
@@ -181,7 +187,7 @@ function layout_region!(ex::Exporter, r::Region, cur::Int)
         elseif k != K_CELL || r != ROOT
             # a cell is storage, which Julia keeps for the whole call: one declared
             # where it can run again is made unassigned there
-            push!(ex.blocks[cur].ops, op)
+            cur = layout_op!(ex, op, cur)
         end
     end
     error("region $r has no terminator")
@@ -268,9 +274,29 @@ function layout_cfg_block!(ex::Exporter, r::Region, next::Region, bi::Int)
             cur = layout_owner!(ex, op, cur)
             cur == 0 && return
         elseif k != K_CELL || r != ROOT
-            push!(ex.blocks[cur].ops, op)
+            cur = layout_op!(ex, op, cur)
         end
     end
+end
+
+# Lay out `op`, which owns no regions, in block `cur`; returns the block that goes on
+# after it. A check of a branch condition that the branch after it does not fold
+# (`folds`) branches on its condition itself, both ways to a new block, where its result
+# is a phi of what each way learned (`export_stmt`): the operand is evaluated once.
+function layout_op!(ex::Exporter, op::Op, cur::Int)
+    ir = ex.ir
+    if ir.op_kind[op.id] == K_JL_CHECK_BOOL && !folds(ir, op)
+        b = ex.blocks[cur]
+        b.ends = END_CHECK
+        b.cond = words(ir, op)[1]
+        b.op = op
+        ex.blocks[new_block!(ex, Value[])].ends = END_SKIP
+        ex.blocks[end].op = op
+        ex.checks[op] = cur
+        cur = new_block!(ex, Value[])
+    end
+    push!(ex.blocks[cur].ops, op)
+    return cur
 end
 
 # The terminator `t` ends block `cur`. In a `cfg`, `next` is the block that follows.
@@ -396,7 +422,7 @@ function emit!(ex::Exporter)
             ir.op_kind[b.op.id] == K_JL_ENTER && (ex.ssa[only(results(ir, b.op))] = n)
         elseif b.ends == END_ENTER
             ex.opssa[b.op] = (n += 1)
-        elseif b.ends == END_LEAVE || b.ends == END_COND || emits_goto(ex, bi)
+        elseif b.ends in (END_LEAVE, END_COND, END_CHECK, END_SKIP) || emits_goto(ex, bi)
             n += 1
         end
     end
@@ -445,6 +471,11 @@ function emit_block!(ex::Exporter, bi::Int, b::OutBlock)
         push_term!(ex, op, Core.GotoNode(ex.start[b.dest]))
     elseif b.ends == END_COND
         push_term!(ex, op, Core.GotoIfNot(export_operand(ex, b.cond), ex.start[b.dest]))
+    elseif b.ends == END_CHECK
+        push_stmt!(ex, Core.GotoIfNot(export_operand(ex, b.cond), bi + 2), Any, UInt32(0),
+                   CC.NoCallInfo(), ir.op_loc[op.id])
+    elseif b.ends == END_SKIP
+        push_stmt!(ex, Core.GotoNode(bi + 1), Any, UInt32(0), CC.NoCallInfo(), ir.op_loc[op.id])
     elseif b.ends == END_STMT
         k = ir.op_kind[op.id]
         stmt = if k == K_RETURN
@@ -483,23 +514,36 @@ end
 # A branch whose condition is checked to be a `Bool` right before it, and used nowhere
 # else, is the `GotoIfNot` the check was imported from: it checks its condition itself.
 function fold_check!(ex::Exporter, b::OutBlock)
-    ir = ex.ir
-    c = b.cond
-    isvalue(c) && !isempty(b.ops) || return
+    isempty(b.ops) && return
     check = last(b.ops)
-    ir.op_kind[check.id] == K_JL_CHECK_BOOL && only(results(ir, check)) == value(c) &&
-        nuses(ir, value(c)) == 1 && ir.op_loc[check.id] == ir.op_loc[b.op.id] || return
+    ex.ir.op_kind[check.id] == K_JL_CHECK_BOOL && folds(ex.ir, check) || return
     pop!(b.ops)
-    b.cond = words(ir, check)[1]
+    b.cond = words(ex.ir, check)[1]
     return
+end
+
+# Whether check `check` is folded into the branch laid out right after it (`fold_check!`),
+# which may be the first of a `block` that follows it (laid out where it is).
+function folds(ir::IR, check::Op)
+    br = next_op(ir, check)
+    while br !== nothing && ir.op_kind[br.id] == K_BLOCK
+        br = first_op(ir, only(regions(ir, br)))
+    end
+    br === nothing && return false
+    k = ir.op_kind[br.id]
+    k == K_IF || k == K_CONDBR || return false
+    r = only(results(ir, check))
+    c = words(ir, br)[1]
+    return isvalue(c) && value(c) == r && nuses(ir, r) == 1 && ir.op_loc[check.id] == ir.op_loc[br.id]
 end
 
 function export_stmt(ex::Exporter, op::Op, k::Kind)
     ir = ex.ir
     if k == K_JL_CHECK_BOOL
-        # (an exact export would branch on the value where the check is)
-        throw(ArgumentError("cannot export $op, a check of a branch condition that is not " *
-                            "the only use of its result right before the branch, to Julia IR"))
+        # (first in the block after the branch of its own that `layout_op!` gave it: `false`
+        # from the branch's block, `true` from the one it falls through to)
+        b = ex.checks[op]
+        return Core.PhiNode(Int32[b, b + 1], Any[false, true])
     elseif k == K_JL_POP_EXCEPTION
         h = token(only(words(ir, op)))
         return Expr(:pop_exception, Core.SSAValue(ir.op_kind[h.id] == K_TRY ? ex.opssa[h] :

@@ -277,13 +277,47 @@ jl_anybranch(x) = (Base.inferencebarrier(x) ? 1 : 2) + 1
         err = try execute(back, 1) catch e; e end
         @test err isa TypeError && err.func === :if
     end
-    # a check without its branch cannot be exported on its own
-    ir = only(code_structured(jl_anybranch, Tuple{Any}; profile = :exits)).first
+    # a check without its branch is exported as a branch of its own, which throws what
+    # the branch threw; so is one whose result has another use, which reads the value
+    for uses in (0, 1)
+        ir = only(code_structured(jl_anybranch, Tuple{Any}; profile = :exits)).first
+        blk = only(ops_of(ir, RegionIR.K_BLOCK))
+        RegionIR.replace_uses!(ir, only(results(ir, blk)) => Literal(1))
+        RegionIR.erase!(ir, blk)
+        check = only(ops_of(ir, RegionIR.K_JL_CHECK_BOOL))
+        if uses == 1
+            ret = RegionIR.terminator(ir, RegionIR.ROOT)
+            RegionIR.replace!(ir, ret, RegionIR.K_RETURN, only(results(ir, check));
+                              edges = ((RegionIR.function_exit, ()),))
+        end
+        @test isempty(verify(ir; throw = false))
+        back = CC.IRCode(ir)
+        CC.verify_ir(back)
+        @test execute(back, true) == (uses == 1 ? true : 2)
+        @test execute(back, false) == (uses == 1 ? false : 2)
+        err = try execute(back, 1) catch e; e end
+        @test err isa TypeError && err.func === :if
+    end
+end
+
+# the same inside a try, whose handler sees the `TypeError`
+jl_trycheck(x) = try
+    Base.inferencebarrier(x) ? 10 : 20
+catch e
+    e isa TypeError && e.func === :if ? -1 : -2
+end
+
+@testset "a check without its branch inside a try" begin
+    ir = only(code_structured(jl_trycheck, Tuple{Any}; profile = :exits)).first
+    back = CC.IRCode(ir)        # (untouched: the check is folded into its branch again)
+    @test !any(s -> s isa PhiNode && s.values == Any[false, true], back.stmts.stmt)
     blk = only(ops_of(ir, RegionIR.K_BLOCK))
-    RegionIR.replace_uses!(ir, only(results(ir, blk)) => Literal(1))
-    RegionIR.erase!(ir, blk)
-    @test length(ops_of(ir, RegionIR.K_JL_CHECK_BOOL)) == 1
-    @test_throws ArgumentError CC.IRCode(ir)
+    RegionIR.replace!(ir, blk => (Literal(5),))
+    @test isempty(verify(ir; throw = false))
+    back = CC.IRCode(ir)
+    CC.verify_ir(back)
+    @test execute(back, true) == execute(back, false) == 5
+    @test execute(back, 1) == -1
 end
 
 # What `core.if`, `core.condbr` and `scf.condition` assume of their condition, which none
