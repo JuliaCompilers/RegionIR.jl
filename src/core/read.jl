@@ -137,13 +137,20 @@ end
     region(ir, op, name::Symbol) -> Region
 
 The region of `op` its kind names `name`: `region(ir, iff, :then)`,
-`region(ir, wh, :after)`. Throws for a name the kind does not have.
+`region(ir, wh, :after)`, `region(ir, lp, :body)`. Throws for a name the kind does not
+have, and for an optional region `op` does not have (the handler of a `try` that only
+sets a scope: ask `length(regions(ir, op))` first).
 """
 function region(ir::IR, op::Op, name::Symbol)
     checkop(ir, op)
     names = kindinfo(ir.op_kind[op.id]).region_names
     for i in eachindex(names)
-        @inbounds names[i] === name && return regions(ir, op)[i]
+        if @inbounds names[i] === name
+            rs = regions(ir, op)
+            i <= length(rs) ||
+                throw(ArgumentError("this $(ir.op_kind[op.id]) has no region `$name`"))
+            return rs[i]
+        end
     end
     throw(ArgumentError("$(ir.op_kind[op.id]) has no region `$name`"))
 end
@@ -212,14 +219,20 @@ end
 
 """
     ResultOf(op, k)
-    ArgumentOf(region, k)
 
-The definition of a value: result `k` of an operation, or argument `k` of a region.
+The definition of a value that is result `k` of operation `op` (see [`def`](@ref)).
 """
 struct ResultOf
     op::Op
     k::Int
 end
+"""
+    ArgumentOf(region, k)
+
+The definition of a value that is argument `k` of `region` (see [`def`](@ref)): of the
+function for [`ROOT`](@ref), of a block of a `cfg`, of a loop's body (the first argument
+of an `scf.for` body is its induction variable, which the loop produces itself).
+"""
 struct ArgumentOf
     region::Region
     k::Int

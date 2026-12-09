@@ -94,7 +94,7 @@ function lift_single!(ir::IR, cfg::Op, H::Union{Handlers, Nothing} = nothing)
             nres = length(results(ir, cfg))
             S.wrap = add!(b, K_BLOCK; regions = 1)
             move_bindings!(ir, completion(cfg), 1:nres, completion(S.wrap))
-            b = Builder(ir, at_end(only(regions(ir, S.wrap))); loc = b.loc)
+            b = Builder(ir, at_end(region(ir, S.wrap, :body)); loc = b.loc)
         else
             # what follows is dead; the lift ends the region after the `cfg`, which goes
             foreach(op -> discard!(ir, op), collect_after(ir, cfg))
@@ -174,7 +174,7 @@ function advance!(S::SingleLift, src::Int, dst::Int, blocks::Set{Int}, b::Builde
         if dst == loop.header
             e = only(edges_between(g, src, dst))
             args = collect(edge_words(ir, e))
-            add!(b, K_CONTINUE; edges = ((entry(only(regions(ir, loop.op))), args),),
+            add!(b, K_CONTINUE; edges = ((entry(region(ir, loop.op, :body)), args),),
                  loc = ir.op_loc[e.op.id], flags = ir.op_flags[e.op.id])
             count_args!(S, args)
             return nothing
@@ -258,7 +258,7 @@ function emit_loop!(S::SingleLift, h::Int, b::Builder)
     loc = loc_of_block(ir, g.blocks[h], b.loc)
     lp = add!(b, K_LOOP, init...; types = Any[type(ir, v) for v in escapes], regions = 1, loc)
     S.stats.loops += 1
-    body = only(regions(ir, lp))
+    body = region(ir, lp, :body)
     move_bindings!(ir, entry(g.blocks[h]), eachindex(args), entry(body))
     # after the loop, its results stand for the escaping values
     res = Dict(zip(escapes, results(ir, lp)))
@@ -353,7 +353,7 @@ function arm!(S::SingleLift, r::Region, dst::Int, e::Edge, x::Int, arm::Set{Int}
         if loop !== nothing && (dst == loop.header || !(dst in loop.blocks))
             if dst == loop.header
                 args = collect(edge_words(ir, e))
-                add!(b, K_CONTINUE; edges = ((entry(only(regions(ir, loop.op))), args),))
+                add!(b, K_CONTINUE; edges = ((entry(region(ir, loop.op, :body)), args),))
                 count_args!(S, args)
             else
                 add!(b, K_BREAK; edges = ((completion(loop.op), loop.escapes),))

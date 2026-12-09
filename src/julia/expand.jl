@@ -27,7 +27,7 @@ counted_type(@nospecialize(T)) = T isa DataType && T <: Base.BitInteger
 
 function for_problems(ir::IR, op::Op)
     problems = String[]
-    args = arguments(ir, only(regions(ir, op)))
+    args = arguments(ir, region(ir, op, :body))
     isempty(args) && return problems           # the kind's check reports it
     T = type(ir, first(args))
     counted_type(T) ||
@@ -85,7 +85,7 @@ function expand!(ir::IR, loops::Vector{Op})
         any(in(named), gone) &&
             throw(ArgumentError("cannot expand $op: a token names it or a terminator in it"))
         ir.op_kind[op.id] == K_SCF_FOR || continue
-        T = type(ir, first(arguments(ir, only(regions(ir, op)))))
+        T = type(ir, first(arguments(ir, region(ir, op, :body))))
         counted_type(T) ||
             throw(ArgumentError("cannot expand $op: its induction variable's type $T is not a fixed-width integer"))
     end
@@ -113,7 +113,7 @@ function expand_while!(ir::IR, wh::Op, subst::Dict{Value, Operand})
     lp = add!(b, K_LOOP, words(ir, wh)...; types = Any[type(ir, v) for v in results(ir, wh)],
               regions = 1, region_args = (Any[type(ir, v) for v in args],))
     swap_bindings!(ir, completion(wh), 1:nres, completion(lp), 1:nres)
-    body = only(regions(ir, lp))
+    body = region(ir, lp, :body)
     swap_bindings!(ir, entry(test_r), eachindex(args), entry(body), eachindex(args))
     bb = Builder(ir, at_end(body); loc)
     move_ops!(ir, test_r, bb)
@@ -133,7 +133,7 @@ function expand_while!(ir::IR, wh::Op, subst::Dict{Value, Operand})
     if !isempty(kept)
         blk = add!(bb, K_BLOCK; types = Any[type(ir, bargs[k]) for k in kept], regions = 1,
                    loc = cloc)
-        add!(Builder(ir, at_end(only(regions(ir, blk)))), K_YIELD, payload[kept]...; loc = cloc)
+        add!(Builder(ir, at_end(region(ir, blk, :body))), K_YIELD, payload[kept]...; loc = cloc)
         swap_bindings!(ir, entry(after), kept, completion(blk), eachindex(kept))
     end
     move_ops!(ir, after, bb)
@@ -146,7 +146,7 @@ end
 function expand_for!(ir::IR, fo::Op)
     lower, upper, step = words(ir, fo)[1:3]
     init = collect(words(ir, fo))[4:end]
-    body = only(regions(ir, fo))
+    body = region(ir, fo, :body)
     args = collect(arguments(ir, body))
     iv = first(args)
     T = type(ir, iv)
@@ -162,7 +162,7 @@ function expand_for!(ir::IR, fo::Op)
     function counted_loop!(b, types, test_first::Bool)
         lp = add!(b, K_LOOP, lower, init...; types, regions = 1,
                   region_args = (Any[type(ir, v) for v in args],))
-        lbody = only(regions(ir, lp))
+        lbody = region(ir, lp, :body)
         swap_bindings!(ir, entry(body), eachindex(args), entry(lbody), eachindex(args))
         bb = Builder(ir, at_end(lbody); loc)
         # the tests are the loop's (its location), the increment is the yield's

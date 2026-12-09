@@ -108,7 +108,7 @@ end
 
 # Whether region `r` is the handler of `try` `o`.
 is_handler(ir::IR, o::Op, r::Region) =
-    ir.op_kind[o.id] == K_TRY && length(regions(ir, o)) == 2 && regions(ir, o)[2] == r
+    ir.op_kind[o.id] == K_TRY && length(regions(ir, o)) == 2 && region(ir, o, :handler) == r
 
 function single_exit_problem(ir::IR, t::Op, k::Kind)
     (k == K_YIELD || k == K_SCF_CONDITION) && return nothing
@@ -119,7 +119,7 @@ function single_exit_problem(ir::IR, t::Op, k::Kind)
         while true
             o = owner(ir, r)
             if o == T
-                r == first(regions(ir, T)) && return nothing
+                r == region(ir, T, :body) && return nothing
                 return "break to a try from its handler"
             end
             ir.op_kind[o.id] == K_IF || is_handler(ir, o, r) ||

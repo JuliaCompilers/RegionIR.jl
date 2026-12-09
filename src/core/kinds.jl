@@ -107,6 +107,7 @@ struct KindInfo
     nresults::Int                       # -1: any number, fixed at creation
     attributes::Vector{Pair{Symbol, Type}}
     nregions::Int                       # -1: any number, fixed at creation
+    min_regions::Int                    # the regions after this many are optional
     region_names::Vector{Symbol}        # empty, or one name per region
     terminator::TerminatorClass
     edges::Vector{EdgeClass}            # EXPLICIT: the class of each edge
@@ -123,7 +124,7 @@ end
 # Registration copies the table (doubling it when it would be more than half full) and
 # publishes the copy, so lookups take no lock.
 const NO_KINDINFO = KindInfo(NO_KIND, :none, :none, OperandRole[], 0, Pair{Symbol, Type}[],
-                             0, Symbol[], NOT_TERMINATOR, EdgeClass[], 0, 1, nothing, nothing,
+                             0, 0, Symbol[], NOT_TERMINATOR, EdgeClass[], 0, 1, nothing, nothing,
                              nothing)
 mutable struct KindTable
     @atomic slots::Vector{KindInfo}
@@ -201,7 +202,10 @@ cannot both be registered, so a registered kind's number is its name.
 
 Operands are `OperandRole`s or symbols; a name ending in `...` is variadic. `results` and
 `regions` are counts, or `-1` for a count fixed when the operation is created; `regions`
-may instead name each region (`[:then, :else]`). The names of the operand roles and
+may instead name each region (`[:then, :else]`), and then the regions after the first
+`min_regions` (by default all of them are required) are optional: an operation has the
+first `n` of them, `min_regions <= n <= length(regions)` (`core.try`'s handler). The
+names of the operand roles and
 regions are how a pass reads the parts of an operation ([`operand`](@ref),
 [`operands`](@ref), [`region`](@ref)); within each list they must differ.
 `attributes` lists the names and types of the kind's attributes. `check(ir, op)`, if
@@ -241,6 +245,7 @@ that claims only that.
 function register_kind!(dialect::Symbol, name::Symbol;
                         operands = OperandRole[], results::Int = 0,
                         attributes = Pair{Symbol, Type}[], regions = 0,
+                        min_regions::Union{Nothing, Int} = nothing,
                         terminator::TerminatorClass = NOT_TERMINATOR,
                         edges = EdgeClass[], min_edges::Int = length(edges),
                         forwarded::Int = 1,
@@ -252,6 +257,12 @@ function register_kind!(dialect::Symbol, name::Symbol;
     region_names = regions isa Integer ? Symbol[] : Symbol[r for r in regions]
     allunique(region_names) || error("$dialect.$name: two regions have the same name")
     regions = regions isa Integer ? Int(regions) : length(region_names)
+    if min_regions === nothing
+        min_regions = max(regions, 0)
+    else
+        !isempty(region_names) && 0 <= min_regions <= regions ||
+            error("$dialect.$name: `min_regions` is for named regions, between 0 and their number")
+    end
     for (i, r) in enumerate(roles)
         r.variadic && i != length(roles) &&
             error("$dialect.$name: variadic operand role `$(r.name)` must come last")
@@ -296,6 +307,7 @@ function register_kind!(dialect::Symbol, name::Symbol;
                 error("kinds $dialect.$name and $(old.dialect).$(old.name) have the same number")
             same = old.operands == roles && old.nresults == results &&
                    old.attributes == attrs && old.nregions == regions &&
+                   old.min_regions == min_regions &&
                    old.region_names == region_names &&
                    old.terminator == terminator && old.edges == edges &&
                    old.min_edges == min_edges && old.forwarded == forwarded &&
@@ -313,7 +325,8 @@ function register_kind!(dialect::Symbol, name::Symbol;
         else
             new = copy(slots)
         end
-        new[i] = KindInfo(k, dialect, name, roles, results, attrs, regions, region_names,
+        new[i] = KindInfo(k, dialect, name, roles, results, attrs, regions, min_regions,
+                          region_names,
                           terminator,
                           edges, min_edges, forwarded, owner, check, summary)
         @atomic :release KINDS.slots = new

@@ -72,7 +72,7 @@ const SCF_FOR_OWNER = RegionOwner(
 
 function check_scf_for(ir::IR, op::Op)
     problems = String[]
-    body = only(regions(ir, op))
+    body = region(ir, op, :body)
     args = arguments(ir, body)
     isempty(args) && return ["its body has no induction variable"]
     append!(problems, region_ends(ir, body, K_YIELD, "its body"))
@@ -108,7 +108,7 @@ end
 
 # (a counted loop terminates, by its contract)
 const K_SCF_FOR = register_kind!(:scf, :for;
-    operands = [:lower, :upper, :step, Symbol("init...")], results = -1, regions = 1,
+    operands = [:lower, :upper, :step, Symbol("init...")], results = -1, regions = [:body],
     attributes = [:inclusive => Bool], owner = SCF_FOR_OWNER, check = check_scf_for,
     summary = STRUCTURAL_REMOVABLE)
 
@@ -136,7 +136,7 @@ end
 function check_scf_condition(ir::IR, op::Op)
     r = ir.op_parent[op.id]
     o = owner(ir, r)
-    o !== nothing && ir.op_kind[o.id] == K_SCF_WHILE && first(regions(ir, o)) == r ||
+    o !== nothing && ir.op_kind[o.id] == K_SCF_WHILE && region(ir, o, :before) == r ||
         return ["only the before region of an scf.while ends in scf.condition"]
     return String[]
 end
@@ -181,7 +181,7 @@ last result.
 """
 function add_carry!(ir::IR, fo::Op, @nospecialize(T); init, next = nothing)
     check_loop(ir, fo, K_SCF_FOR)
-    body = only(regions(ir, fo))
+    body = region(ir, fo, :body)
     y = terminator(ir, body)
     y === nothing && edit_error("the body of $fo has no terminator")
     o = slot_operand(ir, init)

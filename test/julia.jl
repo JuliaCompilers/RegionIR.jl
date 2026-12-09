@@ -162,6 +162,9 @@ const JL_TRUE = true
     @test kind(ir, terminator(ir, regions(ir, cfg)[1])) == K_CONDBR
     call = first(ops_of(ir, K_JL_CALL))
     g, z, x = operands(ir, call)
+    # a call's parts by role: the callee, then the arguments
+    @test RegionIR.operand(ir, call, :callee) == g
+    @test operands(ir, call, :args) == [z, x]
     # a binding reference, or the binding partition Julia 1.14 resolves it to
     @test g isa GlobalRef ? g == GlobalRef(Base, :slt_int) : g isa Literal
     @test z isa Literal && z.value === 0

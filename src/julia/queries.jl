@@ -161,15 +161,15 @@ end
 """
     callee(ir, op) -> Union{Some, Nothing}
 
-The function a `julia.call` or `julia.invoke` calls, if it is known (see
-[`known_constant`](@ref)).
+The function a `julia.call`, `julia.invoke` or `julia.invoke_modify` calls, if it is
+known (see [`known_constant`](@ref)); `nothing` for any other operation. The operand that
+names it is the call's `:callee` role (`operand(ir, op, :callee)`, usually a `GlobalRef`
+in imported code), its arguments the variadic `:args` (`operands(ir, op, :args)`).
 """
 function callee(ir::IR, op::Op)
     k = kind(ir, op)
     k == K_JL_CALL || k == K_JL_INVOKE || k == K_JL_INVOKE_MODIFY || return nothing
-    ops = words(ir, op)
-    isempty(ops) && return nothing
-    return known_constant(ir, ops[1])
+    return known_constant(ir, @inbounds words(ir, op)[1])
 end
 
 """

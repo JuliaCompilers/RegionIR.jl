@@ -144,7 +144,7 @@ the_other(ir::IR, op::Op, r::Region) = (rs = regions(ir, op); rs[1] == r ? rs[2]
 function form_block!(F::IfElse, blk::Op, bs::Vector{Op})
     ir = F.ir
     work = Tuple{Region, Op, Vector{Op}}[]
-    r = only(regions(ir, blk))
+    r = region(ir, blk, :body)
     outer, residual, pinned = form_region!(F, r, blk, bs, work)
     if outer != NO_OP && !pinned && !(blk in F.named) && !any(in(F.named), residual)
         for b in residual
@@ -257,7 +257,7 @@ end
 # operations in its region, `outer` taking over its results.
 function dissolve!(F::IfElse, blk::Op, outer::Op)
     ir = F.ir
-    r = only(regions(ir, blk))
+    r = region(ir, blk, :body)
     n = length(results(ir, blk))
     swap_bindings!(ir, completion(blk), 1:n, completion(outer), 1:n)
     discard!(ir, terminator(ir, r))

@@ -168,9 +168,8 @@ function head(d::RewriteDriver, op::Op)
     f = d.heads[op]
     if f === UNRESOLVED
         # without Julia's facts (a bare IR) only a literal callee is known
-        os = operands(d.ir, op)
-        c = d.ir.ext isa JuliaInfo || !isempty(os) && os[1] isa Literal ? callee(d.ir, op) :
-            nothing
+        c = d.ir.ext isa JuliaInfo || operand(d.ir, op, :callee) isa Literal ?
+            callee(d.ir, op) : nothing
         f = d.heads[op] = c === nothing ? UNKNOWN : something(c)
     end
     return f
@@ -183,7 +182,7 @@ const UNKNOWN = Unknown()
 # The arguments of `op` as a rule sees them: a call's operands after the callee, any
 # other operation's operands.
 rule_arguments(d::RewriteDriver, op::Op) =
-    Any[o for o in @view operands(d.ir, op)[(iscall(d.ir, op) ? 2 : 1):end]]
+    Any[(iscall(d.ir, op) ? operands(d.ir, op, :args) : operands(d.ir, op))...]
 
 # A new operation of head `h` (a kind, or the function a call calls) with `args`.
 new_operands(@nospecialize(h), args) =

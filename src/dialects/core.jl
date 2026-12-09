@@ -48,9 +48,7 @@ const TRY_OWNER = RegionOwner(
 
 function check_try(ir::IR, op::Op)
     problems = String[]
-    rs = regions(ir, op)
-    1 <= length(rs) <= 2 || push!(problems, "a try has a body and at most one handler, not $(length(rs)) regions")
-    for r in rs
+    for r in regions(ir, op)
         isempty(arguments(ir, r)) || push!(problems, "region $r of a try has arguments")
     end
     os = operands(ir, op)
@@ -118,7 +116,8 @@ const STRUCTURAL = (; removable = false, speculatable = false, repeatable = fals
 const STRUCTURAL_REMOVABLE = (; STRUCTURAL..., removable = true)
 
 const K_TRY = register_kind!(:core, :try; operands = [Symbol("scope...")], results = -1,
-                             regions = -1, owner = TRY_OWNER, check = check_try,
+                             regions = [:body, :handler], min_regions = 1,
+                             owner = TRY_OWNER, check = check_try,
                              summary = STRUCTURAL_REMOVABLE)
 const K_CELL = register_kind!(:core, :cell; results = 1, check = check_cell)
 const K_CELL_SET = register_kind!(:core, :cell_set; operands = [:cell, Symbol("value...")],
@@ -132,8 +131,8 @@ const K_IF = register_kind!(:core, :if; operands = [:cond], results = -1,
                             regions = [:then, :else],
                             owner = IF_OWNER, summary = STRUCTURAL_REMOVABLE)
 const K_LOOP = register_kind!(:core, :loop; operands = [Symbol("init...")], results = -1,
-                              regions = 1, owner = LOOP_OWNER, summary = STRUCTURAL)
-const K_BLOCK = register_kind!(:core, :block; results = -1, regions = 1,
+                              regions = [:body], owner = LOOP_OWNER, summary = STRUCTURAL)
+const K_BLOCK = register_kind!(:core, :block; results = -1, regions = [:body],
                                owner = BLOCK_OWNER, summary = STRUCTURAL_REMOVABLE)
 const K_CFG = register_kind!(:core, :cfg; operands = [Symbol("init...")], results = -1,
                              regions = -1, owner = CFG_OWNER, summary = STRUCTURAL)
@@ -177,7 +176,7 @@ function loop!(f, b::Builder, @nospecialize(init...); types = (), carry_types = 
     carry_types = carry_types === nothing ?
                   Any[init_type(b.ir, x) for x in anyvec(init)] : anyvec(carry_types)
     return build!(b, K_LOOP, init...; types, regions = 1, region_args = (carry_types,)) do op
-        body = only(regions(b.ir, op))
+        body = region(b.ir, op, :body)
         f(only(region_builders(b, op)), collect(arguments(b.ir, body)), op)
     end
 end
@@ -266,7 +265,7 @@ function left_trys(ir::IR, e::Edge)
     while true
         o = owner(ir, r)
         o === nothing && return out
-        ir.op_kind[o.id] == K_TRY && r == first(regions(ir, o)) && push!(out, o)
+        ir.op_kind[o.id] == K_TRY && r == region(ir, o, :body) && push!(out, o)
         o == X && return out
         r = ir.op_parent[o.id]
     end

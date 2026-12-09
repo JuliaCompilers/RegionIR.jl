@@ -591,6 +591,13 @@ end
         @test target(ir, only(edges(ir, brk))) == completion(s.lp)
         replace!(ir, s.lp, K_LOOP, s.z)
         @test well_formed(ir)
+        # a try takes the regions of an `if` (a body and a handler), not those of a cfg
+        # of four blocks (its optional handler aside, its regions are fixed)
+        @test replace!(ir, s.ifop, RegionIR.K_TRY; types = (Int,)) === s.ifop
+        @test length(regions(ir, s.ifop)) == 2 && well_formed(ir)
+        cir, _ = sample_cfg()
+        cfg = first(all_ops(cir))
+        @test refused(() -> replace!(cir, cfg, RegionIR.K_TRY; types = (Int,)), cir)
         # a token holds on to what it names, from outside or from a region it keeps
         ref = RegionIR.insert!(ir, before(yop), K_TEST_REF, Token(tmp))
         @test refused(() -> replace!(ir, tmp, K_TEST_PAIR, s.x, Literal(1); types = (Int, Int)), ir)

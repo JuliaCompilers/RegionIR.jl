@@ -153,11 +153,7 @@ const RW_ORDER = RegionIR.register_kind!(:rwtest, :order;
     @test !RegionIR.isalive(ir, zop)
     # an unknown callee is not `nothing`
     @test rewrite!(ir, RewriteRule[@rewrite nothing(~x) => ~x]; result_type = RW_TYPE) == 0
-    # nor does a call without operands
+    # a call has a callee: one without operands cannot be made
     ir = RegionIR.IR(Any[])
-    RegionIR.batch!(ir) do
-        b = RegionIR.Builder(ir)
-        RegionIR.return!(b, RegionIR.value!(b, K_JL_CALL; type = Int))
-    end
-    @test rewrite!(ir, RewriteRule[]; result_type = RW_TYPE) == 0
+    @test_throws ArgumentError RegionIR.value!(RegionIR.Builder(ir), K_JL_CALL; type = Int)
 end

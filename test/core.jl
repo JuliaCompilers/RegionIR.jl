@@ -129,6 +129,7 @@ end
     @test RegionIR.region(ir, iff, :then) == regions(ir, iff)[1]
     @test RegionIR.region(ir, iff, :else) == regions(ir, iff)[2]
     @test operands(ir, lp, :init) == [x, Literal(2)]
+    @test RegionIR.region(ir, lp, :body) == only(regions(ir, lp))
     @test RegionIR.operand(ir, terminator(ir, ROOT), :value) == only(results(ir, lp))
     @test isempty(operands(ir, terminator(ir, RegionIR.region(ir, iff, :else)), :values)[2:end])
     # a name the kind does not have, a variadic role as one operand and the reverse
@@ -136,13 +137,31 @@ end
     @test_throws ArgumentError RegionIR.region(ir, lp, :then)
     @test_throws ArgumentError RegionIR.operand(ir, lp, :init)
     @test_throws ArgumentError operands(ir, iff, :cond)
-    # an owner whose callbacks answer for the regions it has: a try without any is
-    # reported, not a crash of the verifier
-    ir = IR([Int])
-    b = Builder(ir)
-    add!(b, RegionIR.K_TRY)
-    return!(b, arguments(ir, ROOT)[1])
-    @test any(p -> occursin("a try has a body", p.message), verify(ir; throw = false))
+    # optional named regions: a try has a body and may have a handler, which only one
+    # that has it can be asked for
+    for n in (0, 3)
+        @test_throws ArgumentError add!(Builder(IR([Int])), RegionIR.K_TRY; regions = n)
+    end
+    for n in (1, 2)
+        ir = IR([Int])
+        b = Builder(ir)
+        t = add!(b, RegionIR.K_TRY; regions = n)
+        foreach(r -> yield!(Builder(ir, r)), regions(ir, t))
+        return!(b, arguments(ir, ROOT)[1])
+        @test isempty(problems(ir))
+        @test RegionIR.region(ir, t, :body) == regions(ir, t)[1]
+        if n == 2
+            @test RegionIR.region(ir, t, :handler) == regions(ir, t)[2]
+        else
+            @test_throws ArgumentError RegionIR.region(ir, t, :handler)
+        end
+    end
+    @test_throws ErrorException register_kind!(:ext, :opt; regions = 2, min_regions = 1,
+                                               owner = RegionIR.RegionOwner(
+                                                   entry_successors = (ir, op) -> ()))
+    @test_throws ErrorException register_kind!(:ext, :opt; regions = [:a], min_regions = 2,
+                                               owner = RegionIR.RegionOwner(
+                                                   entry_successors = (ir, op) -> ()))
 end
 
 @testset "construction and reading" begin

@@ -386,8 +386,9 @@ function check_schema(ki::KindInfo, nopnd, nedges, nres, nreg, attributes)
         throw(ArgumentError("$k: forwards from operand $(ki.forwarded), but has $nopnd"))
     ki.nresults < 0 || nres == ki.nresults ||
         throw(ArgumentError("$k: expected $(ki.nresults) results, got $nres"))
-    ki.nregions < 0 || nreg == ki.nregions ||
-        throw(ArgumentError("$k: expected $(ki.nregions) regions, got $nreg"))
+    ki.nregions < 0 || ki.min_regions <= nreg <= ki.nregions ||
+        throw(ArgumentError("$k: expected $(ki.min_regions == ki.nregions ? "" :
+                             "$(ki.min_regions) to ")$(ki.nregions) regions, got $nreg"))
     check_attributes(ki, attributes)
 end
 
