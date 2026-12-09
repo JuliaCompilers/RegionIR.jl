@@ -368,7 +368,11 @@ function export_value(ex::Exporter, @nospecialize(x))
         d == -ROOT.id && return Core.Argument(Int(ex.ir.val_index[x.id]))
         return Core.SSAValue(ex.ssa[x])
     elseif x isa Literal
-        return x.value
+        # an object Julia's IR reads as a reference where it evaluates a value (a global,
+        # an SSA value, an argument) is data as a literal: quoted, as import finds such
+        # data (`Literal`)
+        v = x.value
+        return v isa Union{GlobalRef, Core.SSAValue, Core.Argument} ? QuoteNode(v) : v
     elseif x isa GlobalRef
         return x
     end
@@ -518,6 +522,9 @@ function export_stmt(ex::Exporter, op::Op, k::Kind)
                    for v in (only(results(ir, token(o))),) if haskey(ex.ssa, v)]
         return Core.PhiCNode(vals)
     end
+    # (the arguments of a head that holds only data are kept as they were found)
+    head = get(HEAD_OF, k, nothing)
+    head === nothing || CODECS[head].class == OPERANDS || return statement(ir, op)
     return statement(x -> export_value(ex, x), ir, op)
 end
 
