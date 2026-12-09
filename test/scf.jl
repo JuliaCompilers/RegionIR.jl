@@ -530,4 +530,276 @@ end
     @test run_expanded(ir, 3) == (10, 107)       # 7 runs of the after region
 end
 
+@testset "threading state through a loop" begin
+    using RegionIR: add_loop_state!, Use, before, setoperand!, check_useindex, nuses, loop!,
+                    if!, continue!, unreachable!
+    add(b, x, y) = value!(b, K_JL_CALL, Literal(Core.Intrinsics.add_int), x, y; type = Int)
+    mul(b, x, y) = value!(b, K_JL_CALL, Literal(Core.Intrinsics.mul_int), x, y; type = Int)
+    # the next state of a stream: 3s + x
+    step(b, s, x) = add(b, mul(b, s, Literal(3)), x)
+    stream(s, xs) = foldl((s, x) -> 3s + x, xs; init = s)
+    # make the function return its first result and the states
+    function return_states!(ir, op, states)
+        ret = terminator(ir, ROOT)
+        tup = RegionIR.insert!(ir, before(ret), K_JL_CALL, Literal(tuple),
+                               first(results(ir, op)), states...;
+                               types = (Tuple{Int, ntuple(_ -> Int, length(states))...},))
+        setoperand!(ir, Use(ret, 1), only(results(ir, tup)))
+    end
+    function lowered(ir)
+        expand_loops!(ir)
+        verify(ir; profile = :exits)
+        back = CC.IRCode(ir)
+        CC.verify_ir(back)
+        return rt_lower(back)
+    end
+    function check(ir)
+        @test isempty(check_useindex(ir))
+        @test isempty(scf_problems(ir))
+    end
+
+    # scf.for over 1:n, summing: two states, one fed the counter
+    function for_ir()
+        ir = IR([Any, Int])
+        b = Builder(ir)
+        fo = add!(b, K_SCF_FOR, Literal(1), arguments(ir, ROOT)[2], Literal(1), Literal(0);
+                  types = (Int,), regions = 1, region_args = ((Int, Int),),
+                  attributes = (; inclusive = true))
+        body = only(regions(ir, fo))
+        iv, acc = arguments(ir, body)
+        bb = Builder(ir, body)
+        yield!(bb, add(bb, acc, iv))
+        return!(b, first(results(ir, fo)))
+        ir.ext = fresh_info(Any[Tuple{}, Int])
+        return ir, fo
+    end
+    ir, fo = for_ir()
+    @test nuses(ir, first(results(ir, fo))) == 1          # builds the use index
+    states = add_loop_state!(ir, fo, Int, [Literal(5), Literal(7)]) do rs, args
+        body = only(rs)
+        @test length(args) == 1 && length(args[1]) == 2
+        @test args[1] == arguments(ir, body)[3:4]
+        y = terminator(ir, body)
+        yb = Builder(ir, before(y))
+        row = [step(yb, args[1][1], first(arguments(ir, body))), step(yb, args[1][2], Literal(1))]
+        term -> (@test term == y; row)
+    end
+    @test states == results(ir, fo)[2:3]
+    return_states!(ir, fo, states)
+    check(ir)
+    f = lowered(ir)
+    for n in (0, 1, 4)
+        @test f(n) == (sum(1:n), stream(5, 1:n), stream(7, ones(Int, n)))
+    end
+
+    # scf.while: the before region steps the state by its counter, and its condition
+    # passes that to the after region and out; the after region steps it by 100
+    ir, wh = while_ir()
+    states = add_loop_state!(ir, wh, Int, [Literal(1)]) do rs, args
+        before_r, after_r = rs
+        c, y = terminator(ir, before_r), terminator(ir, after_r)
+        @test args == [arguments(ir, before_r)[2:2], arguments(ir, after_r)[3:3]]
+        cb = Builder(ir, before(c))
+        at_c = step(cb, only(args[1]), first(arguments(ir, before_r)))
+        at_y = step(Builder(ir, before(y)), only(args[2]), Literal(100))
+        term -> term == c ? [at_c] : term == y ? [at_y] : error("not an exit: $term")
+    end
+    @test states == results(ir, wh)[3:3]
+    return_states!(ir, wh, states)
+    check(ir)
+    function while_ref(x)
+        s = 1
+        while true
+            s = 3s + x
+            x < 10 || return (x, s)
+            s = 3s + 100
+            x += 1
+        end
+    end
+    f = lowered(ir)
+    for x in (10, 9, 6)                # the after region runs 0, 1 and 4 times
+        @test f(x) == while_ref(x)
+    end
+
+    # core.loop: a `continue` from an `if` passes one row, a `break` from the other arm
+    # another; a `return` from inside carries none
+    function loop_ir()
+        ir = IR([Any, Int])
+        n = arguments(ir, ROOT)[2]
+        b = Builder(ir)
+        lp = loop!(b, Literal(0); types = (Int,)) do body, (i,), lp
+            if!(body, value!(body, K_JL_CALL, Literal(Core.Intrinsics.slt_int), n,
+                             Literal(0); type = Bool)) do t, e, _
+                return!(t, Literal((-1, -1)))
+                yield!(e)
+            end
+            if!(body, value!(body, K_JL_CALL, Literal(Core.Intrinsics.slt_int), i, n;
+                             type = Bool)) do t, e, _
+                continue!(t, lp, add(t, i, Literal(1)))
+                break!(e, lp, i)
+            end
+            unreachable!(body)
+        end
+        return!(b, first(results(ir, lp)))
+        ir.ext = fresh_info(Any[Tuple{}, Int])
+        return ir, lp
+    end
+    ir, lp = loop_ir()
+    @test nuses(ir, first(results(ir, lp))) == 1
+    states = add_loop_state!(ir, lp, Int, [Literal(2)]) do rs, args
+        body = only(rs)
+        s = only(only(args))
+        @test s == arguments(ir, body)[2]
+        empty!(args[1])             # the callback's copy: the edit keeps its own
+        rows = Dict{RegionIR.Op, Vector{Any}}()
+        RegionIR.walk(ir, body) do x
+            k = kind(ir, x)
+            if k == K_CONTINUE
+                rows[x] = [step(Builder(ir, before(x)), s, first(arguments(ir, body)))]
+            elseif k == K_BREAK
+                rows[x] = [add(Builder(ir, before(x)), s, Literal(1000))]
+            end
+        end
+        term -> rows[term]
+    end
+    return_states!(ir, lp, states)
+    check(ir)
+    loop_ref(n) = (n, stream(2, 0:n-1) + 1000)
+    f = lowered(ir)
+    for n in (0, 1, 4)
+        @test f(n) == loop_ref(n)
+    end
+    @test f(-1) == (-1, -1)        # a return carries no state
+
+    # nested core.loops, each threading the state: the inner one runs j = 0, 1, and its
+    # body continues the outer loop at j = 2, a transfer of the outer loop's state only
+    function nested_ir()
+        ir = IR([Any, Int])
+        n = arguments(ir, ROOT)[2]
+        b = Builder(ir)
+        lt(b, x, y) = value!(b, K_JL_CALL, Literal(Core.Intrinsics.slt_int), x, y; type = Bool)
+        outer = loop!(b, Literal(0); types = (Int,)) do ob, (i,), outer
+            if!(ob, lt(ob, i, n)) do t, e, _
+                yield!(t)
+                break!(e, outer, i)
+            end
+            loop!(ob, Literal(0)) do ib, (j,), inner
+                if!(ib, lt(ib, j, Literal(2))) do t, e, _
+                    continue!(t, inner, add(t, j, Literal(1)))
+                    continue!(e, outer, add(e, i, Literal(1)))
+                end
+                unreachable!(ib)
+            end
+            unreachable!(ob)
+        end
+        return!(b, first(results(ir, outer)))
+        ir.ext = fresh_info(Any[Tuple{}, Int])
+        return ir, outer
+    end
+    ir, outer = nested_ir()
+    @test nuses(ir, first(results(ir, outer))) == 1          # builds the use index
+    at_exit = Dict{RegionIR.Op, Vector{Any}}()
+    asked = RegionIR.Op[]
+    states = add_loop_state!(ir, outer, Int, [Literal(2)]) do rs, args
+        s = only(only(args))
+        body = only(rs)
+        inner = only(op for op in ops(ir, body) if kind(ir, op) == K_LOOP)
+        RegionIR.walk(ir, body) do x
+            kind(ir, x) == K_BREAK && (at_exit[x] = [s])
+        end
+        add_loop_state!(ir, inner, Int, [s]) do irs, iargs
+            t = only(only(iargs))
+            j = first(arguments(ir, only(irs)))
+            RegionIR.walk(ir, only(irs)) do x
+                kind(ir, x) == K_CONTINUE || return
+                into_inner = RegionIR.target(ir, RegionIR.Edge(x, 1)) == entry(only(irs))
+                at_exit[x] = [into_inner ? step(Builder(ir, before(x)), t, j) :
+                              add(Builder(ir, before(x)), t, Literal(1000))]
+            end
+            term -> (push!(asked, term); at_exit[term])
+        end
+        term -> (push!(asked, term); at_exit[term])
+    end
+    # each continue was asked for once, by the loop it continues
+    @test length(asked) == 3 && allunique(asked)
+    return_states!(ir, outer, states)
+    check(ir)
+    function nested_ref(n)
+        s = 2
+        for i in 0:n-1
+            s = 3(3s + 0) + 1 + 1000
+        end
+        return (n, s)
+    end
+    f = lowered(ir)
+    for n in (0, 1, 4)
+        @test f(n) == nested_ref(n)
+    end
+
+    # what is refused, before anything changes
+    ir, fo = for_ir()
+    called = Ref(false)
+    nop = (rs, args) -> (called[] = true; _ -> Any[])
+    b = Builder(ir, before(fo))
+    iff = RegionIR.if!(b, Literal(true)) do t, e, _
+        yield!(t); yield!(e)
+    end
+    printed = sprint(show, MIME"text/plain"(), ir)
+    @test_throws ArgumentError add_loop_state!(nop, ir, iff, Int, [Literal(1)])   # not a loop
+    @test_throws ArgumentError add_loop_state!(nop, ir, fo, Int,
+                                               [RegionIR.Value(Int32(10_000))])  # no such value
+    @test_throws ArgumentError add_loop_state!(nop, ir, fo, Int, [RegionIR.Token(fo)])
+    @test !called[] && sprint(show, MIME"text/plain"(), ir) == printed
+    # a break that passes no value to a loop with one result (the continue is well formed:
+    # nothing is added to the body either)
+    ir = IR([Any])
+    lp = loop!(Builder(ir), Literal(0); types = (Int,)) do body, (i,), lp
+        if!(body, Literal(true)) do t, e, _
+            continue!(t, lp, i)
+            break!(e, lp)
+        end
+        unreachable!(body)
+    end
+    return!(Builder(ir), Literal(nothing))
+    printed = sprint(show, MIME"text/plain"(), ir)
+    @test_throws ArgumentError add_loop_state!(nop, ir, lp, Int, [Literal(1)])
+    @test !called[] && sprint(show, MIME"text/plain"(), ir) == printed
+
+    # a callback that throws, or a state that answers a row of the wrong length for one
+    # terminator after a good row for another, leaves the states added and fed their
+    # placeholders: no row is written
+    ir, fo = for_ir()
+    @test_throws ErrorException add_loop_state!((rs, args) -> error("walk failed"),
+                                                ir, fo, Int, [Literal(5)])
+    @test length(results(ir, fo)) == 2
+    check(ir)
+    ir, wh = while_ir()
+    @test nuses(ir, first(results(ir, wh))) == 1
+    before_r, after_r = regions(ir, wh)
+    c, y = terminator(ir, before_r), terminator(ir, after_r)
+    @test_throws ArgumentError add_loop_state!(ir, wh, Int, [Literal(5)]) do rs, args
+        term -> term == c ? Any[Literal(1)] : Any[]
+    end
+    @test operands(ir, c)[end] == last(arguments(ir, before_r))   # the payload placeholder
+    @test operands(ir, y)[end] == Literal(5)                      # the back edge's
+    check(ir)
+    # ... and a callback that leaves a transfer into the loop short of the new slot
+    ir, wh = while_ir()
+    before_r, after_r = regions(ir, wh)
+    c = terminator(ir, before_r)
+    @test_throws ArgumentError add_loop_state!(ir, wh, Int, [Literal(5)]) do rs, args
+        y = terminator(ir, after_r)
+        RegionIR.replace!(ir, y, K_YIELD, first(operands(ir, y)))
+        term -> Any[Literal(1)]
+    end
+    @test operands(ir, c)[end] == last(arguments(ir, before_r))
+
+    # no state: the callback still walks, nothing is added
+    ir, fo = for_ir()
+    called[] = false
+    @test add_loop_state!((rs, args) -> (called[] = true; @test args == [[]];
+                                         _ -> error()), ir, fo, Int, []) == []
+    @test called[] && length(results(ir, fo)) == 1
+end
+
 end
