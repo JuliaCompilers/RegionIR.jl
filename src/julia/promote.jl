@@ -48,7 +48,8 @@
 # Intrinsics that neither throw nor have an effect on operands of one primitive type,
 # with their number of arguments.
 const TOTAL_INTRINSICS = let I = Core.Intrinsics
-    Any[I.add_int => 2, I.sub_int => 2, I.mul_int => 2, I.and_int => 2, I.or_int => 2,
+    Pair{Core.IntrinsicFunction, Int}[
+        I.add_int => 2, I.sub_int => 2, I.mul_int => 2, I.and_int => 2, I.or_int => 2,
         I.xor_int => 2, I.eq_int => 2, I.ne_int => 2, I.slt_int => 2, I.sle_int => 2,
         I.ult_int => 2, I.ule_int => 2, I.neg_int => 1, I.not_int => 1]
 end
@@ -130,34 +131,36 @@ iv_type(@nospecialize(T)) = counted_type(T) ? T : nothing
 
 isflat(ir::IR, op::Op) = !ownsregions(ir.op_kind[op.id]) && !isterminator(ir.op_kind[op.id])
 
-# Whether `op` cannot throw or have an effect wherever it runs: `===`, or an intrinsic
-# that is total on operands of one primitive type, given the stored types (claims that
-# hold wherever the operands are visible). Julia's flags cannot answer this: they hold
-# where inference saw the operation and can rest on what dominated it there (a division
-# after a test for zero does not throw).
-function total_call(ir::IR, op::Op)
-    ir.op_kind[op.id] == K_JL_CALL || return false
-    c = callee(ir, op)
-    c === nothing && return false
-    f = something(c)
-    args = operands(ir, op, :args)
+# Whether a call of `f` on `args` cannot throw or have an effect wherever it runs: `===`,
+# or an intrinsic that is total on operands of one primitive type, given the stored types
+# (claims that hold wherever the operands are visible). Julia's flags cannot answer this:
+# they hold where inference saw the operation and can rest on what dominated it there (a
+# division after a test for zero does not throw).
+function total_call(ir::IR, @nospecialize(f), args)
     nargs = length(args)
     f === Core.:(===) && return nargs == 2
-    k = findfirst(p -> p.first === f, TOTAL_INTRINSICS)
-    k === nothing && return false
-    nargs == TOTAL_INTRINSICS[k].second || return false
-    Ts = [operand_type(ir, o) for o in args]
-    T = first(Ts)
-    return T isa DataType && isprimitivetype(T) && all(t -> t === T, Ts)
+    f isa Core.IntrinsicFunction || return false
+    any(p -> p.first === f && p.second == nargs, TOTAL_INTRINSICS) || return false
+    T = operand_type(ir, args[1])
+    T isa DataType && isprimitivetype(T) || return false
+    for i in 2:nargs
+        operand_type(ir, args[i]) === T || return false
+    end
+    return true
 end
 
 # Whether `op` may run where it did not, with the same result: a total call, or a read
 # of a bits field of an immutable object, which only the operands' types decide.
 function movable(ir::IR, op::Op)
-    total_call(ir, op) && return true
-    iscall(ir, op, Core.getfield, 2) || return false
-    T = operand_type(ir, operands(ir, op, :args)[1])
-    name = known_constant(ir, operands(ir, op, :args)[2])
+    ir.op_kind[op.id] == K_JL_CALL || return false
+    c = callee(ir, op)
+    c === nothing && return false
+    f = something(c)
+    args = operands(ir, op, :args)
+    total_call(ir, f, args) && return true
+    f === Core.getfield && length(args) == 2 || return false
+    T = operand_type(ir, args[1])
+    name = known_constant(ir, args[2])
     T isa DataType && isconcretetype(T) && !ismutabletype(T) && name !== nothing || return false
     name = something(name)
     (name isa Int ? 1 <= name <= fieldcount(T) : name isa Symbol && hasfield(T, name)) ||
