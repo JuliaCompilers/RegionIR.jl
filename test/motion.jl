@@ -35,7 +35,7 @@ mt_global::Int = 1                     # a binding that may change
 # of a mutable object), a typed global, a deprecated constant, and names defined,
 # redefined and deprecated as the tests go.
 module MTB
-const scale = 3
+const scale = Int64(3)
 const table = [10, 20, 30]
 global counter::Int = 0
 const dep = 5
@@ -331,6 +331,105 @@ mt_sizes(s::String, n::Int) = (t = 0; for i in 1:n; t += sizeof(s) * i + sizeof(
     @test !speculatable(ir, p) && effects(ir, p).memory === :none
     @test licm!(ir) == 0
 end
+# a loop that scales an invariant by a power of two, and one over a narrow counter
+mt_scaled(x::Int, n::Int) = (t = 0; for i in 1:n; t += x * 8 + i; end; t)
+mt_narrow(a::Int32, b::Int32) = (t = 0; for i in a:b; t = 3t + Int(i); end; t)
+
+@testset "a created call has the effects its semantics prove" begin
+    I = Core.Intrinsics
+    total = (; removable = true, speculatable = true, repeatable = true, memory = :none)
+    none = (; removable = false, speculatable = false, repeatable = false, memory = :write)
+    # flagless calls: the callee, the number of arguments and the operand types decide
+    # (`:x` is an `Int64` argument, `:t` a `DataType` one, `:f` a `Float64` one)
+    for (f, args, T, want) in (
+            (I.add_int, (:x, Literal(Int64(1))), Int64, total),
+            (I.add_int, (:x, Literal(Int32(1))), Int64, none),   # two widths
+            (I.add_int, (:x,), Int64, none),                     # one argument
+            (I.not_int, (:x,), Int64, total),
+            (I.slt_int, (:x, :x), Bool, total),
+            (I.shl_int, (:x, Literal(UInt8(70))), Int64, total), # a count past the width
+            (I.ashr_int, (:x, :x), Int64, total),
+            (I.lshr_int, (:x, Literal(Int128(3))), Int64, none), # a wider count
+            (I.shl_int, (:x, :f), Int64, none),                  # not an integer count
+            (I.shl_int, (:f, :x), Float64, none),
+            (I.shl_int, (:x, Literal(1), Literal(1)), Int64, none),
+            (I.sext_int, (Literal(Int128), :x), Int128, total),
+            (I.zext_int, (Literal(UInt128), :x), UInt128, total),
+            (I.trunc_int, (Literal(Int8), :x), Int8, total),
+            (I.sext_int, (Literal(Int32), :x), Int32, none),     # narrower
+            (I.zext_int, (Literal(Int64), :x), Int64, none),     # as wide
+            (I.trunc_int, (Literal(Int64), :x), Int64, none),
+            (I.sext_int, (Literal(Float64), :x), Float64, none), # not an integer type
+            (I.sext_int, (:t, :x), Any, none),                   # a type not known
+            (I.sext_int, (Literal(Int128), :f), Int128, none),
+            (===, (:x, Literal(Expr(:static_parameter, 1))), Bool, none),  # evaluated
+            (I.add_int, (:x, GlobalRef(@__MODULE__, :mt_global)), Int64, none),
+            (I.add_int, (:x, GlobalRef(MTB, :scale)), Int64, total))  # data
+        local call
+        ir = mt_ir(Any[Int64, DataType, Float64]) do ir, b, (x, t, fl)
+            ops = map(a -> a === :x ? x : a === :t ? t : a === :f ? fl : a, args)
+            v = value!(b, RegionIR.K_JL_CALL, Literal(f), ops...; type = T)
+            call = RegionIR.def(ir, v).op
+            return!(b, v)
+        end
+        ir.ext = fresh_info(Any[Tuple{}])
+        @test RegionIR.flags(ir, call) == 0
+        @test effects(ir, call) == want
+    end
+    # a total call that never returns may not be erased, though it may run anywhere
+    local never
+    ir = mt_ir() do ir, b, (x,)
+        never = RegionIR.def(ir, value!(b, RegionIR.K_JL_CALL, Literal(I.add_int), x, x;
+                                        type = Union{})).op
+        return!(b, x)
+    end
+    ir.ext = fresh_info(Any[Tuple{}])
+    @test effects(ir, never) == (; total..., removable = false)
+
+    # `rewrite!` strength-reduces `x * 8` to a flagless `shl_int`: `licm!` hoists it out of
+    # a loop that may run zero times, `cse!` merges a copy of it and `dce!` erases an
+    # unused one, and the result computes what Julia computes
+    shl(ir) = filter(op -> RegionIR.kind(ir, op) == RegionIR.K_JL_CALL &&
+                           RegionIR.callee(ir, op) == Some(I.shl_int), mt_ops(ir))
+    for profile in (:exits, :single_exit)
+        ir, _ = only(RegionIR.code_structured(mt_scaled, (Int, Int); profile))
+        rules = RewriteRule[@rewrite Base.mul_int(~x, $(8)) => Core.Intrinsics.shl_int(~x, $(UInt8(3)))]
+        @test rewrite!(ir, rules; result_type = RW_TYPE) == 1
+        s = only(shl(ir))
+        @test RegionIR.flags(ir, s) == 0 && effects(ir, s) == total
+        @test mt_in_loop(ir, s)
+        copy = RegionIR.insert!(ir, RegionIR.after(s), RegionIR.K_JL_CALL, operands(ir, s)...;
+                                types = (Int,))
+        RegionIR.replace_uses!(ir, RegionIR.result(ir, s) => RegionIR.result(ir, copy))
+        @test licm!(ir) >= 1
+        @test !any(op -> mt_in_loop(ir, op), shl(ir))
+        @test cse!(ir) >= 1
+        unused = RegionIR.insert!(ir, RegionIR.after(only(shl(ir))), RegionIR.K_JL_CALL,
+                                  operands(ir, s)...; types = (Int,))
+        @test dce!(ir).ops >= 1 && !isalive(ir, unused)
+        @test length(shl(ir)) == 1
+        @test isempty(verify(ir; throw = false, profile))
+        @test runs_as(mt_scaled, ir, [(3, 0), (3, 4), (-5, 7), (typemax(Int), 2), (1, -3)])
+    end
+
+    # the casts `exclusive_loops!` makes to count in a wider type need no flags either
+    ir = promoted(mt_narrow, Tuple{Int32, Int32})
+    before_lowering = Set(mt_ops(ir))
+    exclusive_loops!(ir)
+    made = filter(op -> RegionIR.kind(ir, op) == RegionIR.K_JL_CALL && !(op in before_lowering),
+                  mt_ops(ir))
+    casts = filter(op -> something(RegionIR.callee(ir, op)) in (I.sext_int, I.trunc_int), made)
+    @test length(casts) == 3 && length(made) == 4      # and `add_int` for the bound
+    @test all(op -> RegionIR.flags(ir, op) == 0 && effects(ir, op) == total, made)
+    licm!(ir); cse!(ir); dce!(ir)
+    @test isempty(verify(ir; throw = false, profile = :single_exit))
+    expand_loops!(ir)
+    oc = rt_lower(CC.IRCode(ir))
+    @test all(((a, b),) -> oc(a, b) == mt_narrow(a, b),
+              [(Int32(1), Int32(0)), (Int32(1), Int32(5)), (typemax(Int32) - Int32(2), typemax(Int32)),
+               (typemin(Int32), typemin(Int32) + Int32(3))])
+end
+
 @testset "constant bindings" begin
     w = Base.get_world_counter()
     ir = mt_julia_ir(mt_worlds(w, w))

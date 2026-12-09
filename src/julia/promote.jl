@@ -42,16 +42,22 @@
 # `BigInt`), the guard above and the conditions of the `if`s that compute `upper`, and
 # nothing else: unknown facts fail.
 
-# What Julia's flags say may be deleted where it is. Termination is checked separately,
-# since Julia 1.11 never sets its flag.
-
-# Intrinsics that neither throw nor have an effect on operands of one primitive type,
-# with their number of arguments.
+# Intrinsics that neither throw nor have an effect and give the same result for the same
+# operands, when these are of one primitive type, with their number of arguments.
 const TOTAL_INTRINSICS = let I = Core.Intrinsics
     Pair{Core.IntrinsicFunction, Int}[
         I.add_int => 2, I.sub_int => 2, I.mul_int => 2, I.and_int => 2, I.or_int => 2,
         I.xor_int => 2, I.eq_int => 2, I.ne_int => 2, I.slt_int => 2, I.sle_int => 2,
         I.ult_int => 2, I.ule_int => 2, I.neg_int => 1, I.not_int => 1]
+end
+
+# Shifts take a value and a count, which may be of another width: Julia defines a count
+# at or past the width (zero, or the sign for `ashr_int`), for which LLVM's own shift
+# gives no defined result. A count wider than the value is not proved: up to Julia 1.13
+# the runtime's shift reads only its low bytes, so it gives another result than compiled
+# code (julia#63460).
+const SHIFT_INTRINSICS = let I = Core.Intrinsics
+    (I.shl_int, I.lshr_int, I.ashr_int)
 end
 
 """
@@ -131,15 +137,31 @@ iv_type(@nospecialize(T)) = counted_type(T) ? T : nothing
 
 isflat(ir::IR, op::Op) = !ownsregions(ir.op_kind[op.id]) && !isterminator(ir.op_kind[op.id])
 
-# Whether a call of `f` on `args` cannot throw or have an effect wherever it runs: `===`,
-# or an intrinsic that is total on operands of one primitive type, given the stored types
-# (claims that hold wherever the operands are visible). Julia's flags cannot answer this:
-# they hold where inference saw the operation and can rest on what dominated it there (a
+# Whether a call of `f` on `args` is total, deterministic and independent of memory,
+# given the stored types (claims that hold wherever the operands are visible): `===`, an
+# intrinsic of `TOTAL_INTRINSICS` on operands of one primitive type, a shift of a
+# fixed-width integer by one no wider (`SHIFT_INTRINSICS`), or a sign or zero extension or truncation (`sext_int(T, x)`)
+# of a fixed-width integer to a constant fixed-width integer type that is wider, or for
+# `trunc_int` narrower (Julia's `intrinsic_exct`). Julia's flags cannot answer this: they
+# hold where inference saw the operation and can rest on what dominated it there (a
 # division after a test for zero does not throw).
 function total_call(ir::IR, @nospecialize(f), args)
     nargs = length(args)
     f === Core.:(===) && return nargs == 2
     f isa Core.IntrinsicFunction || return false
+    I = Core.Intrinsics
+    if f in SHIFT_INTRINSICS
+        nargs == 2 || return false
+        T, S = operand_type(ir, args[1]), operand_type(ir, args[2])
+        return fixed_width(T) && fixed_width(S) && sizeof(S) <= sizeof(T)
+    elseif f === I.sext_int || f === I.zext_int || f === I.trunc_int
+        nargs == 2 || return false
+        c = known_constant(ir, args[1])
+        c === nothing && return false
+        T, S = something(c), operand_type(ir, args[2])
+        fixed_width(T) && fixed_width(S) || return false
+        return f === I.trunc_int ? sizeof(T) < sizeof(S) : sizeof(T) > sizeof(S)
+    end
     any(p -> p.first === f && p.second == nargs, TOTAL_INTRINSICS) || return false
     T = operand_type(ir, args[1])
     T isa DataType && isprimitivetype(T) || return false
@@ -149,15 +171,29 @@ function total_call(ir::IR, @nospecialize(f), args)
     return true
 end
 
-# Whether `op` may run where it did not, with the same result: a total call, or a read
-# of a bits field of an immutable object, which only the operands' types decide.
-function movable(ir::IR, op::Op)
-    ir.op_kind[op.id] == K_JL_CALL || return false
+fixed_width(@nospecialize(T)) = T isa DataType && T <: Base.BitInteger
+
+# What the callee and the operand types of `op` prove, as long as its operands are not
+# evaluated in place: `TOTAL_CALL`, a call that is total, deterministic and independent of
+# memory (`total_call`), which may be erased when unused, run where it did not and run
+# once for every evaluation; `FIELD_READ`, a read of a bits field of an immutable object,
+# which may run where it did not with the same result (not total: what a pointer field
+# holds need not be the same in another process, which Julia's `getfield_effects` keeps
+# out of consistency); or `NO_PROOF`.
+@enum CallProof::UInt8 NO_PROOF TOTAL_CALL FIELD_READ
+
+function call_proof(ir::IR, op::Op)
+    ir.op_kind[op.id] == K_JL_CALL || return NO_PROOF
     c = callee(ir, op)
-    c === nothing && return false
+    c === nothing && return NO_PROOF
     f = something(c)
     args = operands(ir, op, :args)
-    total_call(ir, f, args) && return true
+    total_call(ir, f, args) && return TOTAL_CALL
+    bits_field_read(ir, f, args) && return FIELD_READ
+    return NO_PROOF
+end
+
+function bits_field_read(ir::IR, @nospecialize(f), args)
     f === Core.getfield && length(args) == 2 || return false
     T = operand_type(ir, args[1])
     name = known_constant(ir, args[2])
