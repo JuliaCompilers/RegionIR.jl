@@ -332,14 +332,15 @@ function widen_for!(ir::IR, fo::Op)
     body = region(ir, fo, :body)
     iv = first(arguments(ir, body))
     T = type(ir, iv)
-    W = WIDER_COUNTER[T]
+    W = WIDER_COUNTER[T::DataType]
     ext = T <: Signed ? Core.Intrinsics.sext_int : Core.Intrinsics.zext_int
     b = Builder(ir, before(fo); loc = ir.op_loc[fo.id])
     function widen(o)
         c = for_const(ir, o, T)
         return c === nothing ? jl_call!(b, ext, Literal(W), o; type = W) : Literal(W(c))
     end
-    lower, upper, step = (widen(operand(ir, fo, name)) for name in (:lower, :upper, :step))
+    lower, upper, step = widen(operand(ir, fo, :lower)), widen(operand(ir, fo, :upper)),
+                         widen(operand(ir, fo, :step))
     if attributes(ir, fo).inclusive
         upper = upper isa Literal ? Literal(upper.value + one(W)) :
                 jl_call!(b, Core.Intrinsics.add_int, upper, Literal(one(W)); type = W)
