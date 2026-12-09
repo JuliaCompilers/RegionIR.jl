@@ -186,7 +186,7 @@ function check_summary(dialect, name, s::NamedTuple)
     keys(s) == (:removable, :speculatable, :repeatable, :memory) &&
         removable isa Bool && speculatable isa Bool && repeatable isa Bool &&
         memory in MEMORY_CLASSES ||
-        error("$dialect.$name: a summary is `(; removable::Bool, speculatable::Bool, repeatable::Bool, memory)` with `memory` one of $MEMORY_CLASSES")
+        error(lazy"$dialect.$name: a summary is `(; removable::Bool, speculatable::Bool, repeatable::Bool, memory)` with `memory` one of $MEMORY_CLASSES")
     return Summary((removable, speculatable, repeatable, memory))
 end
 

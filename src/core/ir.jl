@@ -273,6 +273,8 @@ Base.@nospecializeinfer regionargvec(@nospecialize(region_args)) =
     region_args === () ? NO_REGION_ARGS :
                          Vector{Any}[anyvec(Ts) for Ts in anyvec(region_args)]
 
+at_loc(loc::Loc) = loc == NO_LOC ? "" : LazyString(" at ", loc)
+
 # An operation's operand words and edge rows (target, offset of its arguments, their
 # number), and its flags, from what an edit or the builder gives: the kind's schema is
 # checked and every operand encoded before anything is written, so a failure leaves the
@@ -286,7 +288,7 @@ Base.@nospecializeinfer function encode_op(
         check_schema(ki, length(operands), length(edges), nres, regions, attributes)
     catch err
         err isa ArgumentError && loc != NO_LOC || rethrow()
-        throw(ArgumentError("$(err.msg) (at $loc)"))
+        throw(ArgumentError(lazy"$(err.msg) (at $loc)"))
     end
     flg = something(flags, UInt32(0))
     words = Operand[]
@@ -295,7 +297,7 @@ Base.@nospecializeinfer function encode_op(
             encode!(ir, x)
         catch err
             err isa ArgumentError || rethrow()
-            throw(ArgumentError("$k, operand $i$(loc == NO_LOC ? "" : " at $loc"): $(err.msg)"))
+            throw(ArgumentError(lazy"$k, operand $i$(at_loc(loc)): $(err.msg)"))
         end
         check_role(ki, i, o)
         push!(words, o)
@@ -309,7 +311,7 @@ Base.@nospecializeinfer function encode_op(
                 encode!(ir, x)
             catch err
                 err isa ArgumentError || rethrow()
-                throw(ArgumentError("$k, edge argument$(loc == NO_LOC ? "" : " at $loc"): $(err.msg)"))
+                throw(ArgumentError(lazy"$k, edge argument$(at_loc(loc)): $(err.msg)"))
             end
             istoken(o) && throw(ArgumentError("$k: an edge argument cannot be a token"))
             push!(words, o)
@@ -396,17 +398,23 @@ function check_schema(ki::KindInfo, nopnd, nedges, nres, nreg, attributes)
     check_attributes(ki, attributes)
 end
 
-function check_attributes(ki::KindInfo, attributes)
+# The messages are lazy strings: built eagerly, their formatting would be compiled into
+# every edit that creates an operation, and be invalidated with it by packages that add
+# methods to what printing calls.
+function check_attributes(ki::KindInfo, @nospecialize(attributes))
     k = ki.kind
     attributes isa NamedTuple ||
-        throw(ArgumentError("$k: attributes must be a NamedTuple"))
-    names = keys(attributes)
-    length(names) == length(ki.attributes) && all(((n, _),) -> n in names, ki.attributes) ||
-        throw(ArgumentError("$k: expected attributes $(join(first.(ki.attributes), ", ")), got $(join(names, ", "))"))
+        throw(ArgumentError(lazy"$k: attributes must be a NamedTuple"))
+    complete = nfields(attributes) == length(ki.attributes)
+    for (n, _) in ki.attributes
+        complete &= isdefined(attributes, n)
+    end
+    complete || throw(ArgumentError(
+        lazy"$k: expected attributes $(map(first, ki.attributes)), got $(keys(attributes))"))
     for (n, T) in ki.attributes
         a = getfield(attributes, n)
-        a isa T || throw(ArgumentError("$k: attribute `$n` must be a $T, got $(repr(a))"))
-        embeds_ir(a) && throw(ArgumentError("$k: attribute `$n` embeds an IR handle; use an operand"))
+        a isa T || throw(ArgumentError(lazy"$k: attribute `$n` must be a $T, got $a::$(typeof(a))"))
+        embeds_ir(a) && throw(ArgumentError(lazy"$k: attribute `$n` embeds an IR handle; use an operand"))
     end
 end
 
