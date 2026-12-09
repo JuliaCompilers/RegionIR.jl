@@ -101,6 +101,10 @@ end
 
 An empty `IR` whose root region has one argument of each type in `argtypes`. The root
 region has no terminator yet; build its body with a [`Builder`](@ref).
+
+An `IR` is used by one task at a time, its queries included: a query may fill a cache in it
+(the use index that [`uses`](@ref) builds, the binding facts that [`known_constant`](@ref) and
+[`callee`](@ref) remember). A caller that shares one between tasks has them take turns.
 """
 function IR(argtypes::AbstractVector = Any[]; ext = nothing)
     ir = IR(Kind[], Region[], Int32[], Int32[], Int32[], Int32[], Int32[], Int32[],
