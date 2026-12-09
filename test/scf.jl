@@ -55,6 +55,25 @@ function while_ir()
     return ir, wh
 end
 
+# A counted loop from argument 2 to a bound read from global `excl_upper`, which its body
+# lowers to 1 (`excl_lower_bound!`); returns its trip count.
+excl_lower_bound!(x) = (global excl_upper = x; nothing)
+function bound_read_ir(T)
+    global excl_upper = T(2)
+    ir = IR(Any[Any, T])
+    b = Builder(ir)
+    fo = add!(b, K_SCF_FOR, arguments(ir, ROOT)[2], GlobalRef(@__MODULE__, :excl_upper),
+              Literal(one(T)), Literal(0); types = (Int,), regions = 1,
+              region_args = ((T, Int),), attributes = (; inclusive = true))
+    _, n = arguments(ir, only(regions(ir, fo)))
+    bb = Builder(ir, only(regions(ir, fo)))
+    value!(bb, K_JL_CALL, Literal(excl_lower_bound!), Literal(one(T)); type = Nothing)
+    yield!(bb, value!(bb, K_JL_CALL, Literal(Core.Intrinsics.add_int), n, Literal(1); type = Int))
+    return!(b, only(results(ir, fo)))
+    ir.ext = fresh_info(Any[Tuple{}, T])
+    return ir
+end
+
 @testset "scf" begin
 
 @testset "counted loops at the edges of their types" begin
@@ -73,6 +92,12 @@ end
         @test run_expanded(ir) == want
         @test isempty(filter(op -> kind(ir, op) == K_SCF_FOR, collect(ops(ir, ROOT))))
     end
+end
+
+@testset "a bound read in place is read once, on entry" begin
+    # the expansion tests the upper bound after every iteration; the loop read it once
+    @test run_expanded(bound_read_ir(Int), 1) == 2
+    @test excl_upper == 1
 end
 
 @testset "a counted loop of unknown type is not expanded" begin

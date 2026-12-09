@@ -143,7 +143,21 @@ function expand_while!(ir::IR, wh::Op, subst::Dict{Value, Operand})
     discard!(ir, wh)
 end
 
+# Read the operands of counted loop `fo` that the layer evaluates in place (a binding, an
+# expression) into values just before it, in operand order: the loop evaluates each once,
+# on entry, and its expansion or a wider counter reads a bound more than once, or later.
+function materialize_operands!(ir::IR, fo::Op)
+    T = type(ir, first(arguments(ir, region(ir, fo, :body))))
+    b = Builder(ir, before(fo); loc = ir.op_loc[fo.id])
+    for (i, o) in enumerate(collect(operands(ir, fo)))
+        evaluated(ir, o) || continue
+        x = value!(b, K_JL_VALUE, o; type = i <= 3 ? T : operand_type(ir, o))
+        setoperand!(ir, Use(fo, i), x)
+    end
+end
+
 function expand_for!(ir::IR, fo::Op)
+    materialize_operands!(ir, fo)
     lower, upper, step = words(ir, fo)[1:3]
     init = collect(words(ir, fo))[4:end]
     body = region(ir, fo, :body)
