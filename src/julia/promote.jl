@@ -60,11 +60,10 @@ Promote the `core.loop`s of single-exit IR to `scf.while` and `scf.for` where th
 proved to do the same (see the top of `src/julia/promote.jl`), innermost first, and
 return how many became each. A loop that is not proved stays as it is.
 
-The proof holds over the IR's `valid_worlds`. A rewritten loop may read the callee of a
-call where the loop did not, or not read it where the loop did, when that callee is
-Julia's own spelling of a builtin or an intrinsic that no world in the range deprecates.
-A range open at the top is trusted as inference trusted it for the types the IR holds:
-were such a binding deprecated in a later world, the promoted IR would not know.
+The proof holds over the IR's `valid_worlds`. A rewritten loop may read a binding where
+the loop did not, or not read it where the loop did, only when the Julia layer takes it
+for data, as [`effects`](@ref) does: a constant read silently in every world of the range
+(a range open at the top is trusted as inference trusted it for the types the IR holds).
 """
 function promote_loops!(ir::IR)
     loops = Op[]
@@ -166,84 +165,34 @@ function movable(ir::IR, op::Op)
     return isbitstype(fieldtype(T, name))
 end
 
-# Whether operand `o` is evaluated where it is used: a binding, which may be undefined,
-# warn or change, or a literal the layer runs or reads in place (an expression, a binding
-# partition). Promotion makes no such evaluation run where it did not, nor changes how
-# often it runs. (Task P3 is to let a binding that is proved defined, silent and constant
-# count as data.)
+# Whether operand `o` is evaluated where it is used, besides giving a value: a binding
+# that is not data (it may be undefined, warn or change), or a literal the layer runs or
+# reads in place (an expression, a binding partition that is not a silent constant), as
+# `effects` counts them. Promotion makes no such evaluation run where it did not, nor
+# changes how often it runs.
 evaluated(ir::IR, @nospecialize(o)) =
-    o isa GlobalRef || o isa Literal && in_place(ir.ext, o.value) !== nothing
+    o isa GlobalRef ? !data_binding(ir, ir.binding_ids[o]) :
+    o isa Literal && in_place(ir.ext, o.value) !== nothing
 
-# Whether evaluating call `op`'s operands reads nothing that may be undefined, warn or
-# change: no argument is evaluated in place, and its callee is a spelling that reads the
-# function it names silently wherever the call runs (`silent_callee`).
-reads_nothing(ir::IR, op::Op) =
-    silent_callee(ir, op) && !any(o -> evaluated(ir, o), operands(ir, op, :args))
+# Whether `op` evaluates one of its own operands in place, its callee included.
+evaluates(ir::IR, op::Op) = any(o -> evaluation(ir, o) !== nothing, words(ir, op))
 
-# Whether the callee of call `op` is read silently and is the same function wherever the
-# call runs: the function itself as a literal; its own name in `Core` or
-# `Core.Intrinsics`, constants from Julia's first world that are never rebound; its own
-# name in `Base`, the spelling Julia's inlining gives builtins and intrinsics, unless that
-# binding is deprecated in a world of the IR's `valid_worlds` (in the current world
-# without them); or, where Julia names a callee by the binding partition it resolved
-# (1.14), a partition of a constant, not backdated, that carries no deprecation. Anything
-# else, an alias in another module for one, could warn or throw when read even though it
-# names the same function. A range of worlds open at the top is trusted as inference
-# trusted it. (Task P3 is to give the Julia layer one predicate for bindings that are
-# data, and to settle what an open range permits.)
-function silent_callee(ir::IR, op::Op)
-    c = callee(ir, op)
-    c === nothing && return false
-    f = something(c)
-    x = operand(ir, op, :callee)
-    if x isa GlobalRef
-        x.name === nameof(f) || return false
-        (x.mod === Core || x.mod === Core.Intrinsics) && return true
-        return x.mod === Base && never_deprecated(x, julia_info(ir).valid_worlds)
-    end
-    x isa Literal || return false
-    x.value === f && return true
-    return silent_partition(x.value, f)
-end
-
-@static if isdefined(Base, :partition_restriction)
-    function silent_partition(@nospecialize(x), @nospecialize(f))
-        x isa Core.BindingPartition || return false
-        k = Base.binding_kind(x)
-        return Base.is_defined_const_binding(k) && k != Base.PARTITION_KIND_BACKDATED_CONST &&
-               x.kind & DEPRECATION_FLAGS == 0 && Base.partition_restriction(x) === f
-    end
-    # Whether binding `g` carries no deprecation in any world of `worlds`.
-    function never_deprecated(g::GlobalRef, worlds)
-        worlds === nothing && return !Base.isdeprecated(g.mod, g.name)
-        b = convert(Core.Binding, g)
-        w = worlds.min_world
-        while true
-            p = CC.lookup_binding_partition(w, b)
-            p.kind & DEPRECATION_FLAGS == 0 || return false
-            p.max_world >= worlds.max_world && return true
-            w = p.max_world + 1
-        end
-    end
-else
-    silent_partition(@nospecialize(x), @nospecialize(f)) = false
-    # (Julia 1.11 records no worlds: deprecation as it is now)
-    never_deprecated(g::GlobalRef, worlds) = !Base.isdeprecated(g.mod, g.name)
-end
-
-# Whether `op` of the next arm may also run on the last iteration: a total call that
-# evaluates no argument in place and whose results claim nothing beyond their types,
-# since what inference knew inside the arm (a constant, say) need not hold there.
+# Whether `op` of the next arm may also run on the last iteration: it may run where it did
+# not, operands included (`speculatable`), and its results claim nothing beyond their
+# types, since what inference knew inside the arm (a constant, say) need not hold there.
 next_arm_op(ir::IR, op::Op) =
-    total_call(ir, op) && reads_nothing(ir, op) &&
-    all(v -> lattice(ir, v) isa Type, results(ir, op))
+    speculatable(ir, op) && all(v -> lattice(ir, v) isa Type, results(ir, op))
 
-# Whether `op` can move to just before `lp`: it may run where it did not, evaluates no
-# argument in place, and its value operands are defined outside `lp` (no transitive
-# hoisting).
-hoistable(ir::IR, op::Op, lp::Op) =
-    movable(ir, op) && reads_nothing(ir, op) &&
-    !any(o -> any(r -> inside(ir, o, r), regions(ir, lp)), operands(ir, op))
+# Whether `op` can move to just before `lp`: a flat operation that may run where it did
+# not, operands included, of which one evaluation serves every iteration and reads no
+# memory the loop could write (`effects`), and whose value operands are defined outside
+# `lp` (no transitive hoisting).
+function hoistable(ir::IR, op::Op, lp::Op)
+    isflat(ir, op) || return false
+    s = effects(ir, op)
+    s.speculatable && s.repeatable && s.memory === :none || return false
+    return !any(o -> any(r -> inside(ir, o, r), regions(ir, lp)), operands(ir, op))
+end
 
 # A field read `getfield(object, field)` with a constant field: `(object, field)`.
 function field_read(ir::IR, @nospecialize(o))
@@ -798,7 +747,7 @@ function for_from_loop!(ir::IR, lp::Op)
     # twice once expanded; the exit test, its `not_int`s and (unless the next arm holds it)
     # the increment go
     (evaluated(ir, upper) || evaluated(ir, step) || evaluated(ir, lower)) && return false
-    reads_nothing(ir, c) && reads_nothing(ir, inc) && all(op -> reads_nothing(ir, op), chain) ||
+    (evaluates(ir, c) || evaluates(ir, inc) || any(op -> evaluates(ir, op), chain)) &&
         return false
     legal = iterate_legal(ir, lp, type(ir, iv), lower, upper, step)
     legal === nothing && return false
@@ -1038,7 +987,7 @@ function for_from_while!(ir::IR, wh::Op)
     # the loop read them at every iteration, the `scf.for` reads them once; `lower` may
     # become an operand twice; the test and the increment go
     (evaluated(ir, upper) || evaluated(ir, step) || evaluated(ir, lower)) && return false
-    reads_nothing(ir, cmp) && reads_nothing(ir, inc) || return false
+    (evaluates(ir, cmp) || evaluates(ir, inc)) && return false
     st = while_legal(ir, type(ir, A[k]), f, le, lower, upper, step)
     st === nothing && return false
     T = type(ir, A[k])

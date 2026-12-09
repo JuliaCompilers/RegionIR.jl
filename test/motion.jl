@@ -510,3 +510,23 @@ end
         @test Base.invokelatest(rt_lower(CC.IRCode(ir)), 3, 4) == 70
     end
 end
+
+@testset "promotion hoists what the effective summary lets it" begin
+    # the upper bound of a loop moves before it only if one evaluation may serve every
+    # iteration, run where it did not, and reads no memory the loop could write; one that
+    # may trap where it did not run (a division) stays
+    trap = register_kind!(:mt, :trap; operands = [Symbol("x...")], results = 1,
+        summary = (; removable = false, speculatable = false, repeatable = true, memory = :none))
+    for (k, yes) in ((MT_F, true), (MT_LOAD, false), (MT_NEW, false), (MT_LOGGED, false),
+                     (trap, false))
+        local op, lp
+        ir = mt_ir() do ir, b, (x,)
+            lp = loop!(b; types = (Int,)) do body, _, lp
+                op = RegionIR.def(ir, value!(body, k, (k == MT_NEW ? () : (x,))...; type = Int)).op
+                break!(body, lp, RegionIR.result(ir, op))
+            end
+            return!(b, only(results(ir, lp)))
+        end
+        @test RegionIR.hoistable(ir, op, lp) == yes
+    end
+end
