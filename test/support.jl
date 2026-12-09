@@ -11,7 +11,7 @@ using RegionIR: IR, Op, Region, Value, Target, Builder, Literal, build!, region_
                 encloses, first_op, next_op, entry_region, completed_op, iscompletion,
                 isentry, edges, target, ownsregions, isterminator, type, K_BLOCK, K_CFG,
                 K_BR, K_CONDBR, K_TRY, K_CELL, K_CELL_SET, K_CELL_GET, K_SCF_FOR,
-                K_SCF_WHILE, Cell, cell_content, EdgeSpec, anyvec, checkop, isloop,
+                K_SCF_WHILE, Cell, EdgeSpec, anyvec, checkop, isloop,
                 isexplicit, reentry_regions, entry_successors, check_loop,
                 reverse_postorder, immediate_dominators, predecessors, dominates
 
@@ -75,7 +75,7 @@ cell!(b::Builder, @nospecialize(T)) = value!(b, K_CELL; type = Cell{T})
 """Insert `cell_set c, value...`: store `value`, or with none make the cell unassigned."""
 cell_set!(b::Builder, c, value...) = add!(b, K_CELL_SET, c, value...)
 """Insert `cell_get c`; returns the value read, of the cell's content type."""
-cell_get!(b::Builder, c::Value) = value!(b, K_CELL_GET, c; type = cell_content(type(b.ir, c)))
+cell_get!(b::Builder, c::Value) = value!(b, K_CELL_GET, c; type = RegionIR.cell_type_content(type(b.ir, c)))
 
 """
     remove_carry!(ir, fo, k)
