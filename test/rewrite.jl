@@ -89,6 +89,12 @@ const RW_ORDER = RegionIR.register_kind!(:rwtest, :order;
     @test rw_calls(ir, Base.sub_int) == 1 && rw_calls(ir, Base.neg_int) == 0
     @test execute(CC.IRCode(ir), 3) == -3
 
+    # two rules that undo each other never reach a fixed point, which is an error
+    ir, _ = only(RegionIR.code_structured((x::Int, y::Int) -> x + y, (Int, Int); profile = :exits))
+    swap = RewriteRule[@rewrite Base.add_int(~x, ~y) => Base.add_int(~y, ~x)]
+    @test_throws ErrorException rewrite!(ir, swap; result_type = RW_TYPE)
+    @test isempty(verify(ir; throw = false))
+
     # a call a token names is neither erased when dead nor replaced
     ir, _ = only(RegionIR.code_structured(rw_f, (Int, Int); profile = :exits))
     a = only(op for op in (out = Op[]; walk(op -> push!(out, op), ir); out)
