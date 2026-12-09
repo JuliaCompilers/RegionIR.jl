@@ -810,6 +810,14 @@ end
     @test stack[1] isa RegionIR.SourceLocation
     # what import adds has no location
     @test source_location(r, first(ops(r, ROOT))) == RegionIR.SourceLocation[]
+    # nor has IR built by hand under a layer made without debug information (cuTile's tests)
+    h = IR(Any[Int])
+    local ret
+    RegionIR.batch!(h) do
+        RegionIR.setlayer!(h, RegionIR.JuliaInfo(Any[Int], Any[], Expr[], nothing, nothing))
+        ret = RegionIR.return!(RegionIR.Builder(h), arguments(h, ROOT)[1])
+    end
+    @test source_location(h, ret) == RegionIR.SourceLocation[]
 end
 
 end

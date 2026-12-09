@@ -367,16 +367,17 @@ function arm!(S::SingleLift, r::Region, dst::Int, e::Edge, x::Int, arm::Set{Int}
         count_args!(S, vals)
         return
     end
-    last = region!(S, dst, arm, b, merge, loop)
+    last = region!(S, dst, arm, b, merge, loop)::Int
     terminator(ir, r) === nothing || return
     if merge === nothing
         add!(b, K_YIELD)
         return
     end
     # the arm's block that branches to the continuation
-    k = findfirst(y -> merge.block in g.succs[y], [last; sort!(collect(arm))])
+    cands = pushfirst!(sort!(collect(arm)), last)
+    k = findfirst(y -> merge.block in g.succs[y], cands)
     vals = k === nothing ? Any[Absent() for _ in merge.args] :
-        collect(edge_words(ir, first(edges_between(g, [last; sort!(collect(arm))][k], merge.block))))
+        collect(edge_words(ir, first(edges_between(g, cands[k], merge.block))))
     add!(b, K_YIELD, vals...)
     count_args!(S, vals)
 end

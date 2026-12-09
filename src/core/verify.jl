@@ -58,8 +58,8 @@ function verify(ir::IR; profile::Union{Nothing, Symbol} = nothing, throw::Bool =
     verify_region!(v, ROOT)
     verify_payloads!(v)
     if isempty(v.issues)
-        for (op, msg) in layer_problems(ir.ext, ir)
-            issue!(v, op, msg)
+        for p in layer_problems(ir.ext, ir)
+            issue!(v, p.first::Op, message(p.second))
         end
     end
     # (the profile's predicates assume well-formed IR)
@@ -68,7 +68,12 @@ function verify(ir::IR; profile::Union{Nothing, Symbol} = nothing, throw::Bool =
     return v.issues
 end
 
-issue!(v::Verifier, op::Op, msg) = (push!(v.issues, VerifierIssue(op, msg)); nothing)
+issue!(v::Verifier, op::Op, msg::String) = (push!(v.issues, VerifierIssue(op, msg)); nothing)
+
+# A problem a dialect's or a layer's rules gave, as a `String`. (Its type is not known
+# where it is read: a conversion from an unknown type would be compiled against the
+# conversion methods loaded then, and recompiled whenever a package adds one.)
+message(@nospecialize(msg)) = msg isa String ? msg : sprint(print, msg)
 
 """
     layer_problems(rules, ir) -> Vector{Pair{Op, String}}
@@ -171,7 +176,7 @@ function verify_one!(v::Verifier, op::Op, pending::Union{Nothing, Vector{Region}
                      length(regions(ir, op)), ir.op_attrs[op.id])
     catch err
         err isa ArgumentError || rethrow()
-        issue!(v, op, err.msg)
+        issue!(v, op, message(err.msg))
     end
     for (k, res) in enumerate(results(ir, op))
         1 <= res.id <= nvalues(ir) && ir.val_def[res.id] == op.id &&
@@ -221,7 +226,7 @@ function verify_kind_check!(v::Verifier, op::Op)
     ki = kindinfo(v.ir.op_kind[op.id])
     ki.check === nothing && return
     for msg in ki.check(v.ir, op)
-        issue!(v, op, msg)
+        issue!(v, op, message(msg))
     end
 end
 
@@ -293,7 +298,7 @@ function verify_owner!(v::Verifier, op::Op)
         end
         check_produced!(v, op, t) || continue
         idx = entry_operands(ir, op, t)
-        bad = Int[i for i in idx if !(1 <= i <= nown) || istoken(words(ir, op)[i])]
+        bad = Any[i for i in idx if !(i isa Int && 1 <= i <= nown) || istoken(words(ir, op)[i])]
         if !isempty(bad)
             issue!(v, op, "forwards operands $bad to $t, which are not its own value operands")
             continue
@@ -308,7 +313,7 @@ end
 function check_produced!(v::Verifier, op::Op, t::Target)
     n = length(signature(v.ir, t))
     prod = produced(v.ir, op, t)
-    allunique(prod) && all(k -> 1 <= k <= n, prod) && return true
+    valid_slots(prod, n) && return true
     issue!(v, op, "produces slots $prod of $t, which has $n")
     return false
 end

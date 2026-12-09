@@ -11,18 +11,36 @@
 # widened type on the value, the lattice element in `lattice`), flags, call info, source
 # locations, `meta`, static parameter types and `valid_worlds`.
 
+# What `IRCode` keeps its source locations in.
+const DebugInfo = @static VERSION >= v"1.12-" ? CC.DebugInfoStream : Vector{Core.LineInfoNode}
+
 """
     JuliaInfo
 
-What the Julia layer keeps next to an imported `IR` (in `ir.ext`): the function's
-signature and metadata, and side tables for what the core does not model.
+What the Julia layer keeps next to an imported `IR` ([`julia_info`](@ref) gives it): the
+function's signature and metadata, and side tables for what the core does not model. A
+consumer reads three fields; the others are the layer's own.
+
+- `argtypes::Vector{Any}`: the type of each argument of the function as inference gave
+  it, a lattice element (`Core.Const`, `PartialStruct`, ...) or a type, the function
+  itself first. The arguments of [`ROOT`](@ref) store the widened types (`type`), and
+  [`lattice`](@ref) gave the same element per argument value at import.
+- `sptypes::Vector{Any}`: what inference knew of each static parameter of the method, as
+  `IRCode.sptypes` holds them (`VarState`s).
+- `valid_worlds`: the worlds the IR is valid in (a `WorldRange`), over which
+  [`known_constant`](@ref) and [`callee`](@ref) answer, and which export keeps; `nothing`
+  on Julia 1.11, whose IR records none (those queries then ask the current world).
+
+They describe the function as imported: edits do not change them (export takes the
+argument types from the arguments of [`ROOT`](@ref)).
 """
 mutable struct JuliaInfo
     argtypes::Vector{Any}           # as inference gave them, lattice elements included
     sptypes::Vector{Any}            # `VarState`s
     meta::Vector{Expr}
-    debuginfo::Any                  # 1.12+: the `DebugInfoStream` (its `codelocs` unused);
-                                    # 1.11: the linetable
+    debuginfo::Union{Nothing, DebugInfo}    # 1.12+: the `DebugInfoStream` (its `codelocs`
+                                    # unused); 1.11: the linetable; `nothing` in a layer
+                                    # made for IR built by hand
     valid_worlds::Union{Nothing, CC.WorldRange}     # (1.11: always `nothing`)
     lattice::ValueMap{Any}          # the lattice element where it is not the stored type
     info::OpMap{Any}                # `CallInfo` of each statement
@@ -129,10 +147,9 @@ end
 Import Julia IR. The result is in `:cfg` form: a root region holding one `cfg` operation
 and an `unreachable`, with one block of the `cfg` per reachable basic block.
 """
-function IR(code::CC.IRCode)
-    if !isempty(code.new_nodes.stmts)
-        code = CC.compact!(CC.copy(code))
-    end
+function IR(input::CC.IRCode)
+    # (assigned once: the closures below capture it)
+    code = isempty(input.new_nodes.stmts) ? input : CC.compact!(CC.copy(input))::CC.IRCode
     stmts = code.stmts
     nstmts = length(stmts)
     blocks = code.cfg.blocks

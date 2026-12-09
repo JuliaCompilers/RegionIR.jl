@@ -61,7 +61,8 @@ function branch_continuation(g::BlockGraph, x::Int, then_b, else_b,
     notcont = Set{Int}((x,))
     union!(notcont, then_b, else_b)
     entries = Int[]
-    for b in [x; sort!(collect(then_b)); sort!(collect(else_b))], s in g.succs[b]
+    order = pushfirst!(append!(sort!(collect(then_b)), sort!(collect(else_b))), x)
+    for b in order, s in g.succs[b]
         s in notcont && continue
         loop !== nothing && (s == loop[1] || !(s in loop[2])) && continue
         dominates(g, s, b) && continue

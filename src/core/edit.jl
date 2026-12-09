@@ -576,7 +576,12 @@ function add_input!(ir::IR, t::Target, @nospecialize(T); value)
             grow = owner_interface(ir, src).grow_entry
             grow === nothing &&
                 edit_error("$(ir.op_kind[src.id]) $src enters $t itself and has no edit for its signature")
-            own = Operand[encode!(ir, y) for y in grow(ir, src, t, unpack(ir, x))]
+            # (what the dialect's callback answers has no type known here: a comprehension
+            # over it would be an `Array` of unknown dimension)
+            own = Operand[]
+            for y in grow(ir, src, t, unpack(ir, x))
+                push!(own, encode!(ir, y))
+            end
             check_alive(ir, own)
             s = staged!(st, ir, src)
             s.words = [own; s.words[s.nown+1:end]]

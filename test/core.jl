@@ -44,6 +44,11 @@ const EXT_BAD_PRODUCED = register_kind!(:ext, :bad_produced; operands = [:x], re
                         entry_operands = (ir, op, t) -> Int[],
                         produced = (ir, op, t) -> [1, 1],
                         region_successors = (ir, op, r) -> [completion(op)]))
+# indices that are not `Int`s
+const EXT_BAD_INDEX = register_kind!(:ext, :bad_index; operands = [:x], regions = 1,
+    owner = RegionOwner(entry_successors = (ir, op) -> [entry(only(regions(ir, op)))],
+                        entry_operands = (ir, op, t) -> (1.0,),
+                        region_successors = (ir, op, r) -> [completion(op)]))
 # `select2 %c, %a, %b`: runs arm 1 with %a or arm 2 with %b; each arm gets its own operand
 const EXT_SELECT2 = register_kind!(:ext, :select2; operands = [:cond, :a, :b], results = 1,
     regions = 2,
@@ -940,6 +945,17 @@ end end
     yield!(Builder(ir, only(regions(ir, w))))
     unreachable!(b)
     @test has_problem(ir, "produces slots [1, 1]")
+    @test isempty(incoming(ir, entry(only(regions(ir, w)))))
+
+    # an index that is not an `Int` is a problem the verifier reports, and the transfer
+    # it would make is not one
+    ir = IR([Int])
+    x, = arguments(ir, ROOT)
+    b = Builder(ir)
+    w = add!(b, EXT_BAD_INDEX, x; regions = 1, region_args = ((Int,),))
+    yield!(Builder(ir, only(regions(ir, w))))
+    unreachable!(b)
+    @test has_problem(ir, "forwards operands Any[1.0]")
     @test isempty(incoming(ir, entry(only(regions(ir, w)))))
 
     # each successor gets its own operands

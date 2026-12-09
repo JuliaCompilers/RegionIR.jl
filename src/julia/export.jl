@@ -591,7 +591,7 @@ function assemble(ex::Exporter)
             line[3i-2], line[3i-1], line[3i] = l
         end
         stmts = CC.InstructionStream(ex.stmt, ex.type, info_, line, ex.flag)
-        old = info.debuginfo
+        old = info.debuginfo::CC.DebugInfoStream     # (an IR imported from Julia has one)
         di = CC.DebugInfoStream(line)
         di.def = old.def
         di.linetable = old.linetable

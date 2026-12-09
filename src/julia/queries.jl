@@ -199,10 +199,10 @@ function source_location(ir::IR, op::Op)
     info = julia_info(ir)
     loc = location(ir, op)
     @static if VERSION >= v"1.12-"
-        loc == NO_LOC && return SourceLocation[]
+        di = info.debuginfo
+        (loc == NO_LOC || di === nothing) && return SourceLocation[]
         # `buildLineInfoNode` reads a statement's location from a stream; give it one
         # that holds just this location
-        di = info.debuginfo
         tmp = CC.DebugInfoStream(Int32[loc...])
         tmp.def = di.def
         tmp.linetable = di.linetable
@@ -211,9 +211,9 @@ function source_location(ir::IR, op::Op)
         stack = Base.IRShow.buildLineInfoNode(tmp, nothing, 1)
         return SourceLocation[SourceLocation(n.method, n.file, n.line) for n in stack]
     else
-        loc[1] == 0 && return SourceLocation[]
-        out = SourceLocation[]
         lt = info.debuginfo
+        (loc[1] == 0 || lt === nothing) && return SourceLocation[]
+        out = SourceLocation[]
         i = Int(loc[1])
         while i != 0            # from the innermost frame out
             n = lt[i]

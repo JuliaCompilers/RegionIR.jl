@@ -108,9 +108,11 @@ end
 inside(ir::IR, @nospecialize(o), r::Region) = o isa Value && encloses(ir, r, def_region(ir, o))
 
 # The constant `o` holds if it is one of type `T`.
-function typed_const(ir::IR, @nospecialize(o), T::Type)
+function typed_const(ir::IR, @nospecialize(o), ::Type{T}) where {T}
     c = known_constant(ir, o)
-    return c !== nothing && something(c) isa T ? something(c) : nothing
+    c === nothing && return nothing
+    x = something(c)
+    return x isa T ? x : nothing
 end
 
 # The lifts' aliasing check and substitution, which take operand words.
@@ -410,7 +412,7 @@ function truth(P::RangeProof, facts::Vector{Fact}, @nospecialize(c))
     k = typed_const(P.ir, c, Bool)
     k !== nothing && return k ⊻ inverted
     a = atom(P, c)
-    r = a === nothing ? nothing : holds(P, facts, a)
+    r = a === nothing ? nothing : holds(P, facts, a)::Union{Bool, Nothing}
     return r === nothing ? nothing : r ⊻ inverted
 end
 
@@ -655,8 +657,8 @@ function for_from_loop!(ir::IR, lp::Op)
     args = collect(arguments(ir, body))
     init = collect(operands(ir, lp))
     first_op(ir, stay) == terminator(ir, stay) || return false
-    cont = edge_args(ir, terminator(ir, stay))
-    brk = edge_args(ir, terminator(ir, leave))
+    cont_args = edge_args(ir, terminator(ir, stay))
+    brk_args = edge_args(ir, terminator(ir, leave))
 
     # the dispatch tests the done flag of the `if` just before it
     flag, inverted, chain = strip_not(ir, operand(ir, disp, :cond))
@@ -692,8 +694,9 @@ function for_from_loop!(ir::IR, lp::Op)
     done = collect(operands(ir, ty))
     next = collect(operands(ir, ey))
     on(vals, o) = o isa Value && o in gres ? vals[respos(ir, o)] : o
-    cont = [on(next, o) for o in cont]
-    brk = [on(done, o) for o in brk]
+    # (new names: a closure below captures `cont`, which must be assigned once)
+    cont = [on(next, o) for o in cont_args]
+    brk = [on(done, o) for o in brk_args]
 
     # which operand of the equality is the induction variable: a body argument whose
     # continuation is `add_int(iv, step)` defined in the body or the next arm
@@ -701,12 +704,12 @@ function for_from_loop!(ir::IR, lp::Op)
     x, y = operands(ir, c, :args)
     for (a, u) in ((x, y), (y, x))
         a isa Value && a in args || continue
-        k = findfirst(==(a), args)
-        inc = defining_op(ir, cont[k])
-        iscall(ir, inc, Core.Intrinsics.add_int, 2) && operands(ir, inc, :args)[1] == a || continue
-        p = ir.op_parent[inc.id]
+        ka = findfirst(==(a), args)::Int
+        ia = defining_op(ir, cont[ka])
+        iscall(ir, ia, Core.Intrinsics.add_int, 2) && operands(ir, ia, :args)[1] == a || continue
+        p = ir.op_parent[ia.id]
         p == body || p == else_r || continue
-        found = (k, u, inc)
+        found = (ka, u, ia)
         break
     end
     found === nothing && return false
@@ -747,7 +750,7 @@ function for_from_loop!(ir::IR, lp::Op)
             push!(shadows, j)
     end
     carried = [j for j in eachindex(args) if j != k && !(j in shadows)]
-    ivs = Set(args[[k; shadows]])
+    ivs = Set(args[pushfirst!(copy(shadows), k)])
     # each result: the upper bound, the final value of a carry, or an outer value
     lres = collect(results(ir, lp))
     subst = Dict{Value, Any}()
@@ -783,7 +786,7 @@ function for_from_loop!(ir::IR, lp::Op)
               region_args = (Any[T, types...],), attributes = (; inclusive = true),
               loc = ir.op_loc[c.id])
     fbody = region(ir, fo, :body)
-    swap_bindings!(ir, entry(body), [k; carried], entry(fbody), 1:length(carried)+1)
+    swap_bindings!(ir, entry(body), pushfirst!(copy(carried), k), entry(fbody), 1:length(carried)+1)
     for (j, r) in adopted
         swap_bindings!(ir, completion(lp), (def(ir, r).k,), completion(fo), (j,))
     end

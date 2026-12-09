@@ -202,20 +202,45 @@ end
 
 # (a function barrier: what a dialect's callbacks answer has a type known only here)
 function forward(src::Op, n::Int, idx, prod)
-    allunique(prod) && all(k -> 1 <= k <= n, prod) || return nothing
-    n - length(prod) == length(idx) || return nothing
+    valid_slots(prod, n) || return nothing
+    n - length(prod)::Int == length(idx)::Int || return nothing
     inputs = Vector{Union{Use, Nothing}}(undef, n)
-    next = iterate(idx)
+    j = 0
     for k in 1:n
-        if k in prod
+        if has_slot(prod, k)
             inputs[k] = nothing
         else
-            i, st = next
+            j += 1
+            i = idx[j]
+            i isa Int || return nothing
             inputs[k] = Use(src, i)
-            next = iterate(idx, st)
         end
     end
     return inputs
+end
+
+# What an owner's callbacks answer (indices, slots) is read by `length` and indexing alone
+# where its type is not known: inference compiles a call on an argument of unknown type
+# against the methods that could take it when they are few (`all`, `in`), and a package
+# that adds one more of those (GPUArrays' `all` for its arrays) invalidates that code.
+
+# Whether `prod` names distinct slots of a signature of `n`.
+function valid_slots(prod, n::Int)
+    for i in 1:length(prod)::Int
+        k = prod[i]
+        k isa Int && 1 <= k <= n || return false
+        for j in 1:i-1
+            prod[j] === k && return false
+        end
+    end
+    return true
+end
+
+function has_slot(prod, k::Int)
+    for i in 1:length(prod)::Int
+        prod[i] === k && return true
+    end
+    return false
 end
 
 # What `edge` binds to each slot of its target, as in `Transfer`; `nothing` if the number
@@ -268,12 +293,18 @@ function push_entry_transfers!(out::Vector{Transfer}, ir::IR, op::Op, want::F,
 end
 function push_entry_transfers!(out::Vector{Transfer}, ir::IR, op::Op, want::F, strict::Bool,
                                succs) where {F}
-    for (j, t) in enumerate(succs)
+    for j in 1:length(succs)::Int
+        t = succs[j]::Target
         # (once per target, however often the owner names it)
-        any(u -> u == t, Iterators.take(succs, j - 1)) && continue
+        any(u -> succs[u]::Target == t, 1:j-1) && continue
         want(t) || continue
         idx = entry_operands(ir, op, t)
-        own = all(i -> 1 <= i <= ir.op_nown[op.id] && !istoken(words(ir, op)[i]), idx)
+        own = true
+        for k in 1:length(idx)::Int
+            i = idx[k]
+            own = i isa Int && 1 <= i <= ir.op_nown[op.id] && !istoken(words(ir, op)[i])
+            own || break
+        end
         inputs = own ? forward(ir, op, t, op, idx) : nothing
         inputs === nothing ? malformed(strict, op, t) : push!(out, Transfer(op, t, inputs))
     end

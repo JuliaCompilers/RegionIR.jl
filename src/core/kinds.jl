@@ -56,17 +56,19 @@ The region-owner interface: the transfers into and between an operation's region
 terminator shows, which a dialect whose kinds own regions describes when it registers
 them. Generic passes and the verifier derive everything from it ([`transfers`](@ref),
 [`incoming`](@ref), [`edges`](@ref) of a `yield`); it is not what a pass calls. Each
-function answers with an indexable collection that has a length (a tuple, a range, a
-vector or a view), which is read and not kept: a tuple or a range allocates least.
+function answers with a collection indexed from 1 that has a length (a tuple, a range, a
+vector or a view), which is read and not kept: a tuple or a range allocates least. The
+callbacks answer for every number of regions the kind allows (see `min_regions` in
+[`register_kind!`](@ref)).
 
 - `entry_successors(ir, op)`: the `Target`s control can go to when `op` is reached.
-- `entry_operands(ir, op, target)`: the indices of `op`'s operands forwarded when it
-  transfers to `target`, in order, binding the slots of `target` that `op` does not
+- `entry_operands(ir, op, target)`: the indices (`Int`s) of `op`'s operands forwarded
+  when it transfers to `target`, in order, binding the slots of `target` that `op` does not
   produce itself.
 - `region_successors(ir, op, r)`: the `Target`s control can go to when the owner-directed
   terminator (`yield`) of region `r` runs. Empty if `r` cannot yield. The terminator
   forwards the same operands to every successor.
-- `produced(ir, op, target)`: the slots (indices into its signature) of `target` that `op`
+- `produced(ir, op, target)`: the slots (`Int` indices into its signature) of `target` that `op`
   produces itself rather than receiving them by forwarding (a counted loop's induction
   variable).
 - `reentry(ir, op)`: the `Region`s a `continue` may re-enter.
