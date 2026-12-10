@@ -73,7 +73,11 @@ Insert an operation with one result and return the result.
 value!(b::Builder, k::Kind, @nospecialize(operands...); type = Any, kwargs...) =
     only(results(b.ir, add!(b, k, operands...; types = (type,), kwargs...)))
 
-"""The only result of `op`."""
+"""
+    result(ir, op) -> Value
+
+The only result of `op`.
+"""
 result(ir::IR, op::Op) = only(results(ir, op))
 
 """

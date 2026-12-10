@@ -24,7 +24,11 @@ const EMPTY_REGIONS = Region[]
 checkop(ir::IR, op::Op) =
     isalive(ir, op) || throw(ArgumentError("$op does not exist or was erased"))
 
-"""The kind of `op`."""
+"""
+    kind(ir, op) -> Kind
+
+The kind of `op`.
+"""
 kind(ir::IR, op::Op) = (checkop(ir, op); @inbounds ir.op_kind[op.id])
 
 # `op`'s own operand words (excluding edge arguments), and all of them (its own, then
@@ -71,7 +75,11 @@ function operands(ir::IR, op::Op)
     return OperandView(ir, ir.op_opnd[op.id], ir.op_nown[op.id])
 end
 
-"""The operand at `use`, as [`operands`](@ref) gives it."""
+"""
+    operand(ir, use) -> Union{Value, Literal, GlobalRef, Absent, Token}
+
+The operand at `use`, as [`operands`](@ref) gives it.
+"""
 operand(ir::IR, u::Use) = unpack(ir, word(ir, u))
 
 # The index of the operand role `name` of `op`'s kind, and the role.
@@ -115,16 +123,28 @@ function operands(ir::IR, op::Op, name::Symbol)
     return OperandView(ir, ir.op_opnd[op.id] + Int32(i - 1), ir.op_nown[op.id] - Int32(i - 1))
 end
 
-"""The results of `op`, in order."""
+"""
+    results(ir, op) -> AbstractVector{Value}
+
+The results of `op`, in order.
+"""
 function results(ir::IR, op::Op)
     checkop(ir, op)
     return ReadView(ir.results, ir.op_res[op.id], ir.op_nres[op.id])
 end
 
-"""The attributes of `op`, as a NamedTuple."""
+"""
+    attributes(ir, op) -> NamedTuple
+
+The attributes of `op`, as a NamedTuple.
+"""
 attributes(ir::IR, op::Op) = (checkop(ir, op); ir.op_attrs[op.id])
 
-"""The regions `op` owns, in order."""
+"""
+    regions(ir, op) -> AbstractVector{Region}
+
+The regions `op` owns, in order.
+"""
 function regions(ir::IR, op::Op)
     checkop(ir, op)
     i = ir.op_regions[op.id]
@@ -155,10 +175,18 @@ function region(ir::IR, op::Op, name::Symbol)
     throw(ArgumentError("$(ir.op_kind[op.id]) has no region `$name`"))
 end
 
-"""The region `op` sits in, or `NO_REGION` if it is not placed."""
+"""
+    parent(ir, op) -> Region
+
+The region `op` is in.
+"""
 Base.parent(ir::IR, op::Op) = (checkop(ir, op); ir.op_parent[op.id])
 
-"""The operation that owns `r`, or `nothing` for the root region."""
+"""
+    owner(ir, r::Region) -> Union{Op, Nothing}
+
+The operation that owns `r`, or `nothing` for the root region.
+"""
 function owner(ir::IR, r::Region)
     o = ir.reg_owner[r.id]
     return o == NO_OP ? nothing : o
@@ -170,7 +198,11 @@ function parent_region(ir::IR, r::Region)
     return o == NO_OP ? NO_REGION : ir.op_parent[o.id]
 end
 
-"""The arguments of region `r`."""
+"""
+    arguments(ir, r::Region) -> AbstractVector{Value}
+
+The arguments of region `r`.
+"""
 function arguments(ir::IR, r::Region)
     args = ir.reg_args[r.id]
     return ReadView(args, Int32(0), Int32(length(args)))
@@ -196,22 +228,38 @@ function Base.iterate(it::RegionOps, cur::Int32 = it.ir.reg_first[it.r.id])
     return Op(cur), it.ir.op_next[cur]
 end
 
-"""The operation after `op` in its region, or `nothing`."""
+"""
+    next_op(ir, op) -> Union{Op, Nothing}
+
+The operation after `op` in its region, or `nothing`.
+"""
 function next_op(ir::IR, op::Op)
     n = ir.op_next[op.id]
     return n == 0 ? nothing : Op(n)
 end
-"""The operation before `op` in its region, or `nothing`."""
+"""
+    prev_op(ir, op) -> Union{Op, Nothing}
+
+The operation before `op` in its region, or `nothing`.
+"""
 function prev_op(ir::IR, op::Op)
     p = ir.op_prev[op.id]
     return p == 0 ? nothing : Op(p)
 end
-"""The first operation of `r`, or `nothing`."""
+"""
+    first_op(ir, r) -> Union{Op, Nothing}
+
+The first operation of `r`, or `nothing`.
+"""
 first_op(ir::IR, r::Region) = (f = ir.reg_first[r.id]; f == 0 ? nothing : Op(f))
 """The last operation of `r`, or `nothing`."""
 last_op(ir::IR, r::Region) = (l = ir.reg_last[r.id]; l == 0 ? nothing : Op(l))
 
-"""The terminator of `r`, or `nothing` if `r` does not end in one."""
+"""
+    terminator(ir, r) -> Union{Op, Nothing}
+
+The terminator of `r`, or `nothing` if `r` does not end in one.
+"""
 function terminator(ir::IR, r::Region)
     l = ir.reg_last[r.id]
     return l != 0 && isterminator(ir.op_kind[l]) ? Op(l) : nothing
@@ -242,7 +290,11 @@ struct ArgumentOf
     k::Int
 end
 
-"""The definition of `v`: a [`ResultOf`](@ref) or an [`ArgumentOf`](@ref)."""
+"""
+    def(ir, v) -> Union{ResultOf, ArgumentOf}
+
+The definition of `v`: a [`ResultOf`](@ref) or an [`ArgumentOf`](@ref).
+"""
 function def(ir::IR, v::Value)
     isalive(ir, v) || throw(ArgumentError("$v does not exist or was erased"))
     d = ir.val_def[v.id]
@@ -269,10 +321,10 @@ defining_op(::IR, @nospecialize(x)) = nothing
 The region in which `v` is defined: the one its defining operation sits in, or the region
 whose argument it is. "Is `v` defined outside loop `lp`" is
 `!any(r -> encloses(ir, r, def_region(ir, v)), regions(ir, lp))`. Containment is what it
-answers, not visibility (DESIGN §3.5): `v` is visible only after its definition in that
-region and the regions nested in it ([`encloses`](@ref)), a result not inside the regions
-of its own operation, and between the blocks of a `cfg` by dominance; [`verify`](@ref)
-checks that.
+answers, not visibility (docs/design.md §3.5): `v` is visible only after its definition in
+that region and the regions nested in it ([`encloses`](@ref)), a result not inside the
+regions of its own operation, and between the blocks of a `cfg` by dominance;
+[`verify`](@ref) checks that.
 """
 function def_region(ir::IR, v::Value)
     isalive(ir, v) || throw(ArgumentError("$v does not exist or was erased"))
@@ -280,12 +332,20 @@ function def_region(ir::IR, v::Value)
     return d > 0 ? ir.op_parent[d] : Region(-d)
 end
 
-"""The type of `v`. The core stores it and does not interpret it."""
+"""
+    type(ir, v)
+
+The type of `v`. The core stores it and does not interpret it.
+"""
 type(ir::IR, v::Value) = (isalive(ir, v) || throw(ArgumentError("$v was erased"));
                           ir.val_type[v.id])
 
-"""The flags of `op`: those it was created with (none by default). The core does not interpret
-them; the Julia layer keeps the statement's `IR_FLAG`s there."""
+"""
+    flags(ir, op) -> UInt32
+
+The flags of `op`: those it was created with (none by default). The core does not interpret
+them; the Julia layer keeps the statement's `IR_FLAG`s there.
+"""
 flags(ir::IR, op::Op) = (checkop(ir, op); ir.op_flags[op.id])
 
 """The source location of `op`."""
@@ -322,7 +382,11 @@ end
 end
 @noinline corrupt_word() = error("corrupt operand word")
 
-"""Whether region `a` is `b` or encloses it."""
+"""
+    encloses(ir, a, b) -> Bool
+
+Whether region `a` is `b` or encloses it.
+"""
 function encloses(ir::IR, a::Region, b::Region)
     while b != NO_REGION
         a == b && return true

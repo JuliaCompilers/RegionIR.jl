@@ -1,5 +1,5 @@
-# If/else recovery (PLAN §3.8 step 3), for IR in the `:exits` profile, for consumers that
-# print C-like structured code.
+# If/else recovery (docs/design.md §3.8 step 3), for IR in the `:exits` profile, for
+# consumers that print C-like structured code.
 #
 # The exits lift writes a conditional branch in guard form: one edge in an `if` whose
 # other arm is an empty `yield`, the other edge after the `if`. Where the nested edge

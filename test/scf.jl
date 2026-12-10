@@ -35,7 +35,7 @@ function run_expanded(ir, args...)
 end
 
 # `while` whose before region takes `i` and whose after region and results take
-# `(i, i < 10)`: the acceptance case of PLAN §3.5. Returns its first result.
+# `(i, i < 10)`: the acceptance case of docs/design.md §3.5. Returns its first result.
 function while_ir()
     ir = IR([Any, Int])
     x = arguments(ir, ROOT)[2]

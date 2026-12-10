@@ -1,33 +1,15 @@
-# A greedy rewriter, after MLIR's GreedyPatternRewriteDriver: rules match an operation
-# by its head and the operations that define its operands, and rewrite it in place, to
-# one of its operands, or by a function of the caller's. The head of a `julia.call` or
-# `julia.invoke` is its callee, of any other operation its kind; a rule names either.
-# A LIFO worklist, seeded in program order, is processed until it is empty; what a
-# rewrite changes is queued again by the driver's own edit functions (PLAN §3.6: the
-# notifications are the driver's): the replaced operation and the users of its result,
-# and for every value an operation stops using, the operation defining it and its other
-# users (one may now be dead, or a `one_use` operand). A rule may read further than that
-# (a guard, the caller's `constant`), so the worklist is seeded again from the whole IR
-# until a round changes nothing, as MLIR's driver iterates; that last round is what
-# shows the result is a fixpoint.
-#
-#     rules = RewriteRule[
-#         @rewrite k"tile.addf"(one_use(k"tile.mulf"(~x, ~y, ~m)), ~z, ~m) =>
-#                  k"tile.fma"(~x, ~y, ~z, ~m)
-#         @rewrite(Base.mul_int(~x, $(1)) => ~x)
-#     ]
-#     rewrite!(ir, rules; result_type)
-#
-# Left-hand side: `h(args...)` matches an operation of kind `h` (a `Kind`) with those
-# operands, or a `julia.call` or `julia.invoke` of the function `h` (by identity) with
-# those arguments; `~x` binds an operand (a name bound twice must bind the same operand);
-# `~x::T` binds one whose type is a `T`; `~x...` binds the remaining operands;
-# `one_use(p)` matches `p` where the call's result has one use; `$(v)` matches a literal
-# `v`, or a value the driver's `constant` knows to be equal to `v`. Right-hand side:
-# `h(args...)` makes an operation of kind `h`, or a call of the function `h` (the
-# outermost one replaces the matched operation, keeping its result), `~x` an operand
-# bound, `~x...` the operands bound, `$(v)` a literal. Only operations that own no regions
-# and have one result are matched and made.
+# A greedy rewriter, after MLIR's GreedyPatternRewriteDriver: rules match an operation by
+# its head and the operations that define its operands, and rewrite it in place, to one of
+# its operands, or by a function of the caller's. The head of a `julia.call` or
+# `julia.invoke` is its callee, of any other operation its kind; a rule names either. A LIFO
+# worklist, seeded in program order, is processed until it is empty; what a rewrite changes
+# is queued again by the driver's own edit functions (docs/design.md §3.6: the notifications
+# are the driver's): the replaced operation and the users of its result, and for every value
+# an operation stops using, the operation defining it and its other users (one may now be
+# dead, or a `one_use` operand). A rule may read further than that (a guard, the caller's
+# `constant`), so the worklist is seeded again from the whole IR until a round changes
+# nothing, as MLIR's driver iterates; that last round is what shows the result is a
+# fixpoint. (The rules' syntax is in the docstring of `@rewrite`.)
 
 abstract type PatternNode end
 # `func` is the head: a `Kind`, or the function a call calls
@@ -64,7 +46,49 @@ RewriteRule(lhs::PCall, rhs::RewriteNode) = RewriteRule(lhs, rhs, nothing)
     @rewrite lhs => rhs
     @rewrite(lhs => rhs, guard)
 
-A declarative [`RewriteRule`](@ref); the syntax is at the top of `src/passes/rewrite.jl`.
+A declarative [`RewriteRule`](@ref) for [`rewrite!`](@ref): when `lhs` matches an
+operation (and `guard(match, driver)`, if given, holds), the operation is rewritten to
+`rhs`. Only operations that own no regions, are not terminators and have one result are
+matched and made, and the rule declines where a token names the matched operation. A rule matches shape: that `rhs` computes what `lhs` did, and evaluates
+what it evaluated, is the rule author's to know.
+
+The left-hand side is a pattern whose root is a call or kind pattern:
+
+- `f(p...)`: a `julia.call` or `julia.invoke` of the function `f` (by identity, as
+  [`callee`](@ref) resolves it) whose arguments match the patterns `p...`;
+- `k"dialect.name"(p...)`: an operation of that kind whose operands match `p...`;
+- `~x`: any operand, bound to the name `x`; a name bound twice must bind the same operand;
+- `~x::T`: a value whose [`type`](@ref) is within `T`, or a literal whose object is of
+  such a type (the object as held, so a quoted one is a `QuoteNode`); a binding never
+  matches;
+- `~x...`: the remaining operands, bound to `x` as a vector (last in its list);
+- `one_use(p)`: `p`, where the matched operand is a value with exactly one use when the
+  rule is tried;
+- `\$(v)`: a literal holding an object `isequal` to `v`, or a value that the `constant`
+  function given to `rewrite!` knows to be equal to `v`.
+
+The right-hand side is a template whose root is a call or kind template, or a single
+`~x`:
+
+- `f(t...)`: a call of the function `f`, named by a literal, with the operands `t...`;
+- `k"dialect.name"(t...)`: an operation of that kind;
+- `~x`, `~x...`: the operands bound to `x`;
+- `\$(v)`: `v` itself if it is an operand (a `Value`, `GlobalRef`, ...), else the
+  literal `v`.
+
+The outermost operation of the right-hand side replaces the matched operation in place,
+keeping its result and its type; each nested one is inserted before it, with the type the
+`result_type` function given to `rewrite!` answers. A right-hand side that is only `~x`
+replaces the matched operation's result by `x`. A rule names a Julia call by its function,
+never by the kind `julia.call` or `julia.invoke`. For example:
+
+    rules = RewriteRule[
+        @rewrite(Base.mul_int(~x, \$(1)) => ~x)
+        @rewrite k"tile.addf"(one_use(k"tile.mulf"(~x, ~y)), ~z) => k"tile.fma"(~x, ~y, ~z)
+    ]
+    rewrite!(ir, rules; result_type)
+
+For a rewrite that a template cannot express, see [`@rewriter`](@ref).
 """
 macro rewrite(ex, guard = nothing)
     ex isa Expr && ex.head === :call && ex.args[1] === :(=>) ||
@@ -77,7 +101,11 @@ end
 
 A rule that matches like [`@rewrite`](@ref) and rewrites with `f(driver, op, match) ->
 Bool`, which edits only through the driver ([`insert!`](@ref), [`replace!`](@ref),
-[`replace_uses!`](@ref), [`erase!`](@ref) on the driver) or returns `false` to decline.
+[`replace_uses!`](@ref), [`erase!`](@ref) on the driver) or returns `false` to decline,
+having edited nothing. `match.bindings` maps each name of the pattern to the operand it
+bound (a vector of them for `~x...`), and `match.ops` lists the operations matched, the
+root first and then those of the nested patterns in the order they are written.
+`driver.ir` is the IR and `driver.context` the `context` given to [`rewrite!`](@ref).
 """
 macro rewriter(ex)
     ex isa Expr && ex.head === :call && ex.args[1] === :(=>) ||
@@ -301,7 +329,11 @@ function replace_uses!(d::RewriteDriver, pairs::Pair...)
     return n
 end
 
-"""`erase!` that queues what the operation used (see the top of `src/passes/rewrite.jl`)."""
+"""
+    erase!(driver, op)
+
+`erase!` that queues what the operation used, which may now be unused.
+"""
 function erase!(d::RewriteDriver, op::Op)
     old = used_values(d, op)
     erase!(d.ir, op)
@@ -420,16 +452,15 @@ end
 
 Apply `rules` ([`RewriteRule`](@ref)s) to the operations of `ir` until none fires;
 returns how many fired. An operation whose result is unused, that
-no token names and that is [`removable`](@ref) is erased when the driver meets it, so
-that `one_use` counts what is live. `constant(driver, v)` says what constant a value is
+no token names and that is [`removable`](@ref) is erased when the driver meets it. `constant(driver, v)` says what constant a value is
 known to be (`\$(v)` patterns), `result_type(driver, h, args, root)` the type of an
 operation of head `h` a right-hand side makes inside the outermost one (`root` is the
 matched operation's result); `context` is for the rules' guards and functions
 (`driver.context`).
 
 A rule set that does not reach a fixed point (two rules that undo each other) is an
-error: when a rule fires once more than 100,000 times plus 100 times per operation of
-`ir`, `rewrite!` throws, and the rewrites made until then stay, that one included, the
+error: when the rules have fired more than 100,000 times plus 100 times per operation of
+`ir`, in all, `rewrite!` throws, and the rewrites made until then stay, that one included, the
 IR as valid as the rules left it. Erasing unused operations, and a rewrite function that
 declines, do not count.
 """

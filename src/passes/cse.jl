@@ -1,10 +1,10 @@
 # Common-subexpression elimination over any IR whose kinds describe their effects
-# (`effects`), after LLVM's EarlyCSE and MLIR's CSE: one walk in
-# program order keeps a table of the operations seen so far, keyed by what they compute,
-# and an operation that computes the same as one in the table is replaced by it. Lexical
-# visibility (PLAN §3.5) makes an operation visible to the rest of its region and to the
-# regions nested in it, so each region extends a copy of its owner's table: what one arm
-# of an `if` computes is not visible to the other, nor after the `if`.
+# (`effects`), after LLVM's EarlyCSE and MLIR's CSE: one walk in program order keeps a table
+# of the operations seen so far, keyed by what they compute, and an operation that computes
+# the same as one in the table is replaced by it. Lexical visibility (docs/design.md §3.5)
+# makes an operation visible to the rest of its region and to the regions nested in it, so
+# each region extends a copy of its owner's table: what one arm of an `if` computes is not
+# visible to the other, nor after the `if`.
 #
 # An operation qualifies when its effects say it is removable and repeatable and touches
 # no memory, so the earlier one gives the same result and the later one can go, and when

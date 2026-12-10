@@ -50,7 +50,8 @@ OperandRole(name::Symbol; variadic::Bool=false, token::Bool=false) =
 end
 
 """
-    RegionOwner(; entry_successors, region_successors, entry_operands, produced, reentry)
+    RegionOwner(; entry_successors, region_successors, entry_operands, produced, reentry,
+                grow_entry)
 
 The region-owner interface: the transfers into and between an operation's regions that no
 terminator shows, which a dialect whose kinds own regions describes when it registers
@@ -212,7 +213,9 @@ regions are how a pass reads the parts of an operation ([`operand`](@ref),
 `attributes` lists the names and types of the kind's attributes. `check(ir, op)`, if
 given, returns the problems with `op` that the description cannot express (which
 terminator ends each region, operand relations), as strings; the verifier reports them.
-Only [`verify`](@ref) runs it, on IR that is otherwise well formed.
+Only [`verify`](@ref) runs it, once `op` itself has passed the structural checks (its
+schema, the definitions and visibility of its operands, its edges); what its regions hold
+may not have been checked yet, and other operations may have problems of their own.
 
 `summary` says what running an operation of the kind does, for [`effects`](@ref) and
 the queries and passes derived from it, and is the only way a kind describes that:

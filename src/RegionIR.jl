@@ -1,3 +1,15 @@
+"""
+    RegionIR
+
+A region-based intermediate representation for compilers that start from Julia's
+`IRCode`: the IR and its editing API, the importer and exporter, the structurizer
+([`structurize`](@ref)), and passes over any dialect ([`dce!`](@ref), [`cse!`](@ref),
+[`licm!`](@ref), [`rewrite!`](@ref)).
+
+Nothing is exported; the public names are declared `public` (see `names(RegionIR)`):
+import them by name, or use `import RegionIR as R`. The manual is in the package's `docs/`
+directory, starting from its `README.md`.
+"""
 module RegionIR
 
 # Nothing is exported: names such as `kind`, `type` and `entry` are too generic to put in

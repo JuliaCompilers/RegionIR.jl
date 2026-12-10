@@ -1,9 +1,9 @@
-# Exception handling for the lifts (PLAN §3.9), the structural part: what is known of a
-# `cfg`'s handlers, what the single-exit lift needs to turn each into a `try`, and the
-# repair of scope after the exit-preserving lift (try carries, at the end).
-# Ported from IRStructurizer's `exceptions.jl`; the handler region is bounded by
-# dominance and handler stacks rather than by exception state, so that analysis and the
-# passes that moved `pop_exception`s to keep it consistent are gone.
+# Exception handling for the lifts (docs/design.md §3.9), the structural part: what is known
+# of a `cfg`'s handlers, what the single-exit lift needs to turn each into a `try`, and the
+# repair of scope after the exit-preserving lift (try carries, at the end). Ported from
+# IRStructurizer's `exceptions.jl`; the handler region is bounded by dominance and handler
+# stacks rather than by exception state, so that analysis and the passes that moved
+# `pop_exception`s to keep it consistent are gone.
 #
 # The layer hands the lift the terminators that install a handler (`enters`: the first
 # edge enters the protected region, the second, if any, is the handler, the operands

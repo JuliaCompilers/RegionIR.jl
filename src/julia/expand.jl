@@ -1,4 +1,4 @@
-# Exact expansion of `scf` loops into `core` control flow (PLAN task 5, after the shared
+# Exact expansion of `scf` loops into `core` control flow (after the shared
 # expansion of IRStructurizer's counted-loop plan, §5): what export to Julia IR runs on,
 # and the fallback for a consumer whose target cannot express a loop as it is.
 #

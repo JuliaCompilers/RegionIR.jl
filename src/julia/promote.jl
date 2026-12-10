@@ -1,6 +1,6 @@
-# Loop promotion (PLAN §3.8), after the counted-loop plan of IRStructurizer's branch
-# `tb/forop-inclusive-bounds` (its PLAN.md §3-§4): a `core.loop` of single-exit output
-# becomes an `scf.for` or `scf.while` where that is proved to do exactly the same.
+# Loop promotion (docs/design.md §3.8), after the counted-loop plan of IRStructurizer's
+# branch `tb/forop-inclusive-bounds` (its PLAN.md §3-§4): a `core.loop` of single-exit
+# output becomes an `scf.for` or `scf.while` where that is proved to do exactly the same.
 # Recognize the shape, prove the counted-range contract (`src/dialects/scf.jl`), and only
 # then rewrite; a loop that is not proved stays as it is, which is not an error.
 #
@@ -132,7 +132,7 @@ fits(ir::IR, r::Value, @nospecialize(x)) = aliasable(ir.ext, ir, r, encode!(ir, 
 substitute!(ir::IR, subst::Dict{Value, Any}, r) =
     substitute_values!(ir, Dict{Value, Operand}(v => encode!(ir, x)::Operand for (v, x) in subst), r)
 
-# The counted-loop types: fixed-width integers (PLAN §3 of the branch).
+# The counted-loop types: fixed-width integers (its PLAN.md §3).
 iv_type(@nospecialize(T)) = counted_type(T) ? T : nothing
 
 isflat(ir::IR, op::Op) = !ownsregions(ir.op_kind[op.id]) && !isterminator(ir.op_kind[op.id])

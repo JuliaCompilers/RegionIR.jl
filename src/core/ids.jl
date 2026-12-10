@@ -101,26 +101,58 @@ const TARGET_ENTRY = 0x01
 const TARGET_COMPLETION = 0x02
 const TARGET_EXIT = 0x03
 
-"""The start of region `r`: reached by its owner, a branch, or a `continue`."""
+"""
+    entry(r) -> Target
+
+The start of region `r`: reached by its owner, a branch, or a `continue`.
+"""
 entry(r::Region) = Target(TARGET_ENTRY, r.id)
-"""The end of operation `op`: reached by a `yield` from one of its regions or a `break`."""
+"""
+    completion(op) -> Target
+
+The end of operation `op`: reached by a `yield` from one of its regions or a `break`.
+"""
 completion(op::Op) = Target(TARGET_COMPLETION, op.id)
-"""Leaving the function, through `return`."""
+"""
+    function_exit
+
+Leaving the function, through `return`.
+"""
 const function_exit = Target(TARGET_EXIT, 0)
 
-"""Whether target `t` is the entry of a region (see [`entry_region`](@ref))."""
+"""
+    isentry(t) -> Bool
+
+Whether target `t` is the entry of a region (see [`entry_region`](@ref)).
+"""
 isentry(t::Target) = t.tag == TARGET_ENTRY
-"""Whether target `t` is the completion of an operation (see [`completed_op`](@ref))."""
+"""
+    iscompletion(t) -> Bool
+
+Whether target `t` is the completion of an operation (see [`completed_op`](@ref)).
+"""
 iscompletion(t::Target) = t.tag == TARGET_COMPLETION
-"""Whether target `t` is the [`function_exit`](@ref)."""
+"""
+    isexit(t) -> Bool
+
+Whether target `t` is the [`function_exit`](@ref).
+"""
 isexit(t::Target) = t.tag == TARGET_EXIT
 
-"""The region whose entry `t` is."""
+"""
+    entry_region(t) -> Region
+
+The region whose entry `t` is.
+"""
 function entry_region(t::Target)
     isentry(t) || throw(ArgumentError("$t is not a region entry"))
     return Region(t.id)
 end
-"""The operation whose completion `t` is."""
+"""
+    completed_op(t) -> Op
+
+The operation whose completion `t` is.
+"""
 function completed_op(t::Target)
     iscompletion(t) || throw(ArgumentError("$t is not an operation's completion"))
     return Op(t.id)

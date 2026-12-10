@@ -32,5 +32,8 @@ Base.ScopedValues.with(RegionIR.DEBUG => true) do
 end
 end
 
+# the code of the README and the manual, run as a reader runs it: without `DEBUG`
+include("docs.jl")
+
 # a module of its own: the legacy files define globals and redefine names
 include("legacy.jl")

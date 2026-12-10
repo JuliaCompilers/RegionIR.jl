@@ -90,9 +90,9 @@ function cell_content(ir::IR, c::Value)
     return T
 end
 
-# Cells carry values into a handler, which no transfer can do (PLAN §3.9): `%c = cell`
-# declares one, unassigned, each time it runs; `cell_set %c, %v` stores `%v` and
-# `cell_set %c` makes it unassigned again; `cell_get %c` reads what it holds, an
+# Cells carry values into a handler, which no transfer can do (docs/design.md §3.9):
+# `%c = cell` declares one, unassigned, each time it runs; `cell_set %c, %v` stores `%v`
+# and `cell_set %c` makes it unassigned again; `cell_get %c` reads what it holds, an
 # undefined value (as an absent input) if it is unassigned. Their order matters and
 # nothing about them may be assumed: their default flags claim nothing.
 # (a kind check reads its operands' types, not the operations defining them: that the
@@ -206,19 +206,39 @@ init_type(ir::IR, v::Value) = type(ir, v)
 init_type(ir::IR, l::Literal) = Core.Typeof(l.value)
 init_type(ir::IR, @nospecialize(x)) = Any
 
-"""Insert `yield values...`."""
+"""
+    yield!(b, values...) -> Op
+
+Insert `yield values...`.
+"""
 yield!(b::Builder, @nospecialize(values...)) = add!(b, K_YIELD, values...)
-"""Insert `continue` to loop `loop` (or to the entry of region `loop`), with `args`."""
+"""
+    continue!(b, loop, args...) -> Op
+
+Insert `continue` to loop `loop` (or to the entry of region `loop`), with `args`.
+"""
 continue!(b::Builder, loop::Op, @nospecialize(args...)) =
     continue!(b, only(reentry_regions(b.ir, loop)), args...)
 continue!(b::Builder, r::Region, @nospecialize(args...)) =
     add!(b, K_CONTINUE; edges = EdgeSpec[(entry(r), anyvec(args))])
-"""Insert `break` to the completion of `op`, with `values`."""
+"""
+    break!(b, op, values...) -> Op
+
+Insert `break` to the completion of `op`, with `values`.
+"""
 break!(b::Builder, op::Op, @nospecialize(values...)) =
     add!(b, K_BREAK; edges = EdgeSpec[(completion(op), anyvec(values))])
-"""Insert `return value`."""
+"""
+    return!(b, value) -> Op
+
+Insert `return value`.
+"""
 return!(b::Builder, value) = add!(b, K_RETURN, value; edges = ((function_exit, ()),))
-"""Insert `unreachable`."""
+"""
+    unreachable!(b) -> Op
+
+Insert `unreachable`.
+"""
 unreachable!(b::Builder) = add!(b, K_UNREACHABLE)
 
 """

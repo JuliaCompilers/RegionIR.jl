@@ -67,7 +67,11 @@ isexplicit(ir::IR, term::Op) = kindinfo(ir.op_kind[term.id]).terminator == EXPLI
 
 edge_row(ir::IR, e::Edge) = ir.op_edges[e.op.id] + e.k
 
-"""The target of edge `e`."""
+"""
+    target(ir, e) -> Target
+
+The target of edge `e`.
+"""
 function target(ir::IR, e::Edge)
     if isexplicit(ir, e.op)
         1 <= e.k <= ir.op_nedges[e.op.id] || throw(BoundsError(edges(ir, e.op), e.k))
@@ -94,6 +98,8 @@ function edge_words(ir::IR, e::Edge)
 end
 
 """
+    arguments(ir, e::Edge) -> AbstractVector
+
 The arguments `e` carries, as [`operands`](@ref) gives them. Throws a `BoundsError` for an
 edge an explicit terminator no longer has (an `Edge` expires when the terminator is
 edited). Every edge of an owner-directed terminator (`yield`) carries the same operands,

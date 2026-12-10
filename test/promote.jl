@@ -975,7 +975,7 @@ end
 @testset "a while whose payload is not its arguments" begin
     # the loop completes with a value its header computes: the condition forwards the
     # arguments and that value, so the after region and the results have a signature of
-    # their own (the scf.while acceptance case of PLAN §3.5)
+    # their own (the scf.while acceptance case of docs/design.md §3.5)
     function header_value(n)
         i = 0
         while true

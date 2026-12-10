@@ -1,6 +1,6 @@
 # Loop analysis. In structured IR with exits, being inside a loop's region does not mean
 # running repeatedly: code that follows the loop in the source may sit there when the
-# loop's header dominates it (PLAN §3.5).
+# loop's header dominates it (docs/design.md §3.5).
 
 # Whether control can come back into a region of `loop` from inside it, judged from its
 # region-owner interface: it names regions for `continue`, or its regions' `yield`s lead
