@@ -1,0 +1,164 @@
+# Measure IR storage and editing costs.
+#
+#     julia +1.13 --project=bench bench/edit.jl
+#
+# Compare Julia functions from the structurizer benchmark with synthetic programs
+# of increasing size in the test dialect.
+#
+#   import       `IR(code)` from `IRCode` (Julia functions only)
+#   walk         a read-only walk over every operation and operand
+#   index        attaching the use index (its first query)
+#   rewrite      a greedy rewrite loop over a worklist
+#   bytes/op     column and pool storage per operation, before and after indexing
+#
+# Report the best of five runs after warm-up. Exclude setup from the timings.
+
+using RegionIR
+using RegionIR: IR, Op, Value, Literal, Builder, value!, return!, walk, results, operands,
+                kind, uses, nuses, replace_uses!, erase!, replace!, useindex!, K_JL_CALL,
+                ROOT
+include(joinpath(@__DIR__, "..", "test", "testdialect.jl"))
+
+const CC = Base.Compiler
+const JS = Base.JuliaSyntax
+
+const FUNCTIONS = Any[
+    ("JuliaSyntax.parse_call_chain", JS.parse_call_chain,
+     Tuple{JS.ParseState, JS.ParseStreamPosition, Bool}),
+    ("JuliaSyntax.parse_string", JS.parse_string, Tuple{JS.ParseState, Bool}),
+    ("Base.tryparse_internal", Base.tryparse_internal,
+     Tuple{Type{Int}, String, Int, Int, Int, Bool}),
+]
+
+function best(f; n = 5)
+    f()
+    return minimum(1:n) do _
+        @elapsed f()
+    end
+end
+
+function best_on(f, setup; n = 5)
+    f(setup())
+    return minimum(1:n) do _
+        x = setup()
+        @elapsed f(x)
+    end
+end
+ms(t) = round(1e3t; digits = 3)
+
+# Exclude interning dictionaries, objects referenced by literals and attributes,
+# and the Julia layer's side tables.
+function core_bytes(ir::IR)
+    n = 0
+    for f in fieldnames(IR)
+        f in (:ext, :useindex, :literal_ids, :binding_ids) && continue
+        x = getfield(ir, f)
+        if x isa Vector{Vector{Value}} || x isa Vector{Vector{RegionIR.Region}}
+            n += sizeof(x) + sum(sizeof, x; init = 0)
+        elseif x isa Vector
+            n += sizeof(x)
+        end
+    end
+    return n
+end
+function index_bytes(ir::IR)
+    idx = ir.useindex
+    idx === nothing && return 0
+    return sum(sizeof, (idx.next, idx.prev, idx.owner, idx.head, idx.count)) +
+           sum(sizeof, values(idx.tokens); init = 0)
+end
+
+function read_walk(ir::IR)
+    n = 0
+    walk(ir) do op
+        for o in RegionIR.all_words(ir, op)
+            RegionIR.isvalue(o) && (n += 1)
+        end
+    end
+    return n
+end
+
+# Build a chain of additions with a removable zero every fifth step.
+function synthetic(n)
+    ir = IR([Int])
+    x, = RegionIR.arguments(ir, ROOT)
+    b = Builder(ir)
+    v = x
+    for i in 1:n
+        v = value!(b, K_TEST_ADD, v, i % 5 == 0 ? Literal(0) : Literal(i); type = Int)
+    end
+    return!(b, v)
+    return ir
+end
+
+# Replacing x + 0 with x can expose another match.
+function fold_zeros!(ir::IR)
+    work = Op[]
+    walk(op -> push!(work, op), ir)
+    n = 0
+    while !isempty(work)
+        op = pop!(work)
+        RegionIR.isalive(ir, op) && kind(ir, op) == K_TEST_ADD || continue
+        a, z = operands(ir, op)
+        z isa Literal && z.value === 0 || continue
+        res = only(results(ir, op))
+        for u in uses(ir, res)
+            push!(work, u.op)
+        end
+        replace_uses!(ir, res => a)
+        erase!(ir, op)
+        n += 1
+    end
+    return n
+end
+
+# Rebuild each Julia call while preserving its result id.
+function rebuild_calls!(ir::IR)
+    calls = Op[]
+    walk(op -> kind(ir, op) == K_JL_CALL && push!(calls, op), ir)
+    for op in calls
+        replace!(ir, op, K_JL_CALL, (o for o in operands(ir, op))...)
+    end
+    return length(calls)
+end
+
+function row(name, nops, timp, twalk, tidx, trw, nrw, b0, b1)
+    println("| ", join([name, string(nops), timp, ms(twalk), ms(tidx), ms(trw),
+                        string(nrw), string(round(b0 / nops; digits = 1)),
+                        string(round((b0 + b1) / nops; digits = 1))], " | "), " |")
+end
+
+function main()
+    println("Julia $VERSION\n")
+    hdr = ["IR", "ops", "import ms", "walk ms", "index ms", "rewrite ms", "rewrites",
+           "bytes/op", "bytes/op with index"]
+    println("| ", join(hdr, " | "), " |")
+    println("|", join(["---"; fill("---:", length(hdr) - 1)], "|"), "|")
+    for (name, f, tt) in FUNCTIONS
+        code, _ = only(Base.code_ircode(f, tt))
+        timp = best(() -> IR(code))
+        ir = IR(code)
+        nops = RegionIR.nops(ir)
+        twalk = best(() -> read_walk(ir))
+        tidx = best(() -> ((ir.useindex = nothing); useindex!(ir)))
+        b0 = core_bytes(ir)
+        b1 = index_bytes(ir)
+        nrw = 0
+        trw = best_on(r -> (nrw = rebuild_calls!(r)), () -> (r = IR(code); useindex!(r); r))
+        row(name, nops, string(ms(timp)), twalk, tidx, trw, nrw, b0, b1)
+    end
+    for n in (1_000, 10_000, 100_000)
+        ir = synthetic(n)
+        nops = RegionIR.nops(ir)
+        twalk = best(() -> read_walk(ir))
+        tidx = best(() -> ((ir.useindex = nothing); useindex!(ir)))
+        b0 = core_bytes(ir)
+        b1 = index_bytes(ir)
+        nrw = 0
+        trw = best_on(r -> (nrw = fold_zeros!(r)), () -> (r = synthetic(n); useindex!(r); r))
+        row("synthetic chain, n = $n", nops, "-", twalk, tidx, trw, nrw, b0, b1)
+    end
+    println("\nThe rewrite runs on IR whose use index is already attached.")
+end
+
+main()

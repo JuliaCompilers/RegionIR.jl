@@ -1,0 +1,657 @@
+# Both lifts use dominance and the stack of active handlers to form `try`
+# regions. The layer supplies the terminators that install handlers (`enters`)
+# and pairs each removal operation (`leaves`) with the handlers it removes.
+# An installing terminator E ends block B. Its operands describe the scope.
+#
+#     B ── E ──body──▶ R   protected body, entered with E active
+#            └─catch─▶ H   optional handler region starting at block C
+#
+# Before lifting, `take_handlers!` removes the explicit handler removals and
+# records them at block exits. Forward dataflow computes the stack at each
+# block entry, innermost last. All paths into a block must agree on the stack,
+# and each removal must pop the innermost handlers.
+#
+# For the single-exit lift, start H with blocks dominated by C that keep B's
+# outer handlers active from entry to exit. Normally H stays in B's enclosing
+# loop. Include C, paths to operations that reference E by token (such as
+# Julia's `pop_exception`), and nested `try` operations in full. Prune blocks
+# with outside predecessors and any blocks left unreachable from C.
+#
+# Route all edges leaving R ∪ H to a dedicated continuation K with B's handler
+# stack. Use a multiplexer if those edges had different targets. Once K exists,
+# H consists of the blocks reachable from C without passing through K, even
+# as normalization changes the CFG. Values defined in R ∪ H and used beyond K
+# become arguments of K, then results of the `try`.
+#
+# A loop containing B must include R, H and K. This lets the loop exit from K
+# while keeping throwing code in R protected. Split multiple handler removals
+# into separate blocks so control leaves one protected body at a time.
+
+"""Handler removals, token uses and continuations tracked by the lifts."""
+mutable struct Handlers
+    pops::Dict{Region, Vector{Op}}      # removals at block exit, innermost first
+    tokens::Dict{Op, Vector{Tuple{Op, Int}}}    # token uses per installer, even if empty
+    cont::Dict{Op, Region}              # continuation per normalized `try`, NO_REGION if none
+end
+
+eh_error(ir::IR, msg, op::Op) = throw(LiftError(ir, :exceptions, msg, op))
+
+function removals(ir::IR, leaves::Vector{Pair{Op, Vector{Op}}})
+    pops = Dict{Region, Vector{Op}}()
+    for (op, hs) in leaves
+        append!(get!(Vector{Op}, pops, ir.op_parent[op.id]), hs)
+    end
+    return pops
+end
+
+"""
+    handler_stacks(ir, cfg, enters, pops) -> Dict{Region, Vector{Op}}
+
+Return the active handlers at each reachable block's entry, outermost first.
+`enters` identifies the installing terminators. `pops` lists the handlers
+removed at each block's end. This function sorts those lists in place,
+innermost first. Unbalanced handlers raise a `LiftError`.
+"""
+function handler_stacks(ir::IR, cfg::Op, enters, pops::Dict{Region, Vector{Op}})
+    g = CFGBlocks(ir, cfg)
+    stacks, reached = block_handler_stacks(ir, cfg, g.blocks, g.succs, enters, pops)
+    out = Dict{Region, Vector{Op}}()
+    for b in reached
+        out[g.blocks[b]] = stacks[b]
+    end
+    return out
+end
+
+# Index stacks by block number, with `nothing` for unreachable blocks.
+# Also return the reachable blocks in discovery order.
+function block_handler_stacks(ir::IR, cfg::Op, blocks::Vector{Region}, succs, enters,
+                              pops::Dict{Region, Vector{Op}})
+    stacks = Union{Nothing, Vector{Op}}[nothing for _ in blocks]
+    stacks[1] = Op[]
+    reached = [1]
+    work = [1]
+    while !isempty(work)
+        b = pop!(work)
+        r = blocks[b]
+        s = copy(stacks[b])
+        hs = get(pops, r, nothing)
+        if hs !== nothing
+            k = length(hs)
+            k <= length(s) && issetequal(hs, s[end-k+1:end]) ||
+                eh_error(ir, "unbalanced handlers: block $r removes handlers that are not " *
+                             "the innermost ones active", something(terminator(ir, r), cfg))
+            hs .= reverse(s[end-k+1:end])
+            resize!(s, length(s) - k)
+        end
+        t = terminator(ir, r)
+        t === nothing && continue
+        enter = t in enters
+        for (j, d) in enumerate(succs[b])
+            s2 = enter && j == 1 ? push!(copy(s), t) : s
+            cur = stacks[d]
+            if cur === nothing
+                stacks[d] = s2
+                push!(work, d)
+                push!(reached, d)
+            elseif cur != s2
+                eh_error(ir, "unbalanced handlers: block $(blocks[d]) is entered with " *
+                             "different active handlers", t)
+            end
+        end
+    end
+    return stacks, reached
+end
+
+"""
+    check_handlers(ir, cfg, enters, leaves) -> Bool
+
+Check handler structure without modifying `ir`. Return whether `cfg` installs
+any handlers. Invalid handler structure raises a `LiftError`.
+
+`enters` contains the installing terminators. `leaves` pairs each removal
+operation with the handlers it removes. Handler stacks must balance, and
+only the handler edge may reach a handler block. Only removal operations
+can use an installer's SSA result. Other references must use tokens, which
+the lift redirects to the corresponding `try`.
+
+A removal must have no result uses and immediately precede a `br`. Otherwise
+a terminator such as a conditional branch could evaluate its condition with
+a handler still active after the source removed it.
+"""
+function check_handlers(ir::IR, cfg::Op, enters::Set{Op}, leaves::Vector{Pair{Op, Vector{Op}}})
+    isempty(enters) && !isempty(leaves) && eh_error(ir, "handlers removed but never installed", cfg)
+    isempty(enters) && return false
+    for (op, _) in leaves
+        nx = next_op(ir, op)
+        nx !== nothing && ir.op_kind[nx.id] == K_BR ||
+            eh_error(ir, "an operation that removes handlers is not followed by a branch " *
+                         "that ends its block", op)
+        all(v -> !used_in(ir, cfg, v), results(ir, op)) ||
+            eh_error(ir, "the result of an operation that removes handlers is used", op)
+    end
+    stacks = handler_stacks(ir, cfg, enters, removals(ir, leaves))
+# Count only incoming edges from reachable blocks.
+    g = CFGBlocks(ir, cfg)
+    for t in enters
+        haskey(stacks, ir.op_parent[t.id]) || continue
+        es = edges(ir, t)
+        length(es) == 2 || continue
+        h = entry_region(target(ir, es[2]))
+        npreds = count(p -> haskey(stacks, g.blocks[p]), g.preds[g.index[h]])
+        h != entry_region(target(ir, es[1])) && npreds == 1 && h != first(regions(ir, cfg)) ||
+            eh_error(ir, "the handler block of $t is also reached by other control flow", t)
+    end
+    removing = Set{Op}(first.(leaves))
+    for r in regions(ir, cfg), (op, i) in block_words(ir, r)
+        o = word(ir, op, i)
+        isvalue(o) || continue
+        op in removing && continue
+        d = ir.val_def[value(o).id]
+        d > 0 && Op(d) in enters &&
+            eh_error(ir, "the value of $(Op(d)), which installs a handler, is used", op)
+    end
+    return true
+end
+
+"""
+    take_handlers!(ir, cfg, enters, leaves) -> Union{Handlers, Nothing}
+
+After [`check_handlers`](@ref) succeeds, remove the operations in `leaves`
+from `cfg`. Record which handlers each block removes and which tokens refer
+to each terminator in `enters`. Return `nothing` if `cfg` installs no handlers.
+"""
+function take_handlers!(ir::IR, cfg::Op, enters::Set{Op}, leaves::Vector{Pair{Op, Vector{Op}}})
+    isempty(enters) && return nothing
+    pops = removals(ir, leaves)
+    handler_stacks(ir, cfg, enters, pops)       # reorder removals innermost first
+    for (op, _) in leaves
+        discard!(ir, op)
+    end
+    tokens = Dict{Op, Vector{Tuple{Op, Int}}}(t => Tuple{Op, Int}[] for t in enters)
+    walk(ir) do op
+        for i in 1:ir.op_nopnd[op.id]
+            o = ir.operands[ir.op_opnd[op.id] + i]
+            istoken(o) && token(o) in enters && push!(tokens[token(o)], (op, i))
+        end
+    end
+    filter!(p -> !isempty(p.second), pops)
+    return Handlers(pops, tokens, Dict{Op, Region}())
+end
+
+function used_in(ir::IR, cfg::Op, v::Value)
+    for r in regions(ir, cfg), (op, i) in block_words(ir, r)
+        o = word(ir, op, i)
+        isvalue(o) && value(o) == v && return true
+    end
+    return false
+end
+
+# Redirect references to the original installer to the new `try`.
+function retoken!(ir::IR, H::Handlers, from::Op, to::Op)
+    for (op, i) in get(H.tokens, from, Tuple{Op, Int}[])
+        # A non-completing CFG may have made later users dead.
+        isalive(ir, op) && write_word!(ir, Use(op, i), Operand(TAG_TOKEN, to.id))
+    end
+end
+
+
+## Protected bodies and handlers
+
+struct TryInfo
+    enter::Op               # installer E
+    block::Int              # block B ending in E
+    body::Int               # first block of the protected body
+    handler::Int            # handler entry C, or 0
+    cont::Int               # continuation K, or 0
+    R::Set{Int}
+    H::Set{Int}
+    around::Union{Nothing, Set{Int}}    # enclosing natural loop before expansion
+end
+
+struct EHGraph
+    handlers::Handlers
+    stack::Vector{Union{Nothing, Vector{Op}}}   # handlers at block entry
+    out::Vector{Union{Nothing, Vector{Op}}}     # handlers at block exit
+    tries::Dict{Int, TryInfo}                   # indexed by B
+    plain::Dict{Int, Set{Int}}                  # natural loops before expansion
+end
+
+isprefix(a::Vector{Op}, b::Union{Nothing, Vector{Op}}) =
+    b !== nothing && length(a) <= length(b) && view(b, 1:length(a)) == a
+
+# Compute protected bodies and handlers, then expand `loops` in place
+# to include any enclosed `try` in full.
+function eh_graph(ir::IR, H::Handlers, blocks::Vector{Region}, index::BlockIndex,
+                  succs, preds, children, idom, loops::Dict{Int, Set{Int}})
+    n = length(blocks)
+    stack, _ = block_handler_stacks(ir, owner(ir, first(blocks)), blocks, succs,
+                                    keys(H.tokens), H.pops)
+    out = Union{Nothing, Vector{Op}}[stack[b] === nothing ? nothing :
+                                     stack[b][1:end-length(get(H.pops, blocks[b], Op[]))]
+                                     for b in 1:n]
+    plain = Dict(h => copy(body) for (h, body) in loops)
+    blocks_of = Dict{Int, Op}()
+    for b in 1:n
+        stack[b] === nothing && continue
+        t = terminator(ir, blocks[b])
+        t !== nothing && haskey(H.tokens, t) && (blocks_of[b] = t)
+    end
+    depth = Dict(b => domdepth(idom, b) for b in keys(blocks_of))
+    cont_of = Dict{Int, Int}()          # K => B
+    for (b, t) in blocks_of
+        haskey(H.cont, t) && H.cont[t] != NO_REGION && haskey(index, H.cont[t]) &&
+            (cont_of[index[H.cont[t]]] = b)
+    end
+    # A handler block can lie outside its installing block's natural loop.
+    # In that case, inherit the loop from the enclosing `try`.
+    function around(b)
+        l = innermost_loop(plain, b)
+        l === nothing || return l[2]
+        best = 0
+        for (u, tu) in blocks_of
+            es = edges(ir, tu)
+            length(es) == 2 || continue
+            Cu = index[entry_region(target(ir, es[2]))]
+            u != b && dominates(idom, Cu, b) &&
+                (best == 0 || depth[u] > depth[best]) && (best = u)
+        end
+        return best == 0 ? nothing : around(best)
+    end
+    tries = Dict{Int, TryInfo}()
+    # Process normalized handlers first, then the rest. Within each group,
+    # use dominator depth to process nested handlers before enclosing ones.
+    for b in sort!(collect(keys(blocks_of));
+                   by = b -> (!haskey(H.cont, blocks_of[b]), -depth[b]))
+        t = blocks_of[b]
+        es = edges(ir, t)
+        body = index[entry_region(target(ir, es[1]))]
+        C = length(es) == 2 ? index[entry_region(target(ir, es[2]))] : 0
+        K = haskey(H.cont, t) && H.cont[t] != NO_REGION ? get(index, H.cont[t], 0) : 0
+        R = Set{Int}(x for x in 1:n if stack[x] !== nothing && t in stack[x])
+        σ = out[b]
+        Hs = Set{Int}()
+        loop = around(b)
+        if C != 0 && haskey(H.cont, t)
+            # After normalization, only K can lead out of the handler.
+            w = [C]
+            while !isempty(w)
+                x = pop!(w)
+                (x == K || x in Hs) && continue
+                push!(Hs, x)
+                append!(w, succs[x])
+            end
+        elseif C != 0
+            # Keep token uses and the paths from C to them inside H.
+            forced = Set{Int}()
+            w = Int[]
+            for (op, _) in get(H.tokens, t, ())
+                x = get(index, ir.op_parent[op.id], 0)
+                x != 0 && push!(w, x)
+            end
+            while !isempty(w)
+                x = pop!(w)
+                (x in forced || stack[x] === nothing || !dominates(idom, C, x)) && continue
+                push!(forced, x)
+                x == C || append!(w, preds[x])
+            end
+            w = [C]
+            while !isempty(w)
+                x = pop!(w)
+                # Even a required block must stay inside the outer protected bodies.
+                isprefix(σ, stack[x]) && isprefix(σ, out[x]) || continue
+                ok = x == C || x in forced
+                if !ok && x != K
+                    # Exclude enclosing continuations. Outside the loop,
+                    # allow blocks in a nested protected body.
+                    k = get(cont_of, x, 0)
+                    ok = (k == 0 || dominates(idom, C, k)) &&
+                         (loop === nothing || x in loop || length(stack[x]) > length(σ))
+                end
+                ok || continue
+                push!(Hs, x)
+                # Include the handler and continuation of any nested `try`.
+                inner = get(tries, x, nothing)
+                if inner !== nothing
+                    union!(forced, inner.H)
+                    inner.cont == 0 || push!(forced, inner.cont)
+                end
+                append!(w, children[x])
+            end
+            # Remove blocks with outside predecessors. Prune disconnected
+            # blocks and repeat until only C has an outside predecessor.
+            changed = true
+            while changed
+                changed = false
+                for x in collect(Hs)
+                    x == C && continue
+                    any(p -> stack[p] !== nothing && !(p in Hs), preds[x]) || continue
+                    delete!(Hs, x)
+                    changed = true
+                end
+                reach = Set{Int}()
+                w = [C]
+                while !isempty(w)
+                    x = pop!(w)
+                    (x in reach || !(x in Hs)) && continue
+                    push!(reach, x)
+                    append!(w, succs[x])
+                end
+                length(reach) < length(Hs) && (intersect!(Hs, reach); changed = true)
+            end
+        end
+        tries[b] = TryInfo(t, b, body, C, K, R, Hs, loop::Union{Nothing, Set{Int}})
+    end
+    # Expanding one loop can bring another `try` into it.
+    grew = true
+    while grew
+        grew = false
+        for body in values(loops), (b, ti) in tries
+            b in body || continue
+            m = length(body)
+            union!(body, ti.R, ti.H)
+            ti.cont == 0 || push!(body, ti.cont)
+            length(body) > m && (grew = true)
+        end
+    end
+    return EHGraph(H, stack, out, tries, plain)
+end
+
+depth(e::EHGraph, b::Int) = length(something(e.stack[b], Op[]))
+depth_out(e::EHGraph, b::Int) = length(something(e.out[b], Op[]))
+
+holding_trys(e::EHGraph, x::Int) = (ti for ti in values(e.tries) if x in ti.R || x in ti.H)
+
+# Branch arms must stay inside every protected body containing `x`.
+# They must also stop before any enclosing `try` continuation.
+struct ArmRegion
+    stacks::Vector{Union{Nothing, Vector{Op}}}  # handlers at each block
+    stack::Vector{Op}                           # handlers at the branch
+    idom::Vector{Int}
+    conts::Vector{Int}                          # enclosing continuations
+end
+
+# The branch block `x` must be reachable.
+arm_region(g, x::Int) =
+    ArmRegion(g.eh.stack, g.eh.stack[x], g.idom,
+              [ti.cont for ti in holding_trys(g.eh, x) if ti.cont != 0])
+
+Base.in(y::Int, a::ArmRegion) =
+    isprefix(a.stack, a.stacks[y]) && !any(k -> dominates(a.idom, k, y), a.conts)
+
+# An edge leaving a protected body around `x` becomes a `break` to its `try`.
+# Exclude it when finding the branch continuation.
+leaves_body(g, x::Int, s::Int) =
+    g.eh !== nothing && depth(g.eh, s) < depth(g.eh, x)
+
+
+## Normalization for the single-exit lift
+
+# Give each handler removal its own empty block. Keep the handler entry
+# separate even if it is empty, so it remains inside the handler.
+function split_removals!(ir::IR, cfg::Op, H::Handlers)
+    handler_blocks = Set{Region}()
+    for r in regions(ir, cfg)
+        t = terminator(ir, r)
+        t !== nothing && haskey(H.tokens, t) && length(edges(ir, t)) == 2 &&
+            push!(handler_blocks, entry_region(target(ir, edges(ir, t)[2])))
+    end
+    for (r, hs) in collect(H.pops)
+        t = terminator(ir, r)
+        length(hs) == 1 && t === first_op(ir, r) && !(r in handler_blocks) && continue
+        delete!(H.pops, r)
+        loc = ir.op_loc[t.id]
+        chain = Region[add_block!(ir, cfg) for _ in hs]
+        move_ops!(ir, t, nothing, Builder(ir, at_end(chain[end])))
+        for (prev, n, h) in zip([r; chain], chain, hs)
+            add!(Builder(ir, at_end(prev); loc), K_BR; edges = ((entry(n), ()),))
+            H.pops[n] = [h]
+        end
+    end
+end
+
+"""
+    normalize_trys!(ir, cfg, H) -> Int
+
+Give each `try` with an exit its own continuation, innermost first.
+Return the number of multiplexers created.
+"""
+function normalize_trys!(ir::IR, cfg::Op, H::Handlers; once::Bool = false)
+    nmux = 0
+    done = false
+    while !(once && done)
+        g = BlockGraph(ir, cfg, H)
+        pending = [ti for ti in values(g.eh.tries) if !haskey(H.cont, ti.enter)]
+        isempty(pending) && return nmux
+        # Nested installers lie deeper in the dominator tree.
+        ti = pending[argmax([domdepth(g.idom, ti.block) for ti in pending])]
+        # A handler inside a loop can return without reaching a backedge.
+        # Move the return to a separate block so it follows the loop exit.
+        around = ti.around
+        if around !== nothing
+            ret = findfirst(x -> !(x in around) && depth(g.eh, x) == depth_out(g.eh, ti.block) &&
+                                 ir.op_kind[terminator(ir, g.blocks[x]).id] == K_RETURN,
+                            sort!(collect(ti.H)))
+            if ret !== nothing
+                X = g.blocks[sort!(collect(ti.H))[ret]]
+                t = terminator(ir, X)
+                n = add_block!(ir, cfg)
+                move_ops!(ir, t, nothing, Builder(ir, at_end(n)))
+                add!(Builder(ir, at_end(X); loc = ir.op_loc[t.id]), K_BR; edges = ((entry(n), ()),))
+                continue
+            end
+        end
+        construct = union(ti.R, ti.H)
+        exits = Edge[]
+        for x in sort!(collect(construct)), (e, s) in zip(g.edges[x], g.succs[x])
+            s in construct || push!(exits, e)
+        end
+        if isempty(exits)
+            H.cont[ti.enter] = NO_REGION
+            done = true
+            continue
+        end
+        # Every exit must restore the handler stack at B.
+        for e in exits
+            g.eh.out[g.index[ir.op_parent[e.op.id]]] == g.eh.out[ti.block] ||
+                eh_error(ir, "an exit of the try installed by $(ti.enter) leaves with other " *
+                             "handlers active", e.op)
+        end
+        targets = unique([entry_region(target(ir, e)) for e in exits])
+        if length(targets) == 1
+            T = only(targets)
+            K = add_block!(ir, cfg, Any[type(ir, v) for v in arguments(ir, T)])
+            add!(Builder(ir, at_end(K); loc = ir.op_loc[exits[1].op.id]), K_BR;
+                 edges = ((entry(T), collect(arguments(ir, K))),))
+            for e in exits
+                redirect!(ir, e, entry(K), Any[arguments(ir, e)...])
+            end
+        else
+            m = single_entry_mux!(ir, cfg, exits)
+            K = m.block
+            nmux += 1
+        end
+        H.cont[ti.enter] = K
+        reduce_try!(ir, cfg, H, ti.enter)
+        done = true
+    end
+    return nmux
+end
+
+function domdepth(idom::Vector{Int}, b::Int)
+    d = 0
+    while b != 1
+        b = idom[b]
+        d += 1
+    end
+    return d
+end
+
+# Add arguments to K for values defined inside the `try` and read outside
+# it in blocks dominated by K. Each edge supplies the value if its definition
+# dominates the source, otherwise the argument is absent. Rewrite the outside
+# uses to read the new arguments.
+function reduce_try!(ir::IR, cfg::Op, H::Handlers, enter::Op)
+    g = BlockGraph(ir, cfg, H)
+    ti = only(ti for ti in values(g.eh.tries) if ti.enter == enter)
+    K = ti.cont
+    construct = union(ti.R, ti.H)
+    defs = defined_in(ir, g, construct)
+    past = setdiff(dominated(g, K, 1:length(g.blocks)), construct)
+    function reads(defs)
+        found = Value[]
+        for y in sort!(collect(past)), (op, i) in block_words(ir, g.blocks[y])
+            o = word(ir, op, i)
+            isvalue(o) && haskey(defs, value(o)) && !(value(o) in found) &&
+                push!(found, value(o))
+        end
+        return found
+    end
+    escaping = reads(defs)
+    # Recompute values that cannot cross a transfer. Their inputs may
+    # now need to cross it, so rescan after rematerialization.
+    for v in filter(v -> !carriable(ir.ext, ir, v), escaping)
+        for y in past, (op, i) in block_words(ir, g.blocks[y])
+            o = word(ir, op, i)
+            isvalue(o) && value(o) == v || continue
+            w = rematerialize!(ir.ext, Builder(ir, before(op); loc = ir.op_loc[op.id]), v)
+            w === nothing && eh_error(ir, "$v may not cross a transfer out of the try, and " *
+                                          "the layer cannot evaluate it again", op)
+            write_word!(ir, Use(op, i), Operand(w))
+        end
+    end
+    if any(v -> !carriable(ir.ext, ir, v), escaping)
+        defs = defined_in(ir, g, construct)
+        escaping = reads(defs)
+    end
+    isempty(escaping) && return
+    into = [(src, e) for src in 1:length(g.blocks) for (e, s) in zip(g.edges[src], g.succs[src]) if s == K]
+    newargs = [Any[arguments(ir, e)...] for (_, e) in into]
+    kr = g.blocks[K]
+    newarg = Dict{Value, Value}()
+    for v in escaping
+        newarg[v] = add_slot!(ir, entry(kr), type(ir, v))
+        for ((src, _), args) in zip(into, newargs)
+            push!(args, dominates(g, defs[v], src) ? v : Absent())
+        end
+    end
+    for ((_, e), args) in zip(into, newargs)
+        redirect!(ir, e, entry(kr), args)
+    end
+    for y in past, (op, i) in block_words(ir, g.blocks[y])
+        o = word(ir, op, i)
+        isvalue(o) && haskey(newarg, value(o)) &&
+            write_word!(ir, Use(op, i), Operand(newarg[value(o)]))
+    end
+end
+
+
+## Values leaving a protected body in the exit-preserving lift
+
+"""
+    carry_try_values!(ir) -> Int
+
+Restore access to values defined in a protected body and used after its `try`.
+Forward each value through the results of intervening `try` and `block`
+operations, innermost first. Each transfer completing one of these operations
+must supply the same definition, directly or through an inner result.
+The lift checks this invariant.
+
+If `carriable` rejects a value, recompute it at the use with `rematerialize!`.
+Failure to do so raises a `LiftError`. Return the number of operands added
+to transfers.
+"""
+function carry_try_values!(ir::IR)
+    late = Tuple{Op, Int, Value}[]          # uses outside the defining scope
+    walk(ir) do op
+        for (i, o) in enumerate(all_words(ir, op))
+            isvalue(o) && !sees(ir, value(o), op) && push!(late, (op, i, value(o)))
+        end
+    end
+    isempty(late) && return 0
+    # Recomputing a value can add uses of other out-of-scope definitions.
+    k = 1
+    while k <= length(late)
+        op, i, v = late[k]
+        if !carriable(ir.ext, ir, v)
+            w = rematerialize!(ir.ext, Builder(ir, before(op); loc = ir.op_loc[op.id]), v)
+            w === nothing && eh_error(ir, "$v may not cross a transfer out of its try, and " *
+                                          "the layer cannot evaluate it again", op)
+            setoperand!(ir, Use(op, i), w)
+            d = Op(ir.val_def[w.id])
+            for (j, o) in enumerate(all_words(ir, d))
+                isvalue(o) && !sees(ir, value(o), d) && push!(late, (d, j, value(o)))
+            end
+        end
+        k += 1
+    end
+    carried = Dict{Tuple{Op, Value}, Value}()
+    n = 0
+    for (op, i, v) in late
+        carriable(ir.ext, ir, v) || continue
+        r, m = carry!(ir, carried, v, carrier(ir, v, op))
+        n += m
+        setoperand!(ir, Use(op, i), r)
+    end
+    return n
+end
+
+# The lift already places definitions before their uses. Check only scope.
+# In a nested CFG, dominance still determines visibility across blocks.
+function sees(ir::IR, v::Value, user::Op)
+    D = def_region(ir, v)
+    island = ir.reg_owner[D.id]
+    R = ir.op_parent[user.id]
+    while R != NO_REGION
+        R == D && return true
+        o = ir.reg_owner[R.id]
+        o == NO_OP && return false
+        o == island && ir.op_kind[o.id] == K_CFG && return true
+        R = ir.op_parent[o.id]
+    end
+    return false
+end
+
+# In the innermost region containing both definition and use, find the
+# operation enclosing the definition.
+function carrier(ir::IR, v::Value, user::Op)
+    D = def_region(ir, v)
+    R = ir.op_parent[user.id]
+    while !encloses(ir, R, D)
+        R = parent_region(ir, R)
+    end
+    r = D
+    while true
+        o = ir.reg_owner[r.id]
+        ir.op_parent[o.id] == R && return o
+        r = ir.op_parent[o.id]
+    end
+end
+
+# Expose `v` as a result of `o`. For each incoming transfer, first expose `v`
+# through any inner operation that hides it. Return the result and the number
+# of added transfer operands.
+function carry!(ir::IR, carried::Dict{Tuple{Op, Value}, Value}, v::Value, o::Op)
+    r = get(carried, (o, v), nothing)
+    r === nothing || return r, 0
+    k = ir.op_kind[o.id]
+    k == K_BLOCK || k == K_TRY ||
+        error("internal error: $v is carried out of $k $o, which is not a `block` or `try`")
+    t = completion(o)
+    srcs = [tr.source for tr in incoming(ir, t)]
+    n = 0
+    for src in srcs
+        src isa Edge ||
+            error("internal error: $k $o completes itself, which carries no value out")
+        sees(ir, v, src.op) && continue
+        inner = carrier(ir, v, src.op)
+        # Every transfer completing `o` must pass through the definition.
+        inner == o &&
+            error("internal error: a carry of $v out of $o is not single-source: $(src.op) " *
+                  "completes it without passing its definition")
+        n += carry!(ir, carried, v, inner)[2]
+    end
+    r = add_input!(ir, t, type(ir, v);
+                   value = src -> sees(ir, v, src.op) ? v : carried[(carrier(ir, v, src.op), v)])
+    carried[(o, v)] = r
+    return r, n + length(srcs)
+end

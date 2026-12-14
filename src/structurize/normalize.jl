@@ -1,0 +1,388 @@
+# Normalize the CFG for the single-exit lift, following IRStructurizer and
+# MLIR CFGToSCF. Each edit routes edges through a multiplexer (multiplex.jl).
+#
+# First give each irreducible cycle a header that takes over the arguments
+# of its entries. Then give each `try` its own continuation (exceptions.jl).
+# Enclosing loops include the whole `try`. An edge out of a protected body
+# becomes a `break` to its `try`.
+#
+# Repeat the following edits, rebuilding the block graph after each one.
+#
+# * For a loop with multiple exits or backedges, route both kinds of edge
+#   through one latch. An extra `Int` argument selects the header (1) or
+#   dispatches to the exits (0). Latch arguments carry values out of the loop.
+# * Give each conditional branch a single continuation entry. Short-circuit
+#   evaluation can produce several.
+# * Route multiple entry edges to a loop header through one preheader.
+#
+# Finally, drop unused block arguments that no edge supplies.
+
+edges_between(g::BlockGraph, src::Int, dst::Int) =
+    Edge[e for (e, s) in zip(g.edges[src], g.succs[src]) if s == dst]
+
+# Include `root` in its own dominated set.
+function dominated(g::BlockGraph, root::Int, region)
+    out = Set{Int}()
+    root in region || return out
+    work = [root]
+    while !isempty(work)
+        b = pop!(work)
+        push!(out, b)
+        for c in g.children[b]
+            c in region && push!(work, c)
+        end
+    end
+    return out
+end
+
+# Count incoming edges from within the region, excluding backedges.
+count_forward_preds(g::BlockGraph, b::Int, region) =
+    count(p -> p in region && !dominates(g, b, p), g.preds[b])
+
+# Each branch target starts an arm only if the branch is its sole forward
+# predecessor in the region. The arm includes the blocks it dominates.
+function branch_arms(g::BlockGraph, t::Int, f::Int, region)
+    then_b = t in region && count_forward_preds(g, t, region) == 1 ? dominated(g, t, region) : Set{Int}()
+    else_b = f in region && count_forward_preds(g, f, region) == 1 ? dominated(g, f, region) : Set{Int}()
+    setdiff!(then_b, else_b)
+    return then_b, else_b
+end
+
+# Collect the distinct successors of `x` and its arms in traversal order.
+# Exclude backedges, edges to the enclosing loop header and exits from the
+# loop or an enclosing protected body. Also return the set of blocks in
+# the branch itself (`x` and both arms).
+function branch_continuation(g::BlockGraph, x::Int, then_b, else_b,
+                             loop::Union{Nothing, Tuple{Int, Set{Int}}})
+    notcont = Set{Int}((x,))
+    union!(notcont, then_b, else_b)
+    entries = Int[]
+    order = pushfirst!(append!(sort!(collect(then_b)), sort!(collect(else_b))), x)
+    for b in order, s in g.succs[b]
+        s in notcont && continue
+        loop !== nothing && (s == loop[1] || !(s in loop[2])) && continue
+        dominates(g, s, b) && continue
+        leaves_body(g, x, s) && continue
+        s in entries || push!(entries, s)
+    end
+    return entries, notcont
+end
+
+# Return the innermost loop containing `b` as `(header, blocks)`, or `nothing`.
+function innermost_loop(loops::Dict{Int, Set{Int}}, b::Int)
+    best = nothing
+    for (h, body) in loops
+        b in body && (best === nothing || length(body) < length(best[2])) && (best = (h, body))
+    end
+    return best
+end
+
+
+## Normalization rounds
+
+function single_entry_mux!(ir::IR, cfg::Op, es::Vector{Edge})
+    m = create_mux!(ir, cfg, [entry_region(target(ir, e)) for e in es], es)
+    for e in es
+        redirect_edge!(ir, m, e)
+    end
+    dispatch!(ir, m)
+    return m
+end
+
+# Give one loop with multiple exits or backedges a single exiting latch.
+function normalize_one_latch!(ir::IR, g::BlockGraph)
+    for h in sort!(collect(keys(g.loops)))
+        body = g.loops[h]
+        back = Edge[]
+        exits = Edge[]
+        for src in sort!(collect(body)), (e, s) in zip(g.edges[src], g.succs[src])
+            s == h ? push!(back, e) : (s in body || push!(exits, e))
+        end
+        (length(exits) >= 2 || length(back) >= 2) || continue
+        exit_targets = Dict(e => g.succs[g.index[ir.op_parent[e.op.id]]][e.k] for e in exits)
+        latch = single_exiting_latch!(ir, g, h, back, exits)
+        reduce_loop!(ir, g, body, latch, exit_targets)
+        return true
+    end
+    return false
+end
+
+function single_exiting_latch!(ir::IR, g::BlockGraph, h::Int, back::Vector{Edge},
+                               exits::Vector{Edge})
+    cfg = g.cfg
+    targets = [g.blocks[h]]
+    for e in exits
+        t = entry_region(target(ir, e))
+        t in targets || push!(targets, t)
+    end
+    m = create_mux!(ir, cfg, targets, [back; exits]; extra_types = (Int,))
+    for e in back
+        redirect_edge!(ir, m, e; extra = (Literal(1),))
+    end
+    for e in exits
+        redirect_edge!(ir, m, e; extra = (Literal(0),))
+    end
+    b = Builder(ir, at_end(m.block))
+    repeat = arguments(ir, m.block)[only(m.extra)]
+    c = discriminator_test!(ir.ext, b, repeat, 1)
+    exitblk = add_block!(ir, cfg)
+    add!(b, K_CONDBR, c; edges = ((entry(g.blocks[h]), slice(ir, m, g.blocks[h])),
+                                  (entry(exitblk), ())))
+    if length(targets) == 1
+        unreachable!(Builder(ir, at_end(exitblk)))      # an infinite loop
+    else
+        dispatch!(ir, m; excluded = (g.blocks[h],), from = exitblk)
+    end
+    return m.block
+end
+
+# Pair each argument and operation result with its defining block.
+function defined_in(ir::IR, g::BlockGraph, blocks)
+    out = Dict{Value, Int}()
+    for b in blocks
+        r = g.blocks[b]
+        foreach(v -> out[v] = b, arguments(ir, r))
+        for op in ops(ir, r), v in results(ir, op)
+            out[v] = b
+        end
+    end
+    return out
+end
+
+# Enumerate operand words as `(op, index)` pairs, including nested operations.
+function block_words(ir::IR, r::Region)
+    out = Tuple{Op, Int}[]
+    walk(ir, r) do op
+        for i in 1:ir.op_nopnd[op.id]
+            push!(out, (op, i))
+        end
+    end
+    return out
+end
+
+word(ir::IR, op::Op, i::Int) = ir.operands[ir.op_opnd[op.id] + i]
+
+# The latch implements the first half of MLIR's transformToReduceLoop.
+# Give each value defined in the loop and used outside it a latch argument.
+# Rewrite the outside uses to read that argument.
+#
+# An exit edge supplies the value if the definition dominates the edge and
+# its original target reaches a use without reentering the loop. All other
+# edges leave the argument absent.
+function reduce_loop!(ir::IR, g0::BlockGraph, body::Set{Int}, latch::Region,
+                      exit_targets::Dict{Edge, Int})
+    g = BlockGraph(ir, g0.cfg)
+    lb = g.index[latch]
+    loop = Set{Int}(g.index[g0.blocks[b]] for b in body)
+    push!(loop, lb)
+    defs = defined_in(ir, g, loop)
+    latch_args = Set(arguments(ir, latch))
+    escaping = Value[]
+    used_at = Dict{Value, Set{Int}}()
+    for b in 1:length(g.blocks)
+        b in loop && continue
+        for (op, i) in block_words(ir, g.blocks[b])
+            o = word(ir, op, i)
+            isvalue(o) || continue
+            v = value(o)
+            haskey(defs, v) && !(v in latch_args) || continue
+            haskey(used_at, v) || push!(escaping, v)
+            push!(get!(Set{Int}, used_at, v), b)
+        end
+    end
+    isempty(escaping) && return
+    # Stop at the loop boundary when computing reachability from exit targets.
+    reach = Dict{Int, Set{Int}}()
+    for t0 in unique(values(exit_targets))
+        t = g.index[g0.blocks[t0]]
+        seen = Set{Int}()
+        work = [t]
+        while !isempty(work)
+            b = pop!(work)
+            (b in seen || b in loop) && continue
+            push!(seen, b)
+            append!(work, g.succs[b])
+        end
+        reach[t0] = seen
+    end
+    into = [(src, e) for src in 1:length(g.blocks) for (e, s) in zip(g.edges[src], g.succs[src]) if s == lb]
+    newargs = [Any[arguments(ir, e)...] for (_, e) in into]
+    newarg = Dict{Value, Value}()
+    for v in escaping
+        newarg[v] = add_slot!(ir, entry(latch), type(ir, v))
+        for ((src, e), args) in zip(into, newargs)
+            t = get(exit_targets, e, 0)
+            feed = t != 0 && dominates(g, defs[v], src) && !isdisjoint(reach[t], used_at[v])
+            push!(args, feed ? v : Absent())
+        end
+    end
+    for ((_, e), args) in zip(into, newargs)
+        redirect!(ir, e, entry(latch), args)
+    end
+    for b in 1:length(g.blocks)
+        b in loop && continue
+        for (op, i) in block_words(ir, g.blocks[b])
+            o = word(ir, op, i)
+            isvalue(o) && haskey(newarg, value(o)) &&
+                write_word!(ir, Use(op, i), Operand(newarg[value(o)]))
+        end
+    end
+end
+
+"""
+    carriable(ext, ir, v::Value) -> Bool
+
+Return whether a transformation may forward `v` as an edge operand and redirect
+uses to the corresponding result or region argument. The default allows every value.
+Layers can specialize this hook on `ext = ir.ext`.
+"""
+carriable(@nospecialize(ext), ir::IR, v::Value) = true
+
+"""
+    rematerialize!(ext, b::Builder, v::Value) -> Union{Value, Nothing}
+
+Recompute `v` at `b` and return the new value, or return `nothing` if that
+is impossible. A pass can call this hook when a transfer would have to carry
+a value that [`carriable`](@ref) rejects. The default returns `nothing`.
+"""
+rematerialize!(@nospecialize(ext), b::Builder, v::Value) = nothing
+
+# The lift normally makes a value used after its defining loop a loop result.
+# If the layer forbids carrying it, recompute it before each outside use so
+# only its inputs need to cross the loop exit. Fail if the layer cannot do so.
+function localize_uncarriable!(ir::IR, cfg::Op)
+    vals = Value[]
+    for r in regions(ir, cfg), op in ops(ir, r), v in results(ir, op)
+        carriable(ir.ext, ir, v) || push!(vals, v)
+    end
+    isempty(vals) && return
+    g = BlockGraph(ir, cfg)
+    for v in vals
+        d = g.index[ir.op_parent[ir.val_def[v.id]]]
+        around = [body for body in values(g.loops) if d in body]
+        isempty(around) && continue
+        for (u, r) in enumerate(g.blocks)
+            any(body -> !(u in body), around) || continue
+            for (op, i) in block_words(ir, r)
+                o = word(ir, op, i)
+                isvalue(o) && value(o) == v || continue
+                b = Builder(ir, before(op); loc = ir.op_loc[op.id])
+                w = rematerialize!(ir.ext, b, v)
+                w === nothing && throw(LiftError(ir, :unsupported, "$v may not cross a " *
+                                       "transfer, and the layer cannot evaluate it again", op))
+                write_word!(ir, Use(op, i), Operand(w))
+            end
+        end
+    end
+end
+
+# Scan in dominator-tree preorder from `start`. Return the first branch whose
+# continuation has multiple entries, along with the edges into those entries.
+function find_continuation(ir::IR, g::BlockGraph, start::Int)
+    order = Int[]
+    stack = [1]
+    while !isempty(stack)
+        b = pop!(stack)
+        push!(order, b)
+        # Push children in reverse to visit them in block order.
+        for c in Iterators.reverse(g.children[b])
+            push!(stack, c)
+        end
+    end
+    k = findfirst(==(start), order)
+    k === nothing && (k = 1)
+    all_blocks = Base.OneTo(length(g.blocks))
+    for x in @view order[k:end]
+        t = terminator(ir, g.blocks[x])
+        (t !== nothing && ir.op_kind[t.id] == K_CONDBR && length(g.succs[x]) == 2) || continue
+        then_b, else_b = branch_arms(g, g.succs[x][1], g.succs[x][2],
+                                     g.eh === nothing ? all_blocks : arm_region(g, x))
+        loop = innermost_loop(g.loops, x)
+        entries, notcont = branch_continuation(g, x, then_b, else_b, loop)
+        length(entries) > 1 || continue
+        es = Edge[]
+        for b in sort!(collect(notcont)), (e, s) in zip(g.edges[b], g.succs[b])
+            s in entries && push!(es, e)
+        end
+        srcs = [g.index[ir.op_parent[e.op.id]] for e in es]
+        (all(in(then_b), srcs) || all(in(else_b), srcs)) &&
+            error("the continuation of block $(g.blocks[x]) would be absorbed by one of its arms")
+        return x, es
+    end
+    return nothing
+end
+
+# Add a preheader to one loop with multiple entry edges.
+function normalize_one_preheader!(ir::IR, g::BlockGraph)
+    for h in sort!(collect(keys(g.loops)))
+        body = g.loops[h]
+        es = Edge[]
+        for p in sort!(unique(g.preds[h]))
+            p in body && continue
+            append!(es, edges_between(g, p, h))
+        end
+        length(es) > 1 || continue
+        single_entry_mux!(ir, g.cfg, es)
+        return true
+    end
+    return false
+end
+
+"""
+    normalize_single_exit!(ir, cfg) -> Int
+
+Normalize `cfg` for the single-exit lift. Return the number of multiplexers
+created.
+"""
+function normalize_single_exit!(ir::IR, cfg::Op, H::Union{Nothing, Handlers} = nothing)
+    n = make_reducible!(ir, cfg)
+    localize_uncarriable!(ir, cfg)
+    if H !== nothing
+        split_removals!(ir, cfg, H)
+        n += normalize_trys!(ir, cfg, H)
+    end
+    cursor = first(regions(ir, cfg))
+    rounds = 0
+    budget = 8 * (length(regions(ir, cfg)) + 16)
+    while true
+        g = BlockGraph(ir, cfg, H)
+        (rounds += 1) > budget && error("normalize_single_exit! does not converge")
+        normalize_one_latch!(ir, g) && (n += 1; cursor = first(regions(ir, cfg)); continue)
+        found = find_continuation(ir, g, get(g.index, cursor, 1))
+        found === nothing && cursor != first(regions(ir, cfg)) &&
+            (found = find_continuation(ir, g, 1))
+        if found !== nothing
+            x, es = found
+            single_entry_mux!(ir, cfg, es)
+            n += 1
+            cursor = g.blocks[x]
+            continue
+        end
+        normalize_one_preheader!(ir, g) && (n += 1; cursor = first(regions(ir, cfg)); continue)
+        break
+    end
+    drop_absent_args!(ir, cfg)
+    return n
+end
+
+# Drop unused arguments that are always absent, together with their edge operands.
+function drop_absent_args!(ir::IR, cfg::Op)
+    g = BlockGraph(ir, cfg)
+    used = Set{Value}()
+    for r in g.blocks, (op, i) in block_words(ir, r)
+        o = word(ir, op, i)
+        isvalue(o) && push!(used, value(o))
+    end
+    dead = Slot[]
+    for (b, r) in enumerate(g.blocks)
+        args = arguments(ir, r)
+        isempty(args) && continue
+        into = Edge[e for p in unique(g.preds[b]) for e in edges_between(g, p, b)]
+        inputs = [edge_words(ir, e) for e in into]
+        b == 1 && push!(inputs, words(ir, cfg))
+        for k in eachindex(args)
+            args[k] in used || any(xs -> !isabsent(xs[k]), inputs) || push!(dead, Slot(entry(r), k))
+        end
+    end
+    remove_slots!(ir, dead)
+end

@@ -1,0 +1,14 @@
+name = "RegionIR"
+uuid = "630fd58b-dc8c-4c8c-bfa5-caba00dd89d3"
+version = "0.1.0"
+authors = ["Tim Besard <tim.besard@gmail.com>"]
+
+[workspace]
+projects = ["test", "bench"]
+
+[deps]
+Compiler = "807dbc54-b67e-4c79-8afb-eafe4df6f2e1"
+
+[compat]
+Compiler = "0.1"
+julia = "1.11"

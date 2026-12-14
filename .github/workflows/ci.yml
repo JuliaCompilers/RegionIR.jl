@@ -1,0 +1,75 @@
+name: CI
+on:
+  push:
+    branches: [main, master]
+    tags: ["*"]
+  pull_request:
+  schedule:
+    - cron: '0 0 * * 1'
+jobs:
+  test:
+    name: Julia ${{ matrix.version }} - ${{ matrix.os }} - ${{ matrix.arch }} - ${{ github.event_name }}
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        version:
+          - '1.11'
+          - '1.12'
+          - '1.13'
+          # Include prereleases until 1.14 ships. A bare '1.14' skips them.
+          - '~1.14.0-0'
+          - 'nightly'
+        os:
+          - ubuntu-latest
+          - windows-latest
+        arch:
+          - x64
+        include:
+          - os: macOS-latest
+            arch: aarch64
+            version: '1.11'
+          - os: macOS-latest
+            arch: aarch64
+            version: '1.12'
+          - os: macOS-latest
+            arch: aarch64
+            version: '1.13'
+          - os: macOS-latest
+            arch: aarch64
+            version: '~1.14.0-0'
+          - os: macOS-latest
+            arch: aarch64
+            version: nightly
+    steps:
+      - uses: actions/checkout@v7
+      - uses: julia-actions/setup-julia@v2
+        with:
+          version: ${{ matrix.version }}
+          arch: ${{ matrix.arch }}
+      - uses: julia-actions/cache@v3
+      - uses: julia-actions/julia-buildpkg@v1
+      - name: Run tests
+        shell: julia --color=yes --project {0}
+        run: |
+          using Pkg
+          # Instrumenting the test functions would change the IR we inspect.
+          Pkg.test(; coverage="@" * joinpath(pwd(), "src"))
+  invalidations:
+    # Loading dependencies should invalidate no RegionIR specializations. Verify
+    # the detector in a fresh process with a known invalidation. Changing Julia
+    # or the pinned manifest changes the baseline.
+    name: Invalidation budget - Julia 1.13.4 - ubuntu-latest
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: julia-actions/setup-julia@v2
+        with:
+          version: '1.13.4'
+      - uses: julia-actions/cache@v3
+      - name: Instantiate the pinned environment
+        run: julia --project=bench/invalidations -e 'using Pkg; Pkg.instantiate()'
+      - name: Budget
+        run: julia --project=bench/invalidations bench/invalidations/invalidations.jl --max 0
+      - name: Control
+        run: julia --project=bench/invalidations bench/invalidations/invalidations.jl --min 1 CONTROL

@@ -1,0 +1,5 @@
+[deps]
+RegionIR = "630fd58b-dc8c-4c8c-bfa5-caba00dd89d3"
+
+[sources]
+RegionIR = {path = ".."}
