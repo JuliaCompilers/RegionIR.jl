@@ -53,8 +53,8 @@ jobs:
         shell: julia --color=yes --project {0}
         run: |
           using Pkg
-          # Instrumenting the test functions would change the IR we inspect.
-          Pkg.test(; coverage="@" * joinpath(pwd(), "src"))
+          # Even path-filtered coverage can change the IR under test.
+          Pkg.test()
   invalidations:
     # Loading dependencies should invalidate no RegionIR specializations. Verify
     # the detector in a fresh process with a known invalidation. Changing Julia
