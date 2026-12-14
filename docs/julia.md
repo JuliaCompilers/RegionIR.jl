@@ -156,12 +156,17 @@ reference. A pass that folds a global needs to answer two questions.
 
 ### Which object does the binding name?
 
-`known_constant(ir, x)` returns `Some(object)` if the binding resolves to the
-same constant throughout `julia_info(ir).valid_worlds`, following imports.
-If the IR records no worlds, the query uses the current world. It returns
-`nothing` when it cannot establish a constant. It can also resolve quoted
-literals, inferred constants and singleton types. `callee(ir, op)` uses the
-same logic for a call's function.
+`known_constant(ir, x)` follows imports. If the binding names the same
+constant throughout `julia_info(ir).valid_worlds`, the query returns that
+object wrapped in `Some`. Otherwise it returns `nothing`. If the IR records
+no worlds, the query uses the current world.
+
+The query also resolves quoted literals, inferred constants and singleton
+types. `callee(ir, op)` uses the same logic for a call's function.
+
+Check for `nothing` before unwrapping the result with `something`. Compare
+the objects with `===`. On Julia 1.11, two `Some` wrappers with different
+type parameters can compare unequal even when they hold the same object.
 
 For a `GlobalRef`, both `known_constant` and `operand_type` require imported
 Julia IR. For a `Value`, only `known_constant` needs inference facts.
@@ -174,8 +179,8 @@ const TABLE = [1, 2, 3]
 var = 1
 uses_globals(x) = SCALE * x + TABLE[1] + var
 ir = R.structurize(only(Base.code_ircode(uses_globals, (Int,)))[1])
-@assert R.known_constant(ir, GlobalRef(@__MODULE__, :SCALE)) == Some(3)
-@assert R.known_constant(ir, GlobalRef(@__MODULE__, :TABLE)) == Some(TABLE)
+@assert something(R.known_constant(ir, GlobalRef(@__MODULE__, :SCALE))) === 3
+@assert something(R.known_constant(ir, GlobalRef(@__MODULE__, :TABLE))) === TABLE
 @assert R.known_constant(ir, GlobalRef(@__MODULE__, :var)) === nothing   # read when it runs
 ```
 

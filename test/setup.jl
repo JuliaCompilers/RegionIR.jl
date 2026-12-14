@@ -8,6 +8,11 @@ include("support.jl")
 
 all_ops(ir) = (out = RegionIR.Op[]; RegionIR.walk(op -> push!(out, op), ir); out)
 
+function callee_is(ir, op, f)
+    c = RegionIR.callee(ir, op)
+    return c !== nothing && something(c) === f
+end
+
 # Disable automatic verification while constructing deliberately invalid IR.
 unchecked(f) = Base.ScopedValues.with(f, RegionIR.DEBUG => false)
 

@@ -87,9 +87,14 @@ To forward results and erase the old operation in one edit, use
 `replace!(ir, op => values)`. Here `x * 1` can be replaced by `x`.
 
 ```julia
+function callee_is(ir, op, f)
+    c = R.callee(ir, op)
+    return c !== nothing && something(c) === f
+end
+
 muls = R.Op[]
 R.walk(ir) do op
-    R.callee(ir, op) == Some(Base.mul_int) && push!(muls, op)
+    callee_is(ir, op, Base.mul_int) && push!(muls, op)
 end
 xone = only(op for op in muls if R.operands(ir, op, :args)[2] == R.Literal(1))
 x = R.operands(ir, xone, :args)[1]
@@ -220,7 +225,7 @@ Even a newly inserted call can qualify without flags.
 
 ```julia
 inc = only(op for op in R.ops(ir, R.region(ir, fo, :body))
-           if R.callee(ir, op) == Some(Base.add_int) && R.flags(ir, op) == 0)
+           if callee_is(ir, op, Base.add_int) && R.flags(ir, op) == 0)
 @assert R.effects(ir, inc) == (removable = true, speculatable = true, repeatable = true,
                                memory = :none)
 ```

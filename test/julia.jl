@@ -168,12 +168,11 @@ const JL_TRUE = true
     @test z isa Literal && z.value === 0
     @test x isa Value && x == arguments(ir, ROOT)[2]
     @test something(callee(ir, call)) === Base.slt_int
-    @test known_constant(ir, z) == Some(0)
-    @test known_constant(ir, x) === nothing
     # Check the public operand forms and the types they evaluate to.
-    @test known_constant(ir, z) == Some(0)
-    @test known_constant(ir, GlobalRef(Base, :slt_int)) == Some(Base.slt_int)
-    @test known_constant(ir, Literal(QuoteNode(:s))) == Some(:s)
+    @test known_constant(ir, x) === nothing
+    @test something(known_constant(ir, z)) === 0
+    @test something(known_constant(ir, GlobalRef(Base, :slt_int))) === Base.slt_int
+    @test something(known_constant(ir, Literal(QuoteNode(:s)))) === :s
     @test known_constant(ir, Literal(:(f(x)))) === nothing
     @test known_constant(ir, Absent()) === nothing
     @test RegionIR.operand_type(ir, z) === Int
@@ -193,10 +192,10 @@ const JL_TRUE = true
     t = only(results(ir, only(ops_of(ir, K_JL_CALL))))
     @test RegionIR.type(ir, t) === Tuple{Int, Int}
     @test lattice(ir, t) === Core.Const((1, 2))
-    @test known_constant(ir, t) == Some((1, 2))
+    @test something(known_constant(ir, t)) === (1, 2)
     a = arguments(ir, ROOT)[2]
     @test RegionIR.type(ir, a) === Int && lattice(ir, a) === Core.Const(2)
-    @test known_constant(ir, a) == Some(2)
+    @test something(known_constant(ir, a)) === 2
     # A singleton type identifies its only instance, including `nothing`.
     nir = IR(Any[Any, Union{Int, Nothing}])
     local p
@@ -207,7 +206,7 @@ const JL_TRUE = true
         RegionIR.return!(b, p)
     end
     nir.ext = fresh_info(Any[Any, Union{Int, Nothing}])
-    @test lattice(nir, p) === Nothing && known_constant(nir, p) == Some(nothing)
+    @test lattice(nir, p) === Nothing && something(known_constant(nir, p)) === nothing
     # Resolve bindings over the IR's recorded worlds. Without a recorded
     # range the query uses the current world and can see later definitions.
     m = Module()
@@ -216,7 +215,7 @@ const JL_TRUE = true
     @test known_constant(nir, g) === nothing
     nir.ext.valid_worlds = nothing
     Core.eval(m, :(const later = 3))
-    @test known_constant(nir, g) == Some(3)
+    @test something(known_constant(nir, g)) === 3
     @test known_constant(nir, GlobalRef(m, :elsewhere)) === nothing
 
     # Equal types can have different representations. Resolving the second
@@ -236,13 +235,13 @@ const JL_TRUE = true
         h = GlobalRef(m, :again)
         RegionIR.intern_binding!(nir, h)
         nir.ext.valid_worlds = CC.WorldRange(Base.get_world_counter(), typemax(UInt))
-        @test known_constant(nir, h) == Some(1)
+        @test something(known_constant(nir, h)) === 1
         Core.eval(m, :(const again = 2))
         @test known_constant(nir, h) === nothing
         # Restrict the query to the world just after redefinition.
         w = Base.get_world_counter()
         nir.ext.valid_worlds = CC.WorldRange(w, w)
-        @test known_constant(nir, h) == Some(2)
+        @test something(known_constant(nir, h)) === 2
     end
     back = CC.IRCode(ir)
     @test back.stmts.type[1] === Core.Const((1, 2)) && back.argtypes[2] === Core.Const(2)
@@ -678,7 +677,7 @@ end
     t = execute(back)
     @test t[1] === Base.pi && t[2] == GlobalRef(Base, :pi) && t[3] == SSAValue(1)
     @test t[4] == Expr(:call, :f, SSAValue(1))
-    @test known_constant(r, q) == Some(GlobalRef(Base, :pi))
+    @test something(known_constant(r, q)) === GlobalRef(Base, :pi)
     @test something(known_constant(r, g)) === Base.pi
     # An edit can supply a literal reference without a quote. Export quotes
     # it to prevent Julia from reading the global or SSA value.
@@ -918,7 +917,9 @@ end
                   (ReturnNode(SSAValue(1)), Any)], succs = Int[]),
     ], Any[Tuple{}, Int])
     r = IR(current_worlds(ir))
-    @test callee(r, only(ops_of(r, K_JL_CALL))) === nothing
+    call = only(ops_of(r, K_JL_CALL))
+    @test callee(r, call) === nothing
+    @test !callee_is(r, call, jl_first_callee)
 end
 
 @testset "a phi on an enter's edge takes its token" begin
@@ -1072,7 +1073,7 @@ end
     code, _ = only(Base.code_ircode(jl_loc_outer, (Int,)))
     r = IR(code)
     leaf = only(op for op in all_ops(r) if kind(r, op) in (K_JL_INVOKE, K_JL_CALL) &&
-                something(callee(r, op), nothing) === jl_loc_leaf)
+                callee_is(r, op, jl_loc_leaf))
     stack = source_location(r, leaf)
     @test [name(f.method) for f in stack] == [:jl_loc_outer, :jl_loc_inner]
     @test [f.line for f in stack] == [JL_LOC_LINE + 2, JL_LOC_LINE + 1]
@@ -1193,7 +1194,7 @@ jl_reads_q() = JLB.Q
     @test !RegionIR.evaluated(ir, Literal(QuoteNode(Expr(:static_parameter, 1))))
     @test !RegionIR.evaluated(ir, Literal(1))
     # A deprecated binding can have a known value and still warn on access.
-    @test RegionIR.known_constant(ir, GlobalRef(JLB, :OLDNAME)) == Some(6)
+    @test something(RegionIR.known_constant(ir, GlobalRef(JLB, :OLDNAME))) === 6
     # A literal replacement must preserve both the object and a silent read.
     # Deprecation and quoting can each invalidate the substitution.
     q = only(code_structured(jl_reads_q, Tuple{})).first

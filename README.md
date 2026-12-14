@@ -97,7 +97,8 @@ callee stays separate.
 ```julia
 muls = R.Op[]
 R.walk(ir) do op
-    R.callee(ir, op) == Some(Base.mul_int) && push!(muls, op)
+    f = R.callee(ir, op)
+    f !== nothing && something(f) === Base.mul_int && push!(muls, op)
 end
 mul = only(muls)
 two, i = R.operands(ir, mul, :args)

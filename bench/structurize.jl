@@ -89,13 +89,13 @@ function count_ops(ir)
         end
         R.isterminator(k) && return
         ops += 1
-        if k == R.K_JL_CALL && R.callee(ir, op) == Some(getfield)
-            x = R.operands(ir, op)[2]
-            if x isa R.Value
-                d = R.def(ir, x)
-                d isa R.ResultOf && R.ownsregions(R.kind(ir, d.op)) && (extracts += 1)
-            end
-        end
+        k == R.K_JL_CALL || return
+        f = R.callee(ir, op)
+        f !== nothing && something(f) === getfield || return
+        x = R.operands(ir, op)[2]
+        x isa R.Value || return
+        d = R.def(ir, x)
+        d isa R.ResultOf && R.ownsregions(R.kind(ir, d.op)) && (extracts += 1)
     end
     return (; ops, extracts, exit_values, loop_inputs, absent, discrim, loops, whiles, fors)
 end

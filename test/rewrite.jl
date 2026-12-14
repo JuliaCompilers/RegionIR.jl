@@ -4,7 +4,7 @@ using RegionIR: rewrite!, RewriteRule, @rewrite, @rewriter, K_JL_CALL, Op, kind,
                 verify
 
 rw_calls(ir, f) = count(op -> kind(ir, op) == K_JL_CALL &&
-                              something(RegionIR.callee(ir, op), nothing) === f,
+                              callee_is(ir, op, f),
                         (out = Op[]; walk(op -> push!(out, op), ir); out))
 
 # Implement `x ⊻ x → 0` through the driver's edit interface.
@@ -63,7 +63,7 @@ const RW_ORDER = RegionIR.register_kind!(:rwtest, :order;
                                          profile = :exits))
     one = (d, v) -> (o = RegionIR.def(d.ir, v);
                      o isa RegionIR.ResultOf &&
-                     something(RegionIR.callee(d.ir, o.op), nothing) === Base.add_int ? Some(1) : nothing)
+                     callee_is(d.ir, o.op, Base.add_int) ? Some(1) : nothing)
     @test rewrite!(ir, RW_RULES[1:1]; constant = one, result_type = RW_TYPE) == 1
     @test rw_calls(ir, Base.mul_int) == 0
 
@@ -98,7 +98,7 @@ const RW_ORDER = RegionIR.register_kind!(:rwtest, :order;
     ir, _ = only(RegionIR.code_structured(rw_f, (Int, Int); profile = :exits))
     a = only(op for op in (out = Op[]; walk(op -> push!(out, op), ir); out)
              if kind(ir, op) == K_JL_CALL &&
-                something(RegionIR.callee(ir, op), nothing) === Base.mul_int &&
+                callee_is(ir, op, Base.mul_int) &&
                 RegionIR.operands(ir, op)[3] == RegionIR.Literal(1))
     RegionIR.insert!(ir, RegionIR.after(a), RW_ORDER, RegionIR.Token(a))
     @test rewrite!(ir, RW_RULES[1:1]; result_type = RW_TYPE) == 0

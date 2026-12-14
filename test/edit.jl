@@ -1159,7 +1159,7 @@ end
     # operand invalidates the call info.
     r = IR(current_worlds(code))
     call, res = parts(r)
-    @test lattice(r, res) === Core.Const(2) && known_constant(r, res) == Some(2)
+    @test lattice(r, res) === Core.Const(2) && something(known_constant(r, res)) === 2
     info = julia_info(r)
     info.info[call] = EditTestInfo()
     setoperand!(r, Use(call, 2), Literal(1))
@@ -1199,7 +1199,7 @@ end
         setoperand!(r, u, Literal(5))
     end
     settype!(r, v, Int)
-    @test lattice(r, v) === Core.Const(1) && known_constant(r, v) == Some(1)
+    @test lattice(r, v) === Core.Const(1) && something(known_constant(r, v)) === 1
     @test haskey(julia_info(r).arg_flags, v)
     @test RegionIR.redefined!(r, v) === v
     @test type(r, v) === Int && lattice(r, v) === Int && known_constant(r, v) === nothing

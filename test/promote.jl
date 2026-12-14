@@ -487,7 +487,7 @@ end
     unchecked() do
     ir = structurize(code; profile = :single_exit, promote = false)
     cmp = only(op for op in pr_ops(ir, K_JL_CALL)
-               if RegionIR.callee(ir, op) == Some(Core.:(===)) && operands(ir, op, :args)[2] == Literal(5))
+               if callee_is(ir, op, Core.:(===)) && operands(ir, op, :args)[2] == Literal(5))
     RegionIR.setoperand!(ir, RegionIR.Use(cmp, 3), GlobalRef(Main, :pr_undefined))
     @test promote_loops!(ir) == (; whiles = 0, fors = 0)
     # A deprecated alias for `===` can warn even though its value is
@@ -496,7 +496,7 @@ end
     function edited(f)
         ir = structurize(code; profile = :single_exit, promote = false)
         cmp = only(op for op in pr_ops(ir, K_JL_CALL)
-                   if RegionIR.callee(ir, op) == Some(Core.:(===)) &&
+                   if callee_is(ir, op, Core.:(===)) &&
                       operands(ir, op, :args)[2] == Literal(5))
         f(ir, cmp)
         return promote_loops!(ir).fors
@@ -1306,7 +1306,7 @@ end
     for (f, cmp, nfor) in ((loc_lt, Core.Intrinsics.slt_int, 1), (loc_nested, Core.:(===), 2))
         code, _ = only(Base.code_ircode(f, Tuple{Int}))
         lines(ir, op) = RegionIR.source_location(ir, op)
-        calls(ir, g) = [op for op in pr_ops(ir, K_JL_CALL) if RegionIR.callee(ir, op) == Some(g)]
+        calls(ir, g) = [op for op in pr_ops(ir, K_JL_CALL) if callee_is(ir, op, g)]
         plain = structurize(code; profile = :single_exit, promote = false)
         tests = Set(lines(plain, op) for op in calls(plain, cmp))
         incs = Set(lines(plain, op) for op in calls(plain, Core.Intrinsics.add_int))
@@ -1324,8 +1324,8 @@ end
         last_op = length(ir.op_kind)
         expand_loops!(ir)
         made = [op for op in pr_ops(ir, K_JL_CALL) if op.id > last_op]
-        compares = [op for op in made if RegionIR.callee(ir, op) != Some(Core.Intrinsics.add_int)]
-        increments = [op for op in made if RegionIR.callee(ir, op) == Some(Core.Intrinsics.add_int)]
+        compares = [op for op in made if !callee_is(ir, op, Core.Intrinsics.add_int)]
+        increments = [op for op in made if callee_is(ir, op, Core.Intrinsics.add_int)]
         @test length(increments) == nfor
         @test all(op -> lines(ir, op) in keys(anchors), compares)
         @test all(op -> lines(ir, op) in values(anchors), increments)

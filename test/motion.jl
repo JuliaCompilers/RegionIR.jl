@@ -304,7 +304,7 @@ mt_sizes(s::String, n::Int) = (t = 0; for i in 1:n; t += sizeof(s) * i + sizeof(
     for profile in (:exits, :single_exit)
         ir, _ = only(RegionIR.code_structured(mt_sizes, Tuple{String, Int}; profile))
         sizes = count(op -> RegionIR.kind(ir, op) == RegionIR.K_JL_CALL &&
-                            RegionIR.callee(ir, op) == Some(Core.sizeof),
+                            callee_is(ir, op, Core.sizeof),
                       (out = RegionIR.Op[]; RegionIR.walk(op -> push!(out, op), ir); out))
         @test cse!(ir) == max(sizes - 1, 0)
         @test licm!(ir) == 0
@@ -394,7 +394,7 @@ mt_wide(a::UInt, b::UInt) = (t = 0; for i in a:b; t = 3t + (i % Int); end; t)
     # shift even when the loop runs zero times. CSE can reuse it, and DCE can
     # remove an unused copy. Check the combined result against Julia.
     shl(ir) = filter(op -> RegionIR.kind(ir, op) == RegionIR.K_JL_CALL &&
-                           RegionIR.callee(ir, op) == Some(I.shl_int), mt_ops(ir))
+                           callee_is(ir, op, I.shl_int), mt_ops(ir))
     for profile in (:exits, :single_exit)
         ir, _ = only(RegionIR.code_structured(mt_scaled, (Int, Int); profile))
         rules = RewriteRule[@rewrite Base.mul_int(~x, $(8)) => Core.Intrinsics.shl_int(~x, $(UInt8(3)))]
@@ -495,16 +495,16 @@ unchecked() do
     for name in (:scale, :table)
         @test mt_data(ir, GlobalRef(MTB, name))
     end
-    @test known_constant(ir, GlobalRef(MTB, :table)) == Some(MTB.table)
+    @test something(known_constant(ir, GlobalRef(MTB, :table))) === MTB.table
     @test mt_data(ir, GlobalRef(Base, :add_int)) && mt_data(ir, GlobalRef(Core, :(===)))
     # A typed global may change and an undefined name can throw. The deprecated
     # constant has a known value, but reads warn or throw under `--depwarn=error`.
     @test !mt_data(ir, GlobalRef(MTB, :counter))
     @test !mt_data(ir, GlobalRef(MTB, :undefined_name))
-    @test !mt_data(ir, GlobalRef(MTB, :dep)) && known_constant(ir, GlobalRef(MTB, :dep)) == Some(5)
+    @test !mt_data(ir, GlobalRef(MTB, :dep)) && something(known_constant(ir, GlobalRef(MTB, :dep))) === 5
     # Distinguish a constant value of `nothing` from an unassigned `Nothing` binding.
     @test mt_data(ir, GlobalRef(MTB, :nothing_const)) &&
-          known_constant(ir, GlobalRef(MTB, :nothing_const)) == Some(nothing)
+          something(known_constant(ir, GlobalRef(MTB, :nothing_const))) === nothing
     @test !mt_data(ir, GlobalRef(MTB, :unassigned)) &&
           known_constant(ir, GlobalRef(MTB, :unassigned)) === nothing
     # Without the Julia layer, every binding counts as a read.
@@ -515,7 +515,7 @@ unchecked() do
         # Without a world range, `known_constant` can answer for the current
         # world but cannot guarantee the same value when the IR runs.
         ir = mt_julia_ir(nothing)
-        @test !mt_data(ir, GlobalRef(MTB, :scale)) && known_constant(ir, GlobalRef(MTB, :scale)) == Some(3)
+        @test !mt_data(ir, GlobalRef(MTB, :scale)) && something(known_constant(ir, GlobalRef(MTB, :scale))) === 3
 
         # Matching endpoints are insufficient. Check for redefinition and
         # deprecation inside the range, and for backdated constants.
@@ -528,7 +528,7 @@ unchecked() do
         w3 = Base.get_world_counter()
         g = GlobalRef(MTB, :redefined)
         @test mt_data(mt_julia_ir(mt_worlds(w1, w1)), g)
-        @test known_constant(mt_julia_ir(mt_worlds(w2, w2)), g) == Some(2)
+        @test something(known_constant(mt_julia_ir(mt_worlds(w2, w2)), g)) === 2
         @test !mt_data(mt_julia_ir(mt_worlds(w1, w3)), g)
         @test known_constant(mt_julia_ir(mt_worlds(w1, w3)), g) === nothing
         @test !mt_data(mt_julia_ir(mt_worlds(w0, w1)), g)       # the range starts before the first definition
@@ -536,7 +536,7 @@ unchecked() do
         g = GlobalRef(MTB, :flagged)
         @test mt_data(mt_julia_ir(mt_worlds(v1, v1)), g)
         @test !mt_data(mt_julia_ir(mt_worlds(v1, v2)), g)
-        @test known_constant(mt_julia_ir(mt_worlds(v1, v2)), g) == Some(1)
+        @test something(known_constant(mt_julia_ir(mt_worlds(v1, v2)), g)) === 1
         @test !mt_data(mt_julia_ir(mt_worlds(v2, v2)), g)
         # Julia 1.13 and later can lift a deprecation. The intermediate world
         # still rules out treating the whole range as data.
@@ -629,7 +629,7 @@ end
         # Find the product by callee. Inference may already have substituted
         # the constant's value for its binding.
         product = only(op for op in mt_ops(ir) if RegionIR.kind(ir, op) == RegionIR.K_JL_CALL &&
-                                                   RegionIR.callee(ir, op) == Some(Core.Intrinsics.mul_int))
+                                                   callee_is(ir, op, Core.Intrinsics.mul_int))
         @test mt_in_loop(ir, product)
         @test licm!(ir) >= 1
         @test !mt_in_loop(ir, product)

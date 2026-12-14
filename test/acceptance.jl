@@ -12,7 +12,7 @@ acc_ops(ir, k) = filter(op -> kind(ir, op) == k, acc_ops(ir))
 acc_printed(ir) = sprint(show, MIME"text/plain"(), ir)
 
 calls(ir, op, f::Symbol) = kind(ir, op) == K_JL_CALL &&
-    something(RegionIR.callee(ir, op), nothing) === getfield(Base, f)
+    callee_is(ir, op, getfield(Base, f))
 
 # Match a call by both callee and literal argument.
 function call_with(ir, f::Symbol, x)
@@ -59,7 +59,7 @@ function RegionIR.layer_problems(::TileLayer, ir::IR)
                                             for o in operands(ir, op)[1:3]]]
             all(T -> T == Tile{Int32, Tuple{}}, Ts) ||
                 push!(out, op => "a counted loop of $(Ts): not 0-d Int32 tiles")
-        elseif kind(ir, op) == K_JL_CALL && RegionIR.callee(ir, op) == Some(AccTiles.addi)
+        elseif kind(ir, op) == K_JL_CALL && callee_is(ir, op, AccTiles.addi)
             shapes = [tile_shape(RegionIR.type(ir, o)) for o in operands(ir, op)[2:end]]
             allequal(shapes) && shapes[1] !== nothing ||
                 push!(out, op => "tile shapes $shapes do not agree")
@@ -269,7 +269,7 @@ end
     @test isempty(verify(ir; profile = :single_exit, throw = false))
     # Julia queries still work after conversion.
     @test RegionIR.julia_info(ir) === info
-    @test all(op -> RegionIR.callee(ir, op) == Some(AccTiles.addi), adds)
+    @test all(op -> callee_is(ir, op, AccTiles.addi), adds)
     @test all(v -> RegionIR.lattice(ir, v) === T0, arguments(ir, body))
     # The consumer checks tile shapes.
     s = arguments(ir, body)[2]
