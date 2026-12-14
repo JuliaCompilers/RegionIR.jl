@@ -13,7 +13,7 @@ WasmCodegen, IRON and a C backend.
 Use Julia 1.11 or later. In the Julia REPL, press `]` to enter package mode.
 
 ```
-pkg> add https://github.com/maleadt/RegionIR.jl
+pkg> add https://github.com/JuliaCompilers/RegionIR.jl
 ```
 
 ## Inspect and rewrite a loop
