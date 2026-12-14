@@ -17,10 +17,15 @@ function lattice(ir::IR, v::Value)
     return l === nothing ? type(ir, v) : l
 end
 
+# Some(::Type{T}) reconstructs the value from T. Julia can reuse that
+# specialization for an equal but nonidentical type and trap on the second
+# call. Store the original object directly.
+wrap_constant(@nospecialize(x)) = Some{Any}(x)
+
 # `value` holds the constant shared by all worlds, or `nothing` if unknown.
 # `data` also requires that reading it is defined and silent in every world.
 struct BindingFacts
-    value::Union{Nothing, Some}
+    value::Union{Nothing, Some{Any}}
     data::Bool
 end
 const NOT_CONSTANT = BindingFacts(nothing, false)
@@ -66,7 +71,7 @@ const NOT_CONSTANT = BindingFacts(nothing, false)
                 return NOT_CONSTANT
             x = Base.partition_restriction(p)
             if found === nothing
-                found = Some(x)
+                found = wrap_constant(x)
             elseif something(found) !== x
                 return NOT_CONSTANT
             end
@@ -91,7 +96,7 @@ else
     function binding_facts(g::GlobalRef, worlds, now::UInt = Base.get_world_counter())
         rt = CC.abstract_eval_globalref_type(g)
         rt isa Core.Const || return NOT_CONSTANT
-        return BindingFacts(Some(rt.val), !Base.isdeprecated(g.mod, g.name))
+        return BindingFacts(wrap_constant(rt.val), !Base.isdeprecated(g.mod, g.name))
     end
 end
 
@@ -105,18 +110,18 @@ else
 end
 
 function const_of(@nospecialize(l))
-    l isa Core.Const && return Some(l.val)
+    l isa Core.Const && return wrap_constant(l.val)
     T = CC.widenconst(l)
-    T === Nothing && return Some(nothing)       # `singleton_type` uses `nothing` for failure.
+    T === Nothing && return wrap_constant(nothing)  # `singleton_type` uses `nothing` for failure.
     v = CC.singleton_type(T)
-    return v === nothing ? nothing : Some(v)
+    return v === nothing ? nothing : wrap_constant(v)
 end
 
 """
     known_constant(ir, x) -> Union{Some, Nothing}
 
-Return `Some(value)` if the operand `x` has a known constant value. Return
-`nothing` if it is unknown. The constant `nothing` gives `Some(nothing)`.
+Return a `Some` containing the constant value of `x`, or `nothing` if unknown.
+Use `something` to unwrap the result. The constant `nothing` is wrapped too.
 
 - A `Literal` gives its object with one level of quoting removed. An unquoted
   `Expr` has no known value. A resolved binding partition must be constant.
@@ -130,11 +135,11 @@ the value of a binding alone does not establish that the read is silent.
 """
 function known_constant(ir::IR, l::Literal)
     x = l.value
-    x isa QuoteNode && return Some(x.value)
+    x isa QuoteNode && return wrap_constant(x.value)
     x isa Expr && return nothing
     p = partition_element(x)
-    p === nothing || return p isa Core.Const ? Some(p.val) : nothing
-    return Some(x)
+    p === nothing || return p isa Core.Const ? wrap_constant(p.val) : nothing
+    return wrap_constant(x)
 end
 function known_constant(ir::IR, g::GlobalRef)
     id = get(ir.binding_ids, g, Int32(0))

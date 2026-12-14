@@ -218,6 +218,18 @@ const JL_TRUE = true
     Core.eval(m, :(const later = 3))
     @test known_constant(nir, g) == Some(3)
     @test known_constant(nir, GlobalRef(m, :elsewhere)) === nothing
+
+    # Equal types can have different representations. Resolving the second
+    # after the first used to reach an unreachable instruction in Some(x).
+    A = Core.eval(m, :(const A = Integer))
+    B = Core.eval(m, :(const B = Union{T, U} where {T<:Integer, U<:Integer}))
+    @test A == B && A !== B
+    for (name, T) in ((:A, A), (:B, B))
+        @test something(known_constant(nir, GlobalRef(m, name))) === T
+        @test something(known_constant(nir, Literal(T))) === T
+        @test something(known_constant(nir, Literal(QuoteNode(T)))) === T
+        @test something(RegionIR.const_of(Core.Const(T))) === T
+    end
     @static if VERSION >= v"1.12-"
         # An open-ended range includes the redefinition, so the value can vary.
         Core.eval(m, :(const again = 1))
