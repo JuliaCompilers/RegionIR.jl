@@ -7,6 +7,7 @@ include("setup.jl")
 Base.ScopedValues.with(RegionIR.DEBUG => true) do
 @testset "RegionIR" verbose=true begin
     include("core.jl")
+    include("structure.jl")
     include("kinds.jl")
     include("julia.jl")
     include("edit.jl")

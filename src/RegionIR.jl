@@ -27,6 +27,7 @@ public IR, Op, Value, Region, Use, Edge, Target, Kind, Literal, Absent, Token, O
        setoperand!, replace_uses!, replace!, erase!, move!, move_body!,
        redirect!, add_input!, settype!, redefined!, setattributes!, batch!, DEBUG,
        setlayer!, layer_problems, effects, evaluated, removable, speculatable, interferes,
+       isequivalent, structural_hash,
        dce!, cse!, licm!, rewrite!, RewriteRule, @rewrite, @rewriter,
        JuliaInfo, julia_info, ImportError, structurize, code_structured, lattice,
        known_constant, operand_type, callee, source_location, SourceLocation, statement,
@@ -41,6 +42,7 @@ include("core/kinds.jl")
 include("core/ir.jl")
 include("core/read.jl")
 include("core/control.jl")
+include("core/structure.jl")
 include("core/builder.jl")
 include("core/cfg.jl")
 include("core/verify.jl")

@@ -70,6 +70,8 @@ Use `RegionIR.replace!` explicitly to avoid confusion with `Base.replace!`.
 | `prev_op` | previous operation in the region |
 | `walk` | visits nested operations in preorder |
 | `isalive` | whether a handle still refers to a live entity |
+| `isequivalent` | whether two operations or regions have the same structure |
+| `structural_hash` | hash of the structure of an operation or region |
 | `def` | definition of a value as a `ResultOf` or `ArgumentOf` |
 | `ResultOf` | defining operation and result index |
 | `ArgumentOf` | defining region and argument index |

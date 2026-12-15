@@ -74,6 +74,36 @@ Handles of the same kind sort deterministically within an IR. Their order
 says nothing about dominance or source order. To generate C variable names
 or Wasm local indices, assign numbers in emission order with a `ValueMap{Int}`.
 
+### Compare and hash structure
+
+Handle numbers depend on how an IR was built and edited. `isequivalent` and
+`structural_hash` look past them. Values, operations and regions defined
+inside the compared operation or region correspond by position.
+
+```julia
+second, _ = only(R.code_structured(sumto, (Int,); profile = :single_exit))
+@assert R.isequivalent(ir, second)
+@assert R.structural_hash(ir) == R.structural_hash(second)
+```
+
+`isequivalent(ir, a, b)` compares two operations or two regions of one IR.
+Both must use the same values from outside, so a true result means they
+compute the same thing.
+
+`isequivalent(ira, a, irb, b)` pairs the outside values instead. The first
+one used in `a` stands for the first one used in `b`, and so on. The pairing
+must be one to one and paired values must have the same type. The hash
+follows this rule and adds the types of outside values. A cache can key
+generated code on `structural_hash(ir)` and confirm a hit with
+`isequivalent`.
+
+Literals, attributes and types compare by `===`, so `Literal(1)` differs
+from `Literal(1.0)` and a mutable object such as an array matches only
+itself. The hash uses `objectid` for them and is as stable across sessions
+as that. A `GlobalRef` matches the same binding. Flags,
+source locations and inference facts describe an operation without being
+part of its structure, and neither function reads them.
+
 ## Walking
 
 `ops(ir, r)` visits one region in order, including its terminator. Collect
