@@ -307,7 +307,7 @@ summaries. Each reports how much it changed.
   their supplying operands. A single erasure can remove a whole dead cycle.
   Surviving [custom owners](dialects.md#kinds-that-own-regions) keep their slots.
 - **`cse!`** reuses an earlier visible computation when kind, operands,
-  attributes and result types agree by `===`. The operation must be
+  attributes, flags and result types agree by `===`. The operation must be
   removable, repeatable and free of memory effects.
 - **`licm!`** processes inner loops first. It hoists repeatable,
   speculatable operations whose inputs are available before the loop and

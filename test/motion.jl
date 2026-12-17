@@ -122,6 +122,13 @@ end
     end
     @test cse!(ir) == 1
     @test mt_count(ir, MT_ATTR) == 2 && mt_count(ir, MT_F) == 3
+    # The core does not interpret flags, so operations that differ in them stay apart.
+    ir = mt_ir() do ir, b, (x,)
+        ys = [value!(b, MT_F, x; type = Int, flags) for flags in (1, 2, 1)]
+        return!(b, value!(b, MT_F, ys...; type = Int))
+    end
+    @test cse!(ir) == 1
+    @test mt_count(ir, MT_F) == 3
 end
 
 @testset "licm" begin

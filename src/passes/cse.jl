@@ -12,7 +12,8 @@ Base.hash(a::Same, h::UInt) = hash(objectid(a.x), h)
     cse!(ir) -> Int
 
 Reuse the results of earlier, equivalent operations. Return the number of operations
-removed. The kind, operands, attributes and result types must all match by `===`.
+removed. The kind, operands, attributes, flags and result types must all match by
+`===`.
 
 An operation is visible to later operations in its region and their nested regions.
 For example, a result computed in one arm of an `if` is unavailable in the other arm
@@ -67,5 +68,6 @@ function cse_key(ir::IR, op::Op)
     isterminator(k) && return nothing
     s = effects(ir, op)
     s.removable && s.repeatable && s.memory === :none || return nothing
-    return Same((k, Tuple(words(ir, op)), ir.op_attrs[op.id], Tuple(type(ir, v) for v in results(ir, op))))
+    return Same((k, Tuple(words(ir, op)), ir.op_attrs[op.id], ir.op_flags[op.id],
+                 Tuple(type(ir, v) for v in results(ir, op))))
 end
