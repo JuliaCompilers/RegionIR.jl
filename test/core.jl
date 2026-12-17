@@ -319,6 +319,17 @@ end
     @test RegionIR.def_region(ir, arguments(ir, only(edges(ir, cont)))[1]) == then_r
     @test_throws BoundsError arguments(ir, Edge(cont, 2))
     @test_throws BoundsError arguments(ir, Edge(terminator(ir, body), 1))
+    # A yield has one edge per successor of its region.
+    ir2 = IR([Bool])
+    b2 = Builder(ir2)
+    iff = if!(b2, only(arguments(ir2, ROOT))) do t, e, _
+        yield!(t)
+        yield!(e)
+    end
+    return!(b2, Literal(nothing))
+    y = terminator(ir2, first(regions(ir2, iff)))
+    @test isempty(arguments(ir2, Edge(y, 1)))
+    @test_throws BoundsError arguments(ir2, Edge(y, 2))
 
     # Both the initializer and the back edge supply the loop body's arguments.
     inc = incoming(ir, entry(body))

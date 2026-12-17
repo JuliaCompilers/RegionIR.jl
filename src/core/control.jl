@@ -95,7 +95,7 @@ end
 Return the arguments of edge `e` in the same form as [`operands`](@ref). All edges of an
 owner-directed terminator such as `yield` carry the same arguments.
 
-An `Edge` expires when its terminator changes. If an explicit terminator no longer has the
+An `Edge` expires when its terminator changes. If the terminator no longer has the
 requested edge, this throws a `BoundsError`.
 """
 function arguments(ir::IR, e::Edge)
@@ -104,6 +104,8 @@ function arguments(ir::IR, e::Edge)
         1 <= e.k <= ir.op_nedges[e.op.id] || throw(BoundsError(edges(ir, e.op), e.k))
     else
         isterminator(ir.op_kind[e.op.id]) || throw(ArgumentError("$(e.op) is not a terminator"))
+        1 <= e.k <= length(yield_successors(ir, e.op))::Int ||
+            throw(BoundsError(edges(ir, e.op), e.k))
     end
     s = edge_slots(ir, e)
     return OperandView(ir, ir.op_opnd[e.op.id] + Int32(first(s) - 1), Int32(length(s)))
