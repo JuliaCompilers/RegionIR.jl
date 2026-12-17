@@ -10,6 +10,7 @@ Base.ScopedValues.with(RegionIR.DEBUG => true) do
     include("kinds.jl")
     include("julia.jl")
     include("edit.jl")
+    include("clone.jl")
     include("structurize.jl")
     include("scf.jl")
     include("single.jl")

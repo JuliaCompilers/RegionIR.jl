@@ -145,6 +145,36 @@ end
 R.verify(ir)
 ```
 
+`clone!` refuses to copy between IRs with a layer unless the layer accepts it.
+Define `check_clone(dst_layer, src_layer, dst, src, ops, map)` to throw an
+`ArgumentError` for copies that would break the layer's rules. It runs before
+anything is written. The copies keep the kinds, types, attributes and flags of
+the originals, so the types that `DemoTypes` checks stay valid as long as each
+value in `map` has the type of the value it replaces. A kind's own `check`, such
+as a clamp's range, still applies when you verify the result.
+
+```julia
+function R.check_clone(::DemoTypes, ::DemoTypes, dst, src, ops, map)
+    for (v, x) in map
+        T = x isa R.Value ? R.type(dst, x) : x isa R.Literal ? typeof(x.value) : Any
+        T === R.type(src, v) ||
+            throw(ArgumentError("cannot substitute a $T for a $(R.type(src, v))"))
+    end
+end
+
+copy_into(dst) = R.clone!(R.Builder(dst), ir, R.ROOT;
+    map = Dict{R.Value, Any}(zip(R.arguments(ir, R.ROOT), R.arguments(dst, R.ROOT))))
+
+copied = R.setlayer!(R.IR((Nothing, Int)), DemoTypes())
+copy_into(copied)
+R.verify(copied)
+floats = R.setlayer!(R.IR((Nothing, Float64)), DemoTypes())
+@assert try copy_into(floats); false catch err; err isa ArgumentError end
+```
+
+The Julia layer stays in place when `setlayer!` installs rules on imported
+code, and it refuses copies between IRs if either was converted.
+
 ## Kinds that own regions
 
 A terminator alone cannot tell an analysis whether a loop can skip its

@@ -123,8 +123,26 @@ pass or export relies on them.
 | `erase!(ir, op)` | Remove an unused operation and its contents. |
 | `move!(ir, op, pos)` | Relocate an operation. |
 | `move_body!(ir, r, pos)` | Move everything except the region's terminator. |
+| `clone!(b, src, op_or_region; map)` | Copy an operation, or a region's whole body, to the builder's position. |
 | `redirect!(ir, edge, target, args)` | Change an explicit edge's destination and inputs. |
 | `setattributes!` | Update attributes on an operation. |
+
+### Copy code
+
+`clone!` copies an operation with its regions, or every operation of a region
+to the end of an unterminated one, to unroll or version a loop or to splice in code from another
+IR. It returns a table from each copied operation to its copy, and records each
+copied value in `map`. Before the call, `map` can substitute an operand for a
+value defined outside the copy. Within one IR, other outside references stay as
+they are. Copying from another IR needs a substitution for every outside value
+and refuses an edge or token that leaves the copy.
+
+A substitution must keep what the copied code assumes. In Julia IR, its
+lattice element must be at least as precise as the value it replaces, since the
+copied facts and flags still describe the original. Between IRs, the Julia
+layer also requires the destination's worlds to lie within the source's. Other
+layers allow copies between their IRs by defining
+[`check_clone`](dialects.md#rules-for-a-layer).
 
 ### Change a signature
 

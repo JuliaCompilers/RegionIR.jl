@@ -25,8 +25,8 @@ public IR, Op, Value, Region, Use, Edge, Target, Kind, Literal, Absent, Token, O
        region_builders, return!, if!, loop!, yield!, break!, continue!, unreachable!, verify,
        uses, users, nuses, token_uses, VerifierError, Cell,
        setoperand!, replace_uses!, replace!, erase!, move!, move_body!,
-       redirect!, add_input!, settype!, redefined!, setattributes!, batch!, DEBUG,
-       setlayer!, layer_problems, effects, evaluated, removable, speculatable, interferes,
+       redirect!, add_input!, settype!, redefined!, setattributes!, batch!, DEBUG, clone!,
+       setlayer!, layer_problems, check_clone, effects, evaluated, removable, speculatable, interferes,
        dce!, cse!, licm!, rewrite!, RewriteRule, @rewrite, @rewriter,
        JuliaInfo, julia_info, ImportError, structurize, code_structured, lattice,
        known_constant, operand_type, callee, source_location, SourceLocation, statement,
@@ -46,6 +46,7 @@ include("core/cfg.jl")
 include("core/verify.jl")
 include("core/useindex.jl")
 include("core/edit.jl")
+include("core/clone.jl")
 include("core/print.jl")
 
 # Built-in dialects
