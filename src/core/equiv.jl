@@ -170,20 +170,25 @@ the same only as far as `hash` of these objects is.
 Use the hash to find candidates, and confirm a match with `isequivalent`.
 """
 structural_hash(ir::IR, op::Op, h::UInt = zero(UInt)) =
-    (checkop(ir, op); hash_shape(ir, shape(ir, op), hash(:op, h)))
-structural_hash(ir::IR, h::UInt = zero(UInt)) = hash_shape(ir, shape(ir, ROOT), hash(:ir, h))
+    (checkop(ir, op); hash_shape(ir, shape(ir, op), hash(:op, h), false))
+structural_hash(ir::IR, h::UInt = zero(UInt)) = hash_shape(ir, shape(ir, ROOT), hash(:ir, h), false)
+
+# Within one IR, `isequivalent` requires handles from outside to be identical. A key for
+# that case can hash them by ID, so that operations using different values hash apart.
+same_ir_hash(ir::IR, op::Op) = hash_shape(ir, shape(ir, op), hash(:op), true)
 
 # Number handles defined outside the subtree by first use, separately from the subtree's
-# own, which hash by position.
+# own, which hash by position, unless `by_id`.
 struct Hasher
     ir::IR
     inner::Numbering
     outer::Numbering
+    by_id::Bool
 end
 
-function hash_shape(ir::IR, s::Shape, h::UInt)
+function hash_shape(ir::IR, s::Shape, h::UInt, by_id::Bool)
     hs = Hasher(ir, Numbering(s), Numbering(Dict{Int32, Int32}(), Dict{Int32, Int32}(),
-                                            Dict{Int32, Int32}()))
+                                            Dict{Int32, Int32}()), by_id)
     h = hash(length(s.ops), hash(length(s.values), h))
     for (nargs, nops) in s.counts
         h = hash(nops, hash(nargs, h))
@@ -201,6 +206,7 @@ function hash_handle(hs::Hasher, inner::Dict{Int32, Int32}, outer::Dict{Int32, I
                      id::Int32, h::UInt)
     i = get(inner, id, Int32(0))
     i == 0 || return hash(i, h)
+    hs.by_id && return hash(id, hash(:outside, h))
     return hash(get!(outer, id, Int32(length(outer) + 1)), hash(:outside, h))
 end
 
