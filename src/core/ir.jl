@@ -99,7 +99,8 @@ end
 """
     IR(argtypes)
 
-Create an empty IR with one root argument for each type in `argtypes`. Use a
+Create an empty IR with one root argument for each type in the vector or tuple
+`argtypes`. Use a
 [`Builder`](@ref) to fill the root region and add its terminator. The IR starts without a
 layer. Install one with [`setlayer!`](@ref). The Julia layer stores its data in
 [`JuliaInfo`](@ref).
@@ -108,7 +109,7 @@ Only one task may use an IR at a time, even for queries. For example, [`uses`](@
 build the use index, and [`known_constant`](@ref) and [`callee`](@ref) cache binding
 facts. Serialize access if several tasks share an IR.
 """
-function IR(argtypes::AbstractVector = Any[]; ext = nothing)
+function IR(argtypes::Union{Tuple, AbstractVector} = Any[]; ext = nothing)
     ir = IR(Kind[], Region[], Int32[], Int32[], Int32[], Int32[], Int32[], Int32[],
             Int32[], Int32[], Int32[], Int32[], Int32[], Any[], UInt32[], Loc[],
             Target[], Int32[], Int32[],

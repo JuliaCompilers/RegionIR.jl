@@ -69,6 +69,35 @@ function julia_info(ir::IR)
 end
 
 """
+    IR(JuliaInfo, argtypes; world=Base.get_world_counter()) -> IR
+
+Create an empty IR with Julia semantics, as for a kernel assembled from Julia
+functions. `argtypes` is a vector or tuple of types or lattice elements such as
+`Core.Const`. Its first entry describes the function itself, which
+[`code_structured`](@ref) takes separately. The root arguments store the widened
+types and [`lattice`](@ref) returns the given elements.
+
+Binding queries resolve globals in `world`. Julia 1.11 records no world range, so queries use the
+current world there.
+"""
+function IR(::Type{JuliaInfo}, argtypes::Union{Tuple, AbstractVector};
+            world::UInt = Base.get_world_counter())
+    @static if VERSION >= v"1.12-"
+        valid_worlds = CC.WorldRange(world, world)
+        debuginfo = CC.DebugInfoStream(Int32[])
+    else
+        valid_worlds = nothing
+        debuginfo = Core.LineInfoNode[]
+    end
+    info = JuliaInfo(Any[argtypes...], Any[], Expr[], debuginfo, valid_worlds)
+    ir = IR(Any[CC.widenconst(T) for T in argtypes]; ext = info)
+    for (v, T) in zip(arguments(ir, ROOT), argtypes)
+        T === CC.widenconst(T) || (info.lattice[v] = T)
+    end
+    return ir
+end
+
+"""
     ImportError(message, stmt, loc)
 
 Report a failure to import Julia IR at statement `stmt` and source location `loc`.

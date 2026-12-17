@@ -35,6 +35,11 @@ Import preserves each value's widened type and inference lattice element
 (`source_location`) and metadata. `julia_info(ir)` gives access to `argtypes`
 (function first), `sptypes` and `valid_worlds`.
 
+To assemble a function from operations instead, such as a kernel that
+calls Julia functions, start from
+`R.IR(R.JuliaInfo, argtypes; world)`. The IR has Julia semantics in `world`,
+so binding queries, `effects` and export work as for imported code.
+
 Import discards unreachable blocks and the `IR_FLAG_UNUSED` hint, compacts
 pending nodes and places non-phi statements after the block's phis.
 For malformed or unsupported input, `ImportError` identifies the statement

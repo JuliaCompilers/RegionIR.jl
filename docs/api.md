@@ -203,7 +203,7 @@ Use `RegionIR.replace!` explicitly to avoid confusion with `Base.replace!`.
 | `code_structured` | pairs the IR of each matching method with its inferred return type |
 | `ImportError` | Julia IR that cannot be imported |
 | `LiftError` | control flow a lift cannot structure |
-| `JuliaInfo` | inference facts and metadata preserved on import |
+| `JuliaInfo` | inference facts and metadata preserved on import; `IR(JuliaInfo, argtypes)` creates an empty IR with Julia semantics |
 | `julia_info` | an IR's `JuliaInfo` |
 | `lattice` | a value's inference lattice element |
 | `known_constant` | returns `Some(x)` for a known constant, otherwise `nothing` |
