@@ -23,6 +23,7 @@ Base.ScopedValues.with(RegionIR.DEBUG => true) do
     include("dce.jl")
     include("rewrite.jl")
     include("motion.jl")
+    include("equiv.jl")
 end
 end
 
