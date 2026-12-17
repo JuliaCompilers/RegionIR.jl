@@ -21,6 +21,7 @@ Base.ScopedValues.with(RegionIR.DEBUG => true) do
     include("julialowering_exceptions.jl")
     include("ifelse.jl")
     include("acceptance.jl")
+    include("inline.jl")
     include("dce.jl")
     include("rewrite.jl")
     include("motion.jl")

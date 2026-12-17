@@ -142,7 +142,8 @@ lattice element must be at least as precise as the value it replaces, since the
 copied facts and flags still describe the original. Between IRs, the Julia
 layer also requires the destination's worlds to lie within the source's. Other
 layers allow copies between their IRs by defining
-[`check_clone`](dialects.md#rules-for-a-layer).
+[`check_clone`](dialects.md#rules-for-a-layer). To copy a whole Julia function
+and use its return value, see [`inline!`](julia.md#inline-a-julia-function).
 
 ### Change a signature
 

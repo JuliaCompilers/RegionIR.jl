@@ -219,6 +219,7 @@ Use `RegionIR.replace!` explicitly to avoid confusion with `Base.replace!`.
 | `expand_loops!` | turns `scf.for` and `scf.while` back into `core` control flow |
 | `exclusive_loops!` | makes every counted loop exclusive and signed |
 | `form_ifelse!` | turns the `:exits` lift's guards into `if`/`else` |
+| `inline!` | copies a Julia function's body and returns its value |
 
 ## Loop edits
 

@@ -32,7 +32,7 @@ public IR, Op, Value, Region, Use, Edge, Target, Kind, Literal, Absent, Token, O
        known_constant, operand_type, callee, source_location, SourceLocation, statement,
        hasstatement,
        LiftError, expand_loops!, exclusive_loops!, promote_loops!, add_carry!, add_payload!,
-       add_loop_state!, form_ifelse!
+       add_loop_state!, form_ifelse!, inline!
 
 # The core is independent of Julia's compiler.
 include("core/ids.jl")
@@ -75,6 +75,7 @@ include("julia/expand.jl")
 include("julia/promote.jl")
 include("julia/queries.jl")
 include("julia/interface.jl")
+include("julia/inline.jl")
 
 # Dialect-independent passes
 include("passes/dce.jl")
