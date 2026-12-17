@@ -46,7 +46,7 @@ end
 
 """
     RegionOwner(; entry_successors, region_successors, entry_operands, produced, reentry,
-                grow_entry)
+                applied, grow_entry)
 
 Describe the transfers an operation makes when entering or leaving its regions. Supply
 this interface when registering an owner. Passes and the verifier query
@@ -61,10 +61,13 @@ caller reads it without retaining it. Tuples and ranges usually allocate least.
 - `entry_operands(ir, op, target)` lists the indices (`Int`) of the operands forwarded to
   `target`, in slot order, skipping slots that the owner produces.
 - `region_successors(ir, op, r)` lists the targets of a `yield` in region `r`. Each
-  receives the same operands. An empty collection forbids a yield.
+  receives the same operands. An empty collection forbids a yield, unless `op` applies
+  `r`.
 - `produced(ir, op, target)` lists the slot indices (`Int`) that `op` supplies directly,
   such as a counted loop's induction variable.
 - `reentry(ir, op)` lists the regions a `continue` may re-enter.
+- `applied(ir, op)` lists the regions that `op` applies as functions, such as a body run
+  once per element or a reduction's combiner. See below.
 - `grow_entry(ir, op, target, operand)` returns the new operands of `op` in the form
   [`operands`](@ref) uses. The owner must forward `operand` to `target` after the existing
   inputs.
@@ -72,6 +75,25 @@ caller reads it without retaining it. Tuples and ranges usually allocate least.
 The optional queries default to empty collections. Without `grow_entry`,
 [`add_input!`](@ref) cannot grow the signature of a direct entry successor. The dialect
 must provide that edit. Removing a slot removes the operand that feeds it.
+
+**Applied regions**
+
+The `yield` of an applied region returns its operands to the owner, which uses them
+itself: the yield has no edges, and no transfer binds what it yields. How often and in
+what order the owner runs the region, and how it builds its results from the yielded
+values, is the dialect's business, as is the arity of the yield (check it in `check`).
+The verifier requires:
+
+- `entry_successors` lists the entry of each applied region, so that analyses see how
+  control reaches it. If `op` applies all its regions, none of them completes `op`, so it
+  also lists `completion(op)` and supplies all its results on that transfer: `produced`
+  lists the results that `op` computes, and `entry_operands` the operands it forwards to
+  the others.
+- Only `op` enters an applied region: no region yields to it, and it is not in `reentry`.
+  Its own `region_successors` is empty.
+- No `break`, `continue` or `return` inside the region leaves it. [`move!`](@ref),
+  [`move_body!`](@ref), [`redirect!`](@ref) and [`replace!`](@ref) refuse to create such
+  an edge. Builders do not check it.
 """
 struct RegionOwner
     entry_successors::Any
@@ -79,6 +101,7 @@ struct RegionOwner
     region_successors::Any
     produced::Any
     reentry::Any
+    applied::Any
     grow_entry::Any
 end
 RegionOwner(; entry_successors,
@@ -86,9 +109,10 @@ RegionOwner(; entry_successors,
             region_successors = (ir, op, r) -> (),
             produced = (ir, op, t) -> (),
             reentry = (ir, op) -> (),
+            applied = (ir, op) -> (),
             grow_entry = nothing) =
     RegionOwner(entry_successors, entry_operands, region_successors, produced, reentry,
-                grow_entry)
+                applied, grow_entry)
 
 @enum TerminatorClass::UInt8 begin
     NOT_TERMINATOR
@@ -241,7 +265,8 @@ beyond the control transfer. A plain transfer can therefore have a removable sum
 though [`removable`](@ref) always rejects standalone terminators.
 
 Forwarded operands serve only to supply slots. These include explicit edge arguments and
-an owner-directed terminator's operands from `forwarded` onward. A pass may drop a
+an owner-directed terminator's operands from `forwarded` onward, except in an applied
+region, where the owner uses the yielded operands itself. A pass may drop a
 forwarded operand if its slot is dead and evaluating the operand has no effects. Keep
 operands used by the operation itself separate from those it forwards.
 """

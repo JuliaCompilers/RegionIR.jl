@@ -88,11 +88,13 @@ nslots(ir::IR, t::Target) =
     isentry(t) ? length(ir.reg_args[t.id]) : iscompletion(t) ? Int(ir.op_nres[t.id]) : 0
 
 # Every explicit edge except a function exit must lie inside the operation that owns its
-# target. This lets signature edits and erasure find every incoming edge by walking that
-# owner. The verifier checks the more specific rules for each kind of edge.
+# target, and no explicit edge leaves an applied region. This lets signature edits and
+# erasure find every incoming edge by walking that owner. The verifier checks the more specific rules for each kind of edge.
 function check_row(ir::IR, k::Kind, r::Region, t::Target, n::Integer)
     check_target(ir, t)
     encloses_edge(ir, t, r) || edit_error("$k: $t does not enclose the edge to it")
+    left = applied_exit(ir, t, r)
+    left === nothing || edit_error("$k: the edge to $t would leave region $left, which its owner applies")
     want = nslots(ir, t)
     n == want || edit_error("$k: $t takes $want arguments, not $n")
 end
@@ -617,7 +619,8 @@ end
     move!(ir, op, pos)
 
 Move `op` to `pos`, preserving its ID and result IDs. A move cannot put an operation
-inside itself, after a terminator or outside the owners targeted by its nested edges.
+inside itself, after a terminator or outside the owners targeted by its nested edges, nor
+make such an edge leave an applied region (see [`RegionOwner`](@ref)).
 Terminators cannot move.
 """
 function move!(ir::IR, op::Op, pos::Position)
@@ -636,7 +639,7 @@ function move!(ir::IR, op::Op, pos::Position)
 end
 
 # Check that the new location keeps each nested edge inside the operation that owns its
-# target.
+# target, and inside every applied region around the edge.
 function check_edges_follow(ir::IR, op::Op, dest::Region)
     for own in regions(ir, op)
         walk(ir, own) do t
@@ -644,9 +647,13 @@ function check_edges_follow(ir::IR, op::Op, dest::Region)
             for e in edges(ir, t)
                 tg = target(ir, e)
                 o = owner(ir, tg)
-                o === nothing || o == op || any(x -> encloses(ir, x, ir.op_parent[o.id]), regions(ir, op)) ||
-                    encloses_edge(ir, tg, dest) ||
+                # Edges to operations that move along stay valid.
+                o !== nothing && (o == op || any(x -> encloses(ir, x, ir.op_parent[o.id]), regions(ir, op))) &&
+                    continue
+                o === nothing || encloses_edge(ir, tg, dest) ||
                     edit_error("moving $op takes $(ir.op_kind[t.id]) $t away from $tg")
+                applied_exit(ir, tg, dest) === nothing ||
+                    edit_error("moving $op makes $(ir.op_kind[t.id]) $t leave a region that its owner applies")
             end
         end
     end
@@ -659,8 +666,8 @@ Move every operation of `r` except its terminator to `pos`, preserving order, ID
 locations. For example, move the body of a known `if` arm just before the `if`.
 
 The destination must lie outside `r` and its descendants and cannot follow a terminator.
-Each nested explicit edge must remain inside the operation that owns its target. These
-checks run before anything moves.
+Each nested explicit edge must remain inside the operation that owns its target, without
+leaving an applied region. These checks run before anything moves.
 
 The caller must keep operands visible at the new location. In particular, the arguments of
 `r` stay behind.
