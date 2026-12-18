@@ -78,6 +78,44 @@ struct HoldsValue; v::Any; end
 mutable struct Chain; next::Any; end
 struct HoldsBits; v::Value; end
 
+# `ext.map` applies its body to each element of `x`, and `ext.fold` combines the elements
+# of `x` with its combiner. Each yields one element back to the owner, which computes its
+# results itself.
+const EXT_APPLY = RegionOwner(
+    entry_successors = (ir, op) -> (entry(only(regions(ir, op))), completion(op)),
+    produced = (ir, op, t) -> 1:length(signature(ir, t)),
+    applied = (ir, op) -> regions(ir, op))
+const EXT_MAP = register_kind!(:ext, :map; operands = [:x], results = 1, regions = [:body],
+                               owner = EXT_APPLY, summary = TestSupport.TEST_PURE)
+const EXT_FOLD = register_kind!(:ext, :fold; operands = [:x], results = 1,
+                                regions = [:combine], owner = EXT_APPLY,
+                                summary = TestSupport.TEST_PURE)
+
+# `ext.maybe_map` applies its body only if its attribute says so. Otherwise the body completes
+# it, and can break to it.
+const EXT_MAYBE_MAP = register_kind!(:ext, :maybe_map; operands = [:x], results = 1,
+    regions = 1, attributes = [:applied => Bool],
+    owner = RegionOwner(
+        entry_successors = (ir, op) -> (entry(only(regions(ir, op))), completion(op)),
+        produced = (ir, op, t) -> attributes(ir, op).applied || isentry(t) ?
+                                  (1:length(signature(ir, t))) : (),
+        entry_operands = (ir, op, t) -> attributes(ir, op).applied || isentry(t) ? () : (1,),
+        region_successors = (ir, op, r) -> attributes(ir, op).applied ? () : (completion(op),),
+        applied = (ir, op) -> attributes(ir, op).applied ? regions(ir, op) : ()))
+
+# Build `ext.map` over the first argument. `body(b, element)` fills the body.
+function applied_map(body, argtypes = [Vector{Float32}])
+    ir = IR(argtypes)
+    x = first(arguments(ir, ROOT))
+    b = Builder(ir)
+    m = add!(b, EXT_MAP, x; types = (Vector{Float32},), regions = 1,
+             region_args = ((Float32,),))
+    r = only(regions(ir, m))
+    body(Builder(ir, r), only(arguments(ir, r)))
+    return!(b, only(results(ir, m)))
+    return ir, m, r
+end
+
 @testset "core" begin
 
 @testset "handles and kinds" begin
@@ -319,6 +357,17 @@ end
     @test RegionIR.def_region(ir, arguments(ir, only(edges(ir, cont)))[1]) == then_r
     @test_throws BoundsError arguments(ir, Edge(cont, 2))
     @test_throws BoundsError arguments(ir, Edge(terminator(ir, body), 1))
+    # A yield has one edge per successor of its region.
+    ir2 = IR([Bool])
+    b2 = Builder(ir2)
+    iff = if!(b2, only(arguments(ir2, ROOT))) do t, e, _
+        yield!(t)
+        yield!(e)
+    end
+    return!(b2, Literal(nothing))
+    y = terminator(ir2, first(regions(ir2, iff)))
+    @test isempty(arguments(ir2, Edge(y, 1)))
+    @test_throws BoundsError arguments(ir2, Edge(y, 2))
 
     # Both the initializer and the back edge supply the loop body's arguments.
     inc = incoming(ir, entry(body))
@@ -1010,6 +1059,222 @@ end end
     @test length(incoming(ir, entry(before))) == 2
     @test transfer_inputs_agree(ir)
 end
+
+@testset "applied regions" begin
+    ir, m, body = applied_map() do bb, e
+        yield!(bb, value!(bb, K_TEST_ADD, e, e; type = Float32))
+    end
+    @test isempty(problems(ir))
+    y = terminator(ir, body)
+    # The yield returns its element to the map: no transfer binds the array result.
+    @test isempty(edges(ir, y))
+    ret = terminator(ir, ROOT)
+    @test transfers(ir) == [Transfer(m, entry(body), Union{Use, Nothing}[nothing]),
+                            Transfer(m, completion(m), Union{Use, Nothing}[nothing]),
+                            Transfer(Edge(ret, 1), function_exit, Union{Use, Nothing}[])]
+    @test incoming(ir, completion(m)) == [Transfer(m, completion(m), Union{Use, Nothing}[nothing])]
+    # The element is not an input that a transfer could leave undefined.
+    @test !RegionIR.transfer_input(ir, y, 1)
+    @test_throws BoundsError RegionIR.arguments(ir, Edge(y, 1))
+    @test_throws BoundsError target(ir, Edge(y, 1))
+
+    # Even when the combiner yields the result's type, the yield binds nothing.
+    ir = IR([Vector{Int}])
+    x, = arguments(ir, ROOT)
+    b = Builder(ir)
+    f = add!(b, EXT_FOLD, x; types = (Int,), regions = 1, region_args = ((Int, Int),))
+    comb = only(regions(ir, f))
+    cb = Builder(ir, comb)
+    yield!(cb, value!(cb, K_TEST_ADD, arguments(ir, comb)...; type = Int))
+    return!(b, only(results(ir, f)))
+    @test isempty(problems(ir))
+    @test only(incoming(ir, completion(f))).inputs == [nothing]
+    @test only(incoming(ir, entry(comb))).inputs == [nothing, nothing]
+
+    # Control flow nested in the body may exit within it.
+    ir, m, body = applied_map() do bb, e
+        blk = add!(bb, K_BLOCK; types = (Float32,), regions = 1)
+        break!(Builder(bb.ir, only(regions(bb.ir, blk))), blk, e)
+        lp = loop!(bb) do lb, _, lp
+            break!(lb, lp)
+        end
+        yield!(bb, only(results(bb.ir, blk)))
+    end
+    @test isempty(problems(ir))
+end
+
+@testset "verifier: exits from applied regions" begin unchecked() do
+    leaves(body) = "leaves region $body, which ext."
+    ir, m, body = applied_map() do bb, e
+        break!(bb, only(ops(bb.ir, ROOT)), e)       # to the map itself
+    end
+    @test has_problem(ir, "edge 1 " * leaves(body) * "map $m applies")
+
+    # A return from a nested arm, a break to an operation around the map and a continue to
+    # a loop around it all leave.
+    ir = IR([Bool, Vector{Float32}])
+    c, x = arguments(ir, ROOT)
+    b = Builder(ir)
+    blk = add!(b, K_BLOCK; regions = 1)
+    bb = Builder(ir, only(regions(ir, blk)))
+    m = add!(bb, EXT_MAP, x; types = (Vector{Float32},), regions = 1, region_args = ((Float32,),))
+    body = only(regions(ir, m))
+    mb = Builder(ir, body)
+    if!(mb, c) do t, e, _
+        return!(t, Literal(nothing))
+        break!(e, blk)
+    end
+    unreachable!(mb)
+    break!(bb, blk)
+    loop!(b) do lb, _, lp
+        inner = add!(lb, EXT_MAP, x; types = (Vector{Float32},), regions = 1,
+                     region_args = ((Float32,),))
+        continue!(Builder(ir, only(regions(ir, inner))), lp)
+        break!(lb, lp)
+    end
+    return!(b, Literal(nothing))
+    @test count(contains(leaves(body)), problems(ir)) == 2
+    @test count(contains("leaves region"), problems(ir)) == 3
+
+    # The innermost applied region decides. The block lies in the outer body, but the
+    # break to it leaves the inner one.
+    local inner
+    ir, m, body = applied_map() do bb, e
+        blk = add!(bb, K_BLOCK; regions = 1)
+        kb = Builder(bb.ir, only(regions(bb.ir, blk)))
+        inner = add!(kb, EXT_MAP, first(arguments(bb.ir, ROOT)); types = (Vector{Float32},),
+                     regions = 1, region_args = ((Float32,),))
+        break!(Builder(bb.ir, only(regions(bb.ir, inner))), blk)
+        break!(kb, blk)
+        yield!(bb, e)
+    end
+    @test problems(ir) == ["edge 1 " * leaves(only(regions(ir, inner))) * "map $inner applies, " *
+                           "for completion(#$(first(ops(ir, body)).id))"]
+
+    # The verifier also catches an owner that starts applying a region.
+    ir = IR([Bool, Vector{Float32}])
+    c, x = arguments(ir, ROOT)
+    b = Builder(ir)
+    m = add!(b, EXT_MAYBE_MAP, x; types = (Vector{Float32},), attributes = (; applied = false),
+             regions = 1, region_args = ((Float32,),))
+    body = only(regions(ir, m))
+    mb = Builder(ir, body)
+    if!(mb, c) do t, e, _
+        return!(t, Literal(nothing))
+        break!(e, m, x)
+    end
+    yield!(mb, x)
+    return!(b, only(results(ir, m)))
+    @test isempty(problems(ir))
+    RegionIR.setattributes!(ir, m; applied = true)
+    @test count(contains(leaves(body) * "maybe_map $m applies"), problems(ir)) == 2
+end end
+
+@testset "edits keep exits inside applied regions" begin
+    ir = IR([Vector{Float32}])
+    x, = arguments(ir, ROOT)
+    b = Builder(ir)
+    blk = add!(b, K_BLOCK; regions = 1)
+    kb = Builder(ir, only(regions(ir, blk)))
+    m = add!(kb, EXT_MAP, x; types = (Vector{Float32},), regions = 1, region_args = ((Float32,),))
+    body = only(regions(ir, m))
+    mb = Builder(ir, body)
+    inner = add!(mb, K_BLOCK; regions = 1)
+    brk = break!(Builder(ir, only(regions(ir, inner))), inner)
+    yield!(mb, only(arguments(ir, body)))
+    break!(kb, blk)
+    # A block holding a block that returns.
+    holder = add!(b, K_BLOCK; regions = 1)
+    hb = Builder(ir, only(regions(ir, holder)))
+    ret = add!(hb, K_BLOCK; regions = 1)
+    return!(Builder(ir, only(regions(ir, ret))), Literal(nothing))
+    unreachable!(hb)
+    return!(b, Literal(nothing))
+    @test isempty(problems(ir))
+    # Moving the return into the body would make it leave the body.
+    msg = "leave a region that its owner applies"
+    @test_throws msg RegionIR.move!(ir, ret, RegionIR.before(terminator(ir, body)))
+    @test_throws msg RegionIR.move_body!(ir, only(regions(ir, holder)), RegionIR.before(terminator(ir, body)))
+    # Nor can an edge be redirected out of the body.
+    e = only(edges(ir, brk))
+    @test_throws "would leave region $body" RegionIR.redirect!(ir, e, completion(blk), ())
+    @test_throws "would leave region $body" RegionIR.redirect!(ir, e, function_exit, ())
+    @test isempty(problems(ir))
+end
+
+@testset "verifier: applied region declarations" begin unchecked() do
+    check(owner) = begin
+        k = register_kind!(:ext, Symbol(:applied_, hash(owner)); operands = [:x],
+                           results = 1, regions = 2, owner)
+        ir = IR([Int])
+        x, = arguments(ir, ROOT)
+        b = Builder(ir)
+        op = add!(b, k, x; types = (Int,), regions = 2)
+        foreach(r -> yield!(Builder(ir, r), x), regions(ir, op))
+        return!(b, only(results(ir, op)))
+        problems(ir)
+    end
+    enter_all(ir, op) = (map(entry, regions(ir, op))..., completion(op))
+    all_produced(ir, op, t) = 1:length(signature(ir, t))
+    @test isempty(check(RegionOwner(entry_successors = enter_all, produced = all_produced,
+                                    applied = (ir, op) -> regions(ir, op))))
+    # Without its completion, nothing could complete an owner that applies all its regions.
+    @test any(contains("does not list its completion"),
+              check(RegionOwner(entry_successors = (ir, op) -> map(entry, regions(ir, op)),
+                                applied = (ir, op) -> regions(ir, op))))
+    # Nor can a region supply its results.
+    @test any(contains("which takes 1; as it applies all its regions, its `produced` and `entry_operands` must supply each of its results once"),
+              check(RegionOwner(entry_successors = enter_all,
+                                produced = (ir, op, t) -> isentry(t) ? all_produced(ir, op, t) : (),
+                                applied = (ir, op) -> regions(ir, op))))
+    @test isempty(check(RegionOwner(entry_successors = enter_all,
+                                    produced = (ir, op, t) -> isentry(t) ? all_produced(ir, op, t) : (),
+                                    entry_operands = (ir, op, t) -> isentry(t) ? () : (1,),
+                                    applied = (ir, op) -> regions(ir, op))))
+    # An owner with an ordinary region can complete through it.
+    @test isempty(check(RegionOwner(entry_successors = (ir, op) -> map(entry, regions(ir, op)),
+                                    region_successors = (ir, op, r) ->
+                                        r == regions(ir, op)[1] ? (completion(op),) : (),
+                                    applied = (ir, op) -> (regions(ir, op)[2],))))
+    # It must supply its results on completion like any owner, without the hint.
+    probs = check(RegionOwner(entry_successors = enter_all,
+                              region_successors = (ir, op, r) ->
+                                  r == regions(ir, op)[1] ? (completion(op),) : (),
+                              applied = (ir, op) -> (regions(ir, op)[2],)))
+    @test any(contains("forwards 0 values on entry to completion"), probs)
+    @test !any(contains("applies all its regions"), probs)
+    @test any(contains("does not list its entry"),
+              check(RegionOwner(entry_successors = (ir, op) -> (completion(op),),
+                                produced = all_produced,
+                                applied = (ir, op) -> regions(ir, op))))
+    @test any(contains("cannot also have region successors"),
+              check(RegionOwner(entry_successors = enter_all, produced = all_produced,
+                                region_successors = (ir, op, r) -> (completion(op),),
+                                applied = (ir, op) -> regions(ir, op))))
+    @test any(contains("cannot also be re-entered"),
+              check(RegionOwner(entry_successors = enter_all, produced = all_produced,
+                                reentry = (ir, op) -> regions(ir, op),
+                                applied = (ir, op) -> regions(ir, op))))
+    @test any(contains("yields to region ^3, which is applied"),
+              check(RegionOwner(entry_successors = enter_all, produced = all_produced,
+                                region_successors = (ir, op, r) ->
+                                    r == regions(ir, op)[1] ? (entry(regions(ir, op)[2]),) : (),
+                                applied = (ir, op) -> (regions(ir, op)[2],))))
+    @test any(contains("applies ^1, which is not one of its regions"),
+              check(RegionOwner(entry_successors = enter_all, produced = all_produced,
+                                applied = (ir, op) -> (ROOT,))))
+    # With no regions, an owner applies none of them, whatever it declares.
+    k = register_kind!(:ext, :applied_none; operands = [:x], results = 1, regions = -1,
+                       owner = RegionOwner(entry_successors = enter_all,
+                                           applied = (ir, op) -> (ROOT,)))
+    ir = IR([Int])
+    b = Builder(ir)
+    return!(b, only(results(ir, add!(b, k, only(arguments(ir, ROOT)); types = (Int,),
+                                     regions = 0))))
+    @test has_problem(ir, "forwards 0 values on entry to completion")
+    @test has_problem(ir, "applies ^1, which is not one of its regions")
+    @test !has_problem(ir, "applies all its regions")
+end end
 
 @testset "side tables" begin
     m = RegionIR.OpMap{Int}(-1)

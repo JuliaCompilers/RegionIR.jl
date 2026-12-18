@@ -18,6 +18,30 @@ entry_operands(ir::IR, op::Op, t::Target) = owner_interface(ir, op).entry_operan
 produced(ir::IR, op::Op, t::Target) = owner_interface(ir, op).produced(ir, op, t)
 reentry_regions(ir::IR, op::Op) =
     ownsregions(ir.op_kind[op.id]) ? owner_interface(ir, op).reentry(ir, op) : ()
+applied_regions(ir::IR, op::Op) =
+    ownsregions(ir.op_kind[op.id]) ? owner_interface(ir, op).applied(ir, op) : ()
+
+# Whether a callback's collection names region `r`. Avoid `in`, as for `has_slot`.
+function has_region(rs, r::Region)
+    for i in 1:length(rs)::Int
+        rs[i] == r && return true
+    end
+    return false
+end
+
+# The applied region that an edge from region `r` to target `t` would leave, or `nothing`.
+# Walk outward from `r` only as far as the owner of `t`.
+function applied_exit(ir::IR, t::Target, r::Region)
+    o = owner(ir, t)
+    while r != NO_REGION
+        own = owner(ir, r)
+        own === nothing && return nothing
+        has_region(applied_regions(ir, own), r) && return r
+        own == o && return nothing
+        r = ir.op_parent[own.id]
+    end
+    return nothing
+end
 
 """The edges of a terminator, `Edge(term, 1)` to `Edge(term, n)`."""
 struct EdgeList <: AbstractVector{Edge}
@@ -34,8 +58,8 @@ Base.IndexStyle(::Type{EdgeList}) = IndexLinear()
 """
     edges(ir, term) -> AbstractVector{Edge}
 
-Return one edge per successor occurrence of `term`, in order. An `unreachable` has no
-edges.
+Return one edge per successor occurrence of `term`, in order. An `unreachable` and the
+`yield` of an applied region (see [`RegionOwner`](@ref)) have no edges.
 """
 function edges(ir::IR, term::Op)
     ki = kindinfo(kind(ir, term))
@@ -56,6 +80,13 @@ function yield_successors(ir::IR, term::Op)
 end
 
 isexplicit(ir::IR, term::Op) = kindinfo(ir.op_kind[term.id]).terminator == EXPLICIT
+
+# The first operand that an owner-directed terminator forwards. On verified IR, one without
+# successors yields from an applied region, and its owner uses all its operands.
+function first_forwarded(ir::IR, term::Op, ki::KindInfo)
+    length(yield_successors(ir, term))::Int == 0 && return Int(ir.op_nown[term.id]) + 1
+    return ki.forwarded
+end
 
 edge_row(ir::IR, e::Edge) = ir.op_edges[e.op.id] + e.k
 
@@ -95,7 +126,7 @@ end
 Return the arguments of edge `e` in the same form as [`operands`](@ref). All edges of an
 owner-directed terminator such as `yield` carry the same arguments.
 
-An `Edge` expires when its terminator changes. If an explicit terminator no longer has the
+An `Edge` expires when its terminator changes. If the terminator no longer has the
 requested edge, this throws a `BoundsError`.
 """
 function arguments(ir::IR, e::Edge)
@@ -104,6 +135,8 @@ function arguments(ir::IR, e::Edge)
         1 <= e.k <= ir.op_nedges[e.op.id] || throw(BoundsError(edges(ir, e.op), e.k))
     else
         isterminator(ir.op_kind[e.op.id]) || throw(ArgumentError("$(e.op) is not a terminator"))
+        1 <= e.k <= length(yield_successors(ir, e.op))::Int ||
+            throw(BoundsError(edges(ir, e.op), e.k))
     end
     s = edge_slots(ir, e)
     return OperandView(ir, ir.op_opnd[e.op.id] + Int32(first(s) - 1), Int32(length(s)))
@@ -274,7 +307,7 @@ end
 function transfer_input(ir::IR, op::Op, i::Integer)
     i > ir.op_nown[op.id] && return true
     ki = kindinfo(ir.op_kind[op.id])
-    ki.terminator == OWNER_DIRECTED && i >= ki.forwarded && return true
+    ki.terminator == OWNER_DIRECTED && i >= first_forwarded(ir, op, ki) && return true
     ki.owner === nothing && return false
     succs = entry_successors(ir, op)
     for j in 1:length(succs)::Int

@@ -107,8 +107,9 @@ function visit_op!(L::Liveness, op::Op)
     ki = kindinfo(k)
     own = words(ir, op)
     if isterminator(k)
-        # A condition or return value is needed even if every forwarded slot dies.
-        n = ki.terminator == OWNER_DIRECTED ? ki.forwarded - 1 : length(own)
+        # A condition, return value or value yielded to an applied region's owner is
+        # needed even if every forwarded slot dies.
+        n = ki.terminator == OWNER_DIRECTED ? first_forwarded(ir, op, ki) - 1 : length(own)
         foreach(i -> mark_operand!(L, own[i]), 1:n)
     end
     if ki.owner !== nothing             # explicit terminators can also own regions

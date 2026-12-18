@@ -153,9 +153,12 @@ The owner decides where control goes and how to bind `values`.
 | `scf.for` | The next iteration's carries or, after the last iteration, the results |
 | `scf.while` (`after` region) | The next invocation of `before` |
 | `core.loop` | `yield` is invalid here |
+| A region another dialect's owner applies | The owner itself, which uses the values |
 
 `edges(ir, y)` returns one edge per possible target. For `scf.for`, the
-edges to the body and to the loop's completion share the same operands.
+edges to the body and to the loop's completion share the same operands. In
+an [applied region](dialects.md#a-body-applied-to-each-element) a `yield`
+has no edges.
 
 ### `core.break`
 

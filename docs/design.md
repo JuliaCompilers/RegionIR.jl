@@ -94,6 +94,12 @@ checks travel separately. A backend must preserve those checks and avoid
 evaluating a filler on the undefined path. See [writing a pass](passes.md)
 for the precise rules.
 
+An owner can also apply a region as a function, as MLIR's `linalg.generic`
+applies its body to each element. The `yield` of such a region hands its
+values to the owner, which uses them like operands. No transfer binds them,
+and the owner produces its own results (see
+[kinds that own regions](dialects.md#a-body-applied-to-each-element)).
+
 ## Choosing the control flow
 
 Import makes phis into block arguments and their inputs into edge arguments.
