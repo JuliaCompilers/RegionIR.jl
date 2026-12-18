@@ -198,10 +198,17 @@ flow. For example, returning an SSA value adds no side effect, but
 
 ### Imported facts and speculation
 
+The Julia layer determines the effects of `julia.call` and `julia.invoke`
+only in an IR with `JuliaInfo`, such as one imported from Julia. Without it,
+their effects are unknown whatever their flags say, so passes do not remove,
+merge or hoist them, or merge an owner that contains one.
+
 On imported Julia statements the layer uses inference flags to establish
 that an operation is effect-free, cannot throw and terminates. Julia 1.11
 does not record termination and omits that check. A result typed `Union{}`
-prevents removal. Consistent, effect-free calls are repeatable.
+prevents removal. Consistent, effect-free calls are repeatable. A call that
+is both removable and repeatable is also treated as independent of memory,
+apart from evaluating its operands.
 
 Flags alone cannot justify moving an operation onto a new path. For example,
 a dominating zero check may be the only reason a division cannot throw.
@@ -232,8 +239,16 @@ inc = only(op for op in R.ops(ir, R.region(ir, fo, :body))
 
 Reading a bits field of an immutable object can also be speculatable.
 So can a `julia.value` holding literal data or a stable binding. The latter
-is repeatable too. Removal still depends on flags. For other calls, supply
-only flags you can justify.
+is repeatable too. Removal still depends on flags.
+
+When you build a call yourself in an IR with `JuliaInfo`, pass only the
+inference flags you can justify, through `flags` on `add!` or `value!`.
+With `Core.Compiler.IR_FLAGS_REMOVABLE`, `dce!` can drop the call when it
+is unused. Adding `Core.Compiler.IR_FLAG_CONSISTENT` also lets `cse!` merge
+it, unless an operand is evaluated in place. No flags let `licm!` hoist a
+call: that needs one of the proofs above. If your dialect defines what the
+operation does, register a kind of your own with an
+[effect summary](dialects.md#registering-a-kind) instead.
 
 ### Operands evaluated in place
 
@@ -307,8 +322,12 @@ summaries. Each reports how much it changed.
   their supplying operands. A single erasure can remove a whole dead cycle.
   Surviving [custom owners](dialects.md#kinds-that-own-regions) keep their slots.
 - **`cse!`** reuses an earlier visible computation when kind, operands,
-  attributes and result types agree by `===`. The operation must be
-  removable, repeatable and free of memory effects.
+  attributes, flags and result types agree by `===`. The operation must be
+  removable, repeatable and free of memory effects. A region owner can
+  also be reused if everything in it qualifies, control stays inside it,
+  and its regions are `isequivalent` to the earlier owner's. This covers
+  `core.if`, `core.block` and `scf.for`, but not loops that may not
+  terminate or `core.try`.
 - **`licm!`** processes inner loops first. It hoists repeatable,
   speculatable operations whose inputs are available before the loop and
   whose reads cannot conflict with writes in the loop.
