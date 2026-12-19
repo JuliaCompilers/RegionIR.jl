@@ -5,7 +5,8 @@ using RegionIR: IR, Value, ROOT, Literal, Absent, kind, ops, regions, operands, 
                 globalref, token, attributes, terminator, edges, target, walk, verify,
                 lattice, known_constant, callee, source_location, julia_info, ImportError,
                 structurize, code_structured, K_CFG, K_BR, K_CONDBR, K_RETURN, K_JL_CALL,
-                K_JL_VALUE, K_JL_UPSILON, K_JL_PHIC, K_JL_ENTER, K_JL_PI, K_JL_INVOKE
+                K_JL_VALUE, K_JL_UPSILON, K_JL_PHIC, K_JL_ENTER, K_JL_PI, K_JL_INVOKE,
+                JuliaInfo, Builder, value!, return!, type, removable, defining_op
 using Core: SSAValue, GotoNode, GotoIfNot, ReturnNode, PhiNode, PiNode, Argument
 using Base.ScopedValues
 
@@ -935,6 +936,32 @@ end
     call = only(ops_of(r, K_JL_CALL))
     @test callee(r, call) === nothing
     @test !callee_is(r, call, jl_first_callee)
+end
+
+@testset "an IR assembled with Julia semantics" begin
+    # Julia 1.11 cannot redefine a constant.
+    @static if VERSION >= v"1.12-"
+        @eval const jl_assembled = jl_first_callee
+        w = Base.get_world_counter()
+        @eval const jl_assembled = jl_second_callee
+    else
+        w = Base.get_world_counter()
+    end
+    ir = IR(JuliaInfo, (Core.Const(+), Int, Int); world = w)
+    f, x, y = arguments(ir, ROOT)
+    @test type(ir, f) === typeof(+) && lattice(ir, f) === Core.Const(+)
+    @test lattice(ir, x) === Int
+    b = Builder(ir)
+    s = value!(b, K_JL_CALL, Literal(Base.add_int), x, y; type = Int)
+    return!(b, s)
+    verify(ir; profile = :single_exit)
+    @test !removable(ir, only(ops_of(ir, K_RETURN))) && removable(ir, defining_op(ir, s))
+    @static if VERSION >= v"1.12-"
+        @test julia_info(ir).valid_worlds == CC.WorldRange(w, w)
+        @test something(known_constant(ir, GlobalRef(@__MODULE__, :jl_assembled))) ===
+              jl_first_callee
+    end
+    @test execute(CC.IRCode(ir), 2, 3) == 5
 end
 
 @testset "a phi on an enter's edge takes its token" begin

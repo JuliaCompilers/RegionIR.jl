@@ -12,19 +12,22 @@ const UNUSED_FLAG = isdefined(CC, :IR_FLAG_UNUSED) ? UInt32(CC.IR_FLAG_UNUSED) :
 function operand_lattice(info::JuliaInfo, ir::IR, o::Operand)
     isvalue(o) && return lattice(ir, value(o))
     if isliteral(o)
-        x = literal(ir, o)
-        x isa QuoteNode && return Core.Const(x.value)
-        if x isa Expr
-            x.head === :static_parameter && return info.sptypes[x.args[1]::Int].typ
-            x.head === :boundscheck && return Bool
-        end
-        l = partition_element(x)
-        return l === nothing ? Core.Const(x) : l
+        return literal_lattice(info, literal(ir, o))
     elseif isbinding(o)
         c = known_constant(ir, o)
         return c === nothing ? Any : Core.Const(something(c))
     end
     return nothing
+end
+
+function literal_lattice(info::JuliaInfo, @nospecialize(x))
+    x isa QuoteNode && return Core.Const(x.value)
+    if x isa Expr
+        x.head === :static_parameter && return info.sptypes[x.args[1]::Int].typ
+        x.head === :boundscheck && return Bool
+    end
+    l = partition_element(x)
+    return l === nothing ? Core.Const(x) : l
 end
 
 # Keep the imported facts when `setlayer!` installs a consumer's verification rules.
@@ -128,3 +131,93 @@ end
 # (`julia_call_summary`) and independent of the binding's valid worlds.
 discriminator_test!(info::JuliaInfo, b::Builder, d::Value, k::Int) =
     value!(b, K_JL_CALL, Literal(Core.:(===)), d, Literal(k); type = Bool)
+
+# Copied code keeps the inference results of its source, so it must run under the
+# same semantics, in worlds where those results hold, and on operands at least as
+# precise as the values they replace. It also leaves the frame it was inferred in.
+# Within one IR, a consumer's rules installed by `setlayer!` define what a
+# substitution must preserve.
+function check_clone(dinfo::JuliaInfo, sinfo::JuliaInfo, dst::IR, src::IR, ops, map)
+    if dst !== src
+        julia_semantics(src)
+        julia_semantics(dst)
+        @static if VERSION >= v"1.12-"
+            sw, dw = sinfo.valid_worlds, dinfo.valid_worlds
+            sw !== nothing && dw !== nothing && sw.min_world <= dw.min_world &&
+                dw.max_world <= sw.max_world ||
+                throw(ArgumentError("the destination's worlds $dw are not within the " *
+                                    "source's worlds $sw; use the same `world` for " *
+                                    "`IR(JuliaInfo, argtypes; world)` and " *
+                                    "`code_structured(f, types; world)`"))
+        end
+        (advances_world(src, sinfo) || advances_world(dst, dinfo)) &&
+            throw(ArgumentError("cannot clone between IRs once either advances the world"))
+        for op in ops
+            check_frame(src, sinfo, op)
+        end
+    end
+    dinfo.rules === nothing || return
+    for (v, x) in map
+        # Julia rejects some constant bindings in value positions.
+        x isa GlobalRef &&
+            throw(ArgumentError("substitute $x for $v reads a binding; pass its value as a Literal"))
+        evaluated(dst, x) &&
+            throw(ArgumentError("substitute $(repr(x)) for $v is evaluated where it is used"))
+        l = x isa Value ? lattice(dst, x) : literal_lattice(dinfo, x.value)
+        CC.:⊑(CC.fallback_lattice, l, lattice(src, v)) ||
+            throw(ArgumentError("substitute $(repr(x)) for $v is less precise " *
+                                "($l, not $(lattice(src, v)))"))
+    end
+end
+
+check_clone(::Nothing, ::JuliaInfo, dst::IR, src::IR, ops, map) =
+    throw(ArgumentError("cannot clone Julia code into an IR without Julia semantics; " *
+                        "create it with `IR(JuliaInfo, argtypes)`"))
+
+const K_JL_STATIC_PARAMETER = Kind(:julia, :static_parameter)
+const K_JL_BOUNDSCHECK = Kind(:julia, :boundscheck)
+# Julia instantiates foreign call signatures in the environment of the function.
+const SIGNATURE_KINDS = (Kind(:julia, :foreigncall), Kind(:julia, :cfunction))
+
+# Static parameters, and a bounds check that follows the caller's setting, refer
+# to the frame of the function they were inferred in.
+function check_frame(src::IR, info::JuliaInfo, op::Op)
+    k = src.op_kind[op.id]
+    if k == K_JL_STATIC_PARAMETER || k in SIGNATURE_KINDS && !isempty(info.sptypes) ||
+       any(o -> isliteral(o) && frame_expr(literal(src, o)), all_words(src, op))
+        throw(ArgumentError("cannot move $op ($k) out of its function, whose static " *
+                            "parameters it uses"))
+    end
+    k == K_JL_BOUNDSCHECK && src.op_nopnd[op.id] == 0 &&
+        throw(ArgumentError("cannot move $op out of its function, whose caller's bounds " *
+                            "checking it follows"))
+end
+
+substituted(cl, op::Op) =
+    any(o -> isvalue(o) && !(payload(o) in cl.defs) && haskey(cl.map, value(o)),
+        all_words(cl.src, op))
+
+frame_expr(@nospecialize(x)) =
+    x isa Expr && (x.head === :static_parameter || x.head === :boundscheck && isempty(x.args) ||
+                   any(frame_expr, x.args))
+
+# Copy facts only onto new definitions. Call info stays valid because each
+# substitution is at least as precise as the operand it replaces. After
+# `setlayer!` nothing checks that, so drop it as `setoperand!` does.
+function copy_facts!(dinfo::JuliaInfo, sinfo::JuliaInfo, cl)
+    checked = dinfo.rules === nothing
+    for (s, d) in cl.ops
+        haskey(sinfo.info, s) && (checked || !substituted(cl, s)) &&
+            (dinfo.info[d] = sinfo.info[s])
+        haskey(sinfo.stmt_type, s) && (dinfo.stmt_type[d] = sinfo.stmt_type[s])
+        haskey(sinfo.goto, s) && (dinfo.goto[d] = sinfo.goto[s])
+    end
+    for id in cl.defs
+        v = Value(id)
+        d = cl.map[v]::Value
+        l = sinfo.lattice[v]
+        l === nothing || (dinfo.lattice[d] = l)
+        haskey(sinfo.arg_flags, v) && (dinfo.arg_flags[d] = sinfo.arg_flags[v])
+        cl.src === cl.dst && haskey(sinfo.arg_loc, v) && (dinfo.arg_loc[d] = sinfo.arg_loc[v])
+    end
+end

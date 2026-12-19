@@ -212,6 +212,9 @@ end
 end
 
 @testset "construction and reading" begin
+    t = IR((Nothing, Int))
+    @test [type(t, a) for a in arguments(t, ROOT)] == [Nothing, Int]
+    @test isempty(arguments(IR(()), ROOT))
     ir, lp = sum_loop()
     @test isempty(problems(ir))
     @test kind(ir, lp) === K_LOOP

@@ -35,6 +35,11 @@ Import preserves each value's widened type and inference lattice element
 (`source_location`) and metadata. `julia_info(ir)` gives access to `argtypes`
 (function first), `sptypes` and `valid_worlds`.
 
+To assemble a function from operations instead, such as a kernel that
+calls Julia functions, start from
+`R.IR(R.JuliaInfo, argtypes; world)`. The IR has Julia semantics in `world`,
+so binding queries, `effects` and export work as for imported code.
+
 Import discards unreachable blocks and the `IR_FLAG_UNUSED` hint, compacts
 pending nodes and places non-phi statements after the block's phis.
 For malformed or unsupported input, `ImportError` identifies the statement
@@ -209,6 +214,50 @@ future worlds.
 If the IR contains `julia.latestworld`, treat every `GlobalRef` as a read.
 Frozen partitions still stand on their own. A pass that introduces a new
 binding must establish its validity independently.
+
+## Inline a Julia function
+
+A backend that assembles a kernel can splice in the structured body of a
+Julia function. `R.inline!(b, callee, args)` copies the body at the builder's
+position and returns the value the function returns. `args` starts with the
+function itself.
+
+```julia
+relu(x) = x > 0 ? x : zero(x)
+
+world = Base.get_world_counter()
+callee, _ = only(R.code_structured(relu, (Float64,); profile = :single_exit, world))
+
+kernel = R.IR(R.JuliaInfo, (Tuple{}, Float64); world)
+b = R.Builder(kernel)
+x = R.arguments(kernel, R.ROOT)[2]
+y = R.inline!(b, callee, (R.Literal(relu), x))
+z = R.value!(b, k"julia.call", R.Literal(Base.mul_float), y, R.Literal(2.0);
+             type = Float64)
+R.return!(b, z)
+R.verify(kernel; profile = :single_exit)
+
+double_relu = Core.OpaqueClosure(Core.Compiler.IRCode(kernel))
+@assert double_relu(-1.0) == 0.0 && double_relu(3.0) == 6.0
+```
+
+`relu` returns from both arms of its `if`. In the kernel, the arms yield
+to one result of the `if` instead, so no `return` is left and the copy can
+sit inside a loop. This works through nested `if`s whose arms all return or
+never complete. An `unreachable` on a throwing path stays, and `:single_exit`
+allows it only outside loops. `inline!` refuses other returns, such as one
+that skips code that another arm continues to, as well as exception
+handling and code that depends on the callee's frame (static parameters,
+propagated bounds checks).
+
+The copies keep their inference facts, so the callee must have been inferred
+for arguments no more precise than `args`, in the kernel's world and under
+the same method tables. Choose the kernel's world first and infer each callee
+in it with `code_structured(...; world)`. `inline!` checks that the callee's
+world range contains the kernel's, but not that dispatch there selects the
+same method.
+To copy code without turning its returns into a value, use
+[`clone!`](passes.md#copy-code).
 
 ## Counted loops
 

@@ -128,6 +128,7 @@ Use `RegionIR.replace!` explicitly to avoid confusion with `Base.replace!`.
 | `erase!` | removes operations or slots and their supplying operands |
 | `move!` | moves an operation |
 | `move_body!` | moves a region's operations except its terminator |
+| `clone!` | copies an operation or a region's body, within an IR or into another |
 | `redirect!` | sends an edge to another target |
 | `add_input!` | adds a slot to a target and feeds it on every transfer |
 | `settype!` | sets a value's type |
@@ -175,6 +176,7 @@ Use `RegionIR.replace!` explicitly to avoid confusion with `Base.replace!`.
 | `RegionOwner` | describes implicit control flow and argument passing |
 | `setlayer!` | installs verification rules for a type system |
 | `layer_problems` | reports violations of layer-specific rules |
+| `check_clone` | decides whether a layer allows `clone!` to copy code |
 
 ## Building IR
 
@@ -205,7 +207,7 @@ Use `RegionIR.replace!` explicitly to avoid confusion with `Base.replace!`.
 | `code_structured` | pairs the IR of each matching method with its inferred return type |
 | `ImportError` | Julia IR that cannot be imported |
 | `LiftError` | control flow a lift cannot structure |
-| `JuliaInfo` | inference facts and metadata preserved on import |
+| `JuliaInfo` | inference facts and metadata preserved on import; `IR(JuliaInfo, argtypes)` creates an empty IR with Julia semantics |
 | `julia_info` | an IR's `JuliaInfo` |
 | `lattice` | a value's inference lattice element |
 | `known_constant` | returns `Some(x)` for a known constant, otherwise `nothing` |
@@ -219,6 +221,7 @@ Use `RegionIR.replace!` explicitly to avoid confusion with `Base.replace!`.
 | `expand_loops!` | turns `scf.for` and `scf.while` back into `core` control flow |
 | `exclusive_loops!` | makes every counted loop exclusive and signed |
 | `form_ifelse!` | turns the `:exits` lift's guards into `if`/`else` |
+| `inline!` | copies a Julia function's body and returns its value |
 
 ## Loop edits
 
