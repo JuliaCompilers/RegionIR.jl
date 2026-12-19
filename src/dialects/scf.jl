@@ -109,7 +109,7 @@ end
 const K_SCF_FOR = register_kind!(:scf, :for;
     operands = [:lower, :upper, :step, Symbol("init...")], results = -1, regions = [:body],
     attributes = [:inclusive => Bool], owner = SCF_FOR_OWNER, check = check_scf_for,
-    summary = STRUCTURAL_REMOVABLE)
+    summary = STRUCTURAL_PURE)
 
 # An `scf.while` begins in `before` with the initial arguments. Its `scf.condition`
 # forwards a payload either to `after` on true or to the results on false. The yield in
@@ -142,7 +142,7 @@ end
 
 const K_SCF_CONDITION = register_kind!(:scf, :condition;
     operands = [:cond, Symbol("payload...")], terminator = OWNER_DIRECTED, forwarded = 2,
-    check = check_scf_condition, summary = STRUCTURAL_REMOVABLE)
+    check = check_scf_condition, summary = STRUCTURAL_PURE)
 const K_SCF_WHILE = register_kind!(:scf, :while; operands = [Symbol("init...")],
     results = -1, regions = [:before, :after], owner = SCF_WHILE_OWNER, check = check_scf_while,
     summary = STRUCTURAL)

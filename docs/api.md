@@ -76,6 +76,8 @@ Use `RegionIR.replace!` explicitly to avoid confusion with `Base.replace!`.
 | `defining_op` | operation that produced an operand, or `nothing` |
 | `def_region` | region containing a value's definition |
 | `type` | a value's type |
+| `isequivalent` | whether two operations or IRs have the same structure |
+| `structural_hash` | hash of an operation's or IR's structure, consistent with `isequivalent` |
 
 ## Control
 

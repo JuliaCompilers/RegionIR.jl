@@ -168,6 +168,18 @@ Only `entry_successors` is required. The other queries default to empty
 collections. Return a tuple or range when convenient. Without `grow_entry`,
 `add_input!` cannot extend the owner's entry operands.
 
+An owner's summary covers only what the owner does itself; its regions
+account for their own operations. Mark an owner `repeatable` if its control
+decisions, the values it passes into its regions and its results depend
+only on its operands and on what its regions compute. `cse!` then merges two
+[equivalent](passes.md#built-in-passes) owners whose contents are all
+removable, repeatable and free of memory effects. Leave it unset for an
+owner that allocates a fresh result or reads hidden state, even if its body
+is pure. A pure owner summary does not vouch for its contents. A
+`julia.call` or `julia.invoke` in a region must qualify by itself under the
+[Julia effect rules](passes.md#imported-facts-and-speculation), so in an IR
+without `JuliaInfo` it always keeps the owner from being merged.
+
 End a region with `core.yield` for normal completion. Use `core.break`,
 `core.continue` or `core.return` for an early exit. The public API keeps
 terminators in the built-in dialects so a pass can identify every possible

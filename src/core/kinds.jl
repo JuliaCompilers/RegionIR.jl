@@ -262,7 +262,10 @@ function accounts for the entire evaluation, including the operands (see
 
 An owner summarizes only its direct effects. A terminator's summary covers work
 beyond the control transfer. A plain transfer can therefore have a removable summary even
-though [`removable`](@ref) always rejects standalone terminators.
+though [`removable`](@ref) always rejects standalone terminators. An owner is
+`repeatable` if its control decisions, the values it passes into its regions and its
+results depend only on its operands and on what its regions compute. [`cse!`](@ref) relies
+on this to merge equivalent owners.
 
 Forwarded operands serve only to supply slots. These include explicit edge arguments and
 an owner-directed terminator's operands from `forwarded` onward, except in an applied

@@ -23,7 +23,7 @@ public IR, Op, Value, Region, Use, Edge, Target, Kind, Literal, Absent, Token, O
        register_kind!, OperandRole, RegionOwner, @k_str, isterminator, ownsregions,
        Position, before, after, at_start, at_end, Builder, add!, build!, value!, result,
        region_builders, return!, if!, loop!, yield!, break!, continue!, unreachable!, verify,
-       uses, users, nuses, token_uses, VerifierError, Cell,
+       uses, users, nuses, token_uses, VerifierError, Cell, isequivalent, structural_hash,
        setoperand!, replace_uses!, replace!, erase!, move!, move_body!,
        redirect!, add_input!, settype!, redefined!, setattributes!, batch!, DEBUG,
        setlayer!, layer_problems, effects, evaluated, removable, speculatable, interferes,
@@ -47,6 +47,7 @@ include("core/verify.jl")
 include("core/useindex.jl")
 include("core/edit.jl")
 include("core/print.jl")
+include("core/equiv.jl")
 
 # Built-in dialects
 include("dialects/core.jl")
