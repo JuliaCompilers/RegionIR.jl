@@ -308,10 +308,52 @@ function verify_owner!(v::Verifier, op::Op)
             issue!(v, op, "forwards operands $bad to $t, which are not its own value operands")
             continue
         end
-        entry_inputs(ir, op, t) === nothing &&
-            issue!(v, op, "forwards $(length(idx)) values on entry to $t, " *
-                          "which takes $(length(signature(ir, t)) - length(produced(ir, op, t)))")
+        entry_inputs(ir, op, t) === nothing || continue
+        msg = "forwards $(length(idx)) values on entry to $t, " *
+              "which takes $(length(signature(ir, t)) - length(produced(ir, op, t)))"
+        if t == completion(op) && applies_all(ir, op)
+            msg *= "; as it applies all its regions, its `produced` and `entry_operands` " *
+                   "must supply each of its results once"
+        end
+        issue!(v, op, msg)
     end
+    verify_applied!(v, op)
+end
+
+# An applied region is entered by its owner alone and returns to it. If every region is
+# applied, only the owner can complete itself.
+function verify_applied!(v::Verifier, op::Op)
+    ir = v.ir
+    rs = applied_regions(ir, op)
+    length(rs)::Int == 0 && return
+    succs = entry_successors(ir, op)
+    for i in 1:length(rs)::Int
+        r = rs[i]
+        if !(r isa Region && valid_region(ir, r.id) && ir.reg_owner[r.id] == op)
+            issue!(v, op, "applies $r, which is not one of its regions")
+            continue
+        end
+        has_target(succs, entry(r)) ||
+            issue!(v, op, "applies region $r but does not list its entry among its entry successors")
+        length(region_successors(ir, op, r))::Int == 0 ||
+            issue!(v, op, "region $r is applied and cannot also have region successors")
+        has_region(reentry_regions(ir, op), r) &&
+            issue!(v, op, "region $r is applied and cannot also be re-entered")
+        for q in regions(ir, op)
+            has_target(region_successors(ir, op, q), entry(r)) &&
+                issue!(v, op, "region $q yields to region $r, which is applied")
+        end
+    end
+    applies_all(ir, op) && !has_target(succs, completion(op)) &&
+        issue!(v, op, "applies all its regions but does not list its completion among its entry successors")
+end
+
+# Whether `op` applies all its regions, so that only `op` itself can complete it.
+function applies_all(ir::IR, op::Op)
+    rs = applied_regions(ir, op)
+    own = regions(ir, op)
+    (length(rs)::Int == 0 || isempty(own)) && return false
+    return all(r -> has_region(rs, r), own)
 end
 
 # The slots an owner produces must be distinct slots of the target.
@@ -347,8 +389,21 @@ function verify_explicit!(v::Verifier, term::Op, ki::KindInfo)
             t == function_exit ||
                 (issue!(v, term, "edge $(e.k) must target the function exit, not $t"); continue)
         end
+        left = applied_exit(ir, t, r0)
+        if left !== nothing
+            o = owner(ir, left)
+            issue!(v, term, "edge $(e.k) leaves region $left, which $(ir.op_kind[o.id]) $o applies, for $t")
+            continue
+        end
         check_arity!(v, e, t)
     end
+end
+
+function has_target(ts, t::Target)
+    for i in 1:length(ts)::Int
+        ts[i] == t && return true
+    end
+    return false
 end
 
 function verify_owner_directed!(v::Verifier, term::Op)
@@ -360,8 +415,9 @@ function verify_owner_directed!(v::Verifier, term::Op)
         return
     end
     succs = region_successors(ir, o, r)
-    if isempty(succs)
-        issue!(v, term, "region $r of $(ir.op_kind[o.id]) $o cannot $(kindname(ir.op_kind[term.id]))")
+    if length(succs)::Int == 0
+        has_region(applied_regions(ir, o), r) ||
+            issue!(v, term, "region $r of $(ir.op_kind[o.id]) $o cannot $(kindname(ir.op_kind[term.id]))")
         return
     end
     for e in edges(ir, term)

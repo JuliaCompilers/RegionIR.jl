@@ -34,6 +34,17 @@ const DCE_YIELD_ACT = RegionIR.register_kind!(:ext, :dce_yield_act;
     operands = [:flag, Symbol("values...")], terminator = RegionIR.OWNER_DIRECTED,
     forwarded = 2)
 
+# `map %x` applies its body to each element of `x`. The body yields an element to the map
+# rather than to a slot. The second version may have effects.
+const DCE_APPLY = RegionIR.RegionOwner(
+    entry_successors = (ir, op) -> (RegionIR.entry(only(regions(ir, op))), RegionIR.completion(op)),
+    produced = (ir, op, t) -> 1:length(RegionIR.signature(ir, t)),
+    applied = (ir, op) -> regions(ir, op))
+const DCE_MAP = RegionIR.register_kind!(:ext, :dce_map; operands = [:x], results = 1,
+    regions = 1, owner = DCE_APPLY, summary = TestSupport.TEST_PURE)
+const DCE_MAP_ACT = RegionIR.register_kind!(:ext, :dce_map_act; operands = [:x], results = 1,
+    regions = 1, owner = DCE_APPLY)
+
 # Reading this undefined global must still throw after DCE.
 const DCE_UNDEFINED = GlobalRef(@__MODULE__, :dce_undefined_global)
 # A read of the deprecated constant can warn even though its value is known.
@@ -200,6 +211,35 @@ end
     verify(ir)
     @test dce!(ir) == (; ops = 0, slots = 0)
     @test isalive(ir, RegionIR.def(ir, y).op) && length(arguments(ir, regions(ir, pk)[1])) == 1
+end
+
+@testset "a region applied by its owner" begin
+    function mapped(k; used = true)
+        ir = IR([Vector{Int}])
+        x = only(arguments(ir, ROOT))
+        b = Builder(ir)
+        m = add!(b, k, x; types = (Vector{Int},), regions = 1, region_args = ((Int,),))
+        body = only(regions(ir, m))
+        e = only(arguments(ir, body))
+        bb = Builder(ir, body)
+        value!(bb, K_TEST_MUL, e, e; type = Int)                 # unused
+        yield!(bb, value!(bb, K_TEST_ADD, e, Literal(1); type = Int))
+        return!(b, used ? only(results(ir, m)) : x)
+        verify(ir)
+        return ir, m
+    end
+    # The map uses what its body yields, but nothing else in it.
+    ir, m = mapped(DCE_MAP)
+    @test dce!(ir) == (; ops = 1, slots = 0)
+    verify(ir)
+    @test dce_count(ir, K_TEST_ADD) == 1 && dce_count(ir, K_TEST_MUL) == 0
+    # An unused map goes with its body, unless it may have effects.
+    ir, m = mapped(DCE_MAP; used = false)
+    @test dce!(ir) == (; ops = 1, slots = 0)
+    @test !isalive(ir, m) && dce_count(ir, K_TEST_ADD) == 0
+    ir, m = mapped(DCE_MAP_ACT; used = false)
+    @test dce!(ir) == (; ops = 1, slots = 0)
+    @test isalive(ir, m) && dce_count(ir, K_TEST_ADD) == 1
 end
 
 @testset "branches between blocks" begin

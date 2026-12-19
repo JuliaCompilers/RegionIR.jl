@@ -272,7 +272,8 @@ on an undefined path. A custom IR that tests the slot itself for definedness
 needs its own rule.
 
 The Julia layer permits absence only in transfer inputs, such as edge
-arguments, yields and loop initializers. A call argument or return value
+arguments, yields and loop initializers. The owner of an applied region uses
+what its `yield` returns, so those operands must be defined. A call argument or return value
 cannot be absent. On the handler edge of `julia.enter` **all** inputs must
 remain absent. Use `julia.upsilon` and `julia.phic` to reach the handler.
 

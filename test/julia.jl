@@ -145,6 +145,14 @@ end
 jl_anywhile(x, n::Int) = (i = 0; while i * i < n; i += 1; end; i)
 struct JlOtherRules end
 jl_absentf(x::Int, c::Bool) = (y = c ? x * 3 : x - 1; y + 1)
+# Applies its body to each element and uses what it yields.
+const JL_MAP = RegionIR.register_kind!(:ext, :jl_map; operands = [:x], results = 1, regions = 1,
+    owner = RegionIR.RegionOwner(
+        entry_successors = (ir, op) -> (RegionIR.entry(only(regions(ir, op))),
+                                        RegionIR.completion(op)),
+        produced = (ir, op, t) -> 1:length(RegionIR.signature(ir, t)),
+        applied = (ir, op) -> regions(ir, op)),
+    summary = (; removable = true, speculatable = false, repeatable = false, memory = :none))
 jl_absentloop(n::Int) = (s = 0; for i in 1:n; s += i; end; s)
 jl_newsome(x::Int) = Some(x)
 const JL_TRUE = true
@@ -475,6 +483,13 @@ end
         ir = only(code_structured(f, argtypes; profile, promote)).first
         @test transfer_inputs_agree(ir)
     end
+    # The owner of an applied region uses what it yields, so that must be defined.
+    ir = lift()
+    x = arguments(ir, ROOT)[2]
+    m = RegionIR.add!(RegionIR.Builder(ir, RegionIR.before(terminator(ir, ROOT))), JL_MAP, x;
+                      types = (Int,), regions = 1, region_args = ((Int,),))
+    RegionIR.yield!(RegionIR.Builder(ir, only(regions(ir, m))), Absent())
+    @test messages(ir) == ["operand 1 (`values`) is absent" * rule]
 end
 
 @testset "roles of julia.new" begin

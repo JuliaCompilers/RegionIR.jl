@@ -161,6 +161,7 @@ callbacks directly.
 | `region_successors(ir, op, r)` | Possible targets of a `yield` from `r` |
 | `produced(ir, op, target)` | Slots supplied directly by `op`, such as a loop counter |
 | `reentry(ir, op)` | Regions that a `continue` can re-enter |
+| `applied(ir, op)` | Regions the owner applies as functions, such as a body run per element |
 | `grow_entry(ir, op, target, x)` | The new operand list for `op` after adding input `x` to `target` |
 
 Only `entry_successors` is required. The other queries default to empty
@@ -276,6 +277,67 @@ R.erase!(ir4, R.Op[]; inputs = [dead, R.results(ir4, times)[2]])
 R.verify(ir4)
 @assert length(R.arguments(ir4, body)) == 2 && length(R.operands(ir4, times)) == 2
 ```
+
+### A body applied to each element
+
+Some owners treat a region as a function they call, like MLIR's
+`linalg.generic` or the combiner of a reduction. `demo.map` runs its body
+once per element of a vector. The body receives an element and yields
+one, and the map assembles its result vector from them.
+
+The body's `yield` therefore does not complete the map: it returns the
+element to the owner. List such regions in `applied`. Their `yield` has no
+edges, and the owner uses its operands directly, as `return` uses its
+value. The owner enters the body and completes itself, so `entry_successors`
+lists both, and the map produces the body's arguments and its own results.
+
+```julia
+const MAP_OWNER = R.RegionOwner(
+    entry_successors = (ir, op) -> (R.entry(only(R.regions(ir, op))), R.completion(op)),
+    produced = (ir, op, t) -> 1:length(R.signature(ir, t)),
+    applied = (ir, op) -> R.regions(ir, op))
+
+# The body takes and yields one element of the vector.
+function check_map(ir, op)
+    body = only(R.regions(ir, op))
+    y = R.terminator(ir, body)
+    y !== nothing && R.kind(ir, y) == k"core.yield" &&
+        length(R.operands(ir, y)) == length(R.arguments(ir, body)) == 1 ||
+        return ("the body must yield one element",)
+    return ()
+end
+
+R.register_kind!(:demo, :map; operands = [:x], results = 1, regions = [:body],
+                 owner = MAP_OWNER, check = check_map,
+                 summary = (; removable = true, speculatable = false, repeatable = true,
+                            memory = :none))
+
+ir5 = R.IR(Any[Nothing, Vector{Float64}])
+b = R.Builder(ir5)
+x = R.arguments(ir5, R.ROOT)[2]
+squares = R.add!(b, k"demo.map", x; types = (Vector{Float64},), regions = 1,
+                 region_args = ((Float64,),))
+body = R.region(ir5, squares, :body)
+e = only(R.arguments(ir5, body))
+bb = R.Builder(ir5, body)
+R.yield!(bb, R.value!(bb, k"julia.call", R.Literal(Core.Intrinsics.mul_float), e, e;
+                      type = Float64))
+R.return!(b, R.result(ir5, squares))
+R.verify(ir5)
+
+# The element never binds the vector. Both come from the map itself.
+@assert isempty(R.edges(ir5, R.terminator(ir5, body)))
+@assert [(tr.target, tr.inputs) for tr in R.transfers(ir5) if R.source_op(tr) == squares] ==
+        [(R.entry(body), [nothing]), (R.completion(squares), [nothing])]
+```
+
+The verifier rejects a `break`, `continue` or `return` that leaves an
+applied region, since only the owner decides when it completes. `move!`,
+`redirect!` and `replace!` refuse to create one. Control flow nested in
+the body can still exit within it. Passes treat the body like any nested region: `dce!` keeps what
+the yield uses while the map is live, and `cse!` makes values computed
+before the map available inside it. Applying a region does not make its
+owner a loop, so `licm!` leaves `demo.map` alone.
 
 For an example with two regions, see [`scf.while`](kinds.md#scfwhile).
 The same condition payload can feed either the body or the loop results,
