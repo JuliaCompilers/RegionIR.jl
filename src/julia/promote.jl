@@ -49,8 +49,15 @@
 # value for a zero-trip loop. If the caller needs the final induction value,
 # give it a separate carry that yields the increment.
 #
+# A range with a negative step mirrors the first pattern. It must start at
+# or above `upper` and reach it exactly. The `scf.for` counts from `upper` to
+# the first element, and the body computes the induction variable.
+#
 # Leave the loop unchanged when the result mapping or proof fails. Use
 # `BigInt` for arithmetic on known endpoints to avoid overflow in the proof.
+# Any other loop whose body ends in such a branch, or one that never
+# completes, becomes an `scf.while` tested at the bottom. A loop whose
+# `break` lies in an `if` that does not end the body stays a `core.loop`.
 
 # These intrinsics are deterministic, effect-free and nonthrowing at the
 # listed arity when all operands share a primitive type.
@@ -81,10 +88,16 @@ Only rewrite a loop when the new form is provably equivalent.
   last element before incrementing. It can become an inclusive `scf.for`
   when constant endpoints or the guards from `iterate` and the computation
   of the last element prove that the loop reaches its upper bound exactly.
+  A range with a negative constant step counts from its last element up to
+  its first.
 - A loop tested at the top can become an `scf.while`. A test of `iv < upper`
   or `iv <= upper` can also support `scf.for` if the step is a positive
   constant, the final increment fits and an inclusive loop reaches `upper`
   whenever it runs.
+- Any other loop whose body ends in a branch between `continue` and `break`,
+  or in `continue` alone, becomes an `scf.while` tested at the bottom. A
+  loop whose `break` lies in an `if` that does not end the body, as in
+  `while a || b`, stays a `core.loop`.
 
 The proof uses literals, constant bindings, `Const` lattice elements and
 the guards above. It must hold throughout the IR's `valid_worlds`. A rewrite
@@ -110,8 +123,9 @@ function promote_loops!(ir::IR)
                 fors += 1
             else
                 wh = while_from_loop!(ir, lp)
-                wh === nothing && continue
-                if for_from_while!(ir, wh)
+                if wh === nothing
+                    while_from_tail!(ir, lp) === nothing || (whiles += 1)
+                elseif for_from_while!(ir, wh)
                     fors += 1
                 else
                     whiles += 1
@@ -315,8 +329,9 @@ function reads_any(ir::IR, r::Region, vals, skip = ())
 end
 
 # Match a trailing `if` with one `continue` arm and one `break` arm in either
-# order, followed by `unreachable`. The break arm must contain only the break.
-function loop_tail(ir::IR, lp::Op)
+# order, followed by `unreachable`. With `bare_leave`, the break arm must
+# contain only the break.
+function loop_tail(ir::IR, lp::Op; bare_leave::Bool = true)
     body = region(ir, lp, :body)
     t = terminator(ir, body)
     t !== nothing && ir.op_kind[t.id] == K_UNREACHABLE || return nothing
@@ -332,7 +347,7 @@ function loop_tail(ir::IR, lp::Op)
     ir.op_kind[terminator(ir, leave).id] == K_BREAK || return nothing
     target(ir, only(edges(ir, terminator(ir, stay)))) == entry(body) || return nothing
     target(ir, only(edges(ir, terminator(ir, leave)))) == completion(lp) || return nothing
-    first_op(ir, leave) == terminator(ir, leave) || return nothing
+    bare_leave && first_op(ir, leave) != terminator(ir, leave) && return nothing
     # Reject any other exit, continue or return.
     issetequal(leaves(ir, lp), (terminator(ir, stay)::Op, terminator(ir, leave)::Op)) || return nothing
     return (; disp, stay, leave, stay_first = k == 1)
@@ -377,17 +392,20 @@ struct Atom
 end
 const Fact = Pair{Atom, Bool}
 
-# Keep a separate cache of resolved operands for each set of path facts.
+# Keep a separate cache of resolved operands for each set of path facts. A
+# descending range (`down`) adds `-step` and must reach `upper` from above.
+# `step` is always the positive distance between elements.
 struct RangeProof
     ir::IR
     T::DataType
     first::Any
     upper::Any
     step::Any
+    down::Bool
     resolved::IdDict{Vector{Fact}, IdDict{Any, Any}}
 end
-RangeProof(ir, T, first, upper, step) =
-    RangeProof(ir, T, first, upper, step, IdDict{Vector{Fact}, IdDict{Any, Any}}())
+RangeProof(ir, T, first, upper, step, down::Bool = false) =
+    RangeProof(ir, T, first, upper, step, down, IdDict{Vector{Fact}, IdDict{Any, Any}}())
 
 less_than(T) = T <: Signed ? Core.Intrinsics.slt_int : Core.Intrinsics.ult_int
 less_equal(T) = T <: Signed ? Core.Intrinsics.sle_int : Core.Intrinsics.ule_int
@@ -539,6 +557,10 @@ function order(P::RangeProof, facts::Vector{Fact}, @nospecialize(a), @nospeciali
     if arith
         decrement(P, facts, b, a) && (gt = true)
         decrement(P, facts, a, b) && (lt = true)
+        if P.down
+            increment(P, facts, b, a) && (lt = true)
+            increment(P, facts, a, b) && (gt = true)
+        end
         T <: Signed && cb === zero(T) && nonnegative(P, facts, a) && (lt = false)
     end
     # Exactly one of the three relations holds.
@@ -562,6 +584,23 @@ function decrement(P::RangeProof, facts::Vector{Fact}, @nospecialize(y), @nospec
     for (f, _) in facts
         for (w, z) in ((f.a, f.b), (f.b, f.a))
             same_value(ir, z, x) && order(P, facts, w, x; arith = false)[1] === true && return true
+        end
+    end
+    return false
+end
+
+# Prove `y == x + 1 > x` by ruling out `x == typemax(T)`. The empty arm of
+# a descending range's last element starts one above the first element.
+function increment(P::RangeProof, facts::Vector{Fact}, @nospecialize(y), @nospecialize(x))
+    ir, T = P.ir, P.T
+    op = defining_op(ir, y)
+    iscall(ir, op, Core.Intrinsics.add_int, 2) && typed_const(ir, operands(ir, op, :args)[2], T) === one(T) &&
+        same_value(ir, resolve(P, facts, operands(ir, op, :args)[1]), x) || return false
+    c = typed_const(ir, x, T)
+    c !== nothing && return c < typemax(T)
+    for (f, _) in facts
+        for (w, z) in ((f.a, f.b), (f.b, f.a))
+            same_value(ir, z, x) && order(P, facts, x, w; arith = false)[1] === true && return true
         end
     end
     return false
@@ -592,6 +631,8 @@ end
 # gives the last reachable value. Accept an unsigned remainder or prove
 # that a signed difference is nonnegative. `urem_int` interprets the bits
 # as unsigned, so bitcasts between `T` and `unsigned(T)` preserve the result.
+# A descending range mirrors this: for `first >= stop`, the last value is
+# `stop + rem(first - stop, step)`.
 function remainder_leaf(P::RangeProof, facts::Vector{Fact}, @nospecialize(u))
     ir, T = P.ir, P.T
     I = Core.Intrinsics
@@ -607,14 +648,16 @@ function remainder_leaf(P::RangeProof, facts::Vector{Fact}, @nospecialize(u))
         return x
     end
     op = defining_op(ir, res(u))
-    iscall(ir, op, I.sub_int, 2) || return false
+    iscall(ir, op, P.down ? I.add_int : I.sub_int, 2) || return false
     stop0 = operands(ir, op, :args)[1]
     stop, r = res(stop0), res(operands(ir, op, :args)[2])
     operand_type(ir, stop) === T && operand_type(ir, r) === T || return false
-    order(P, facts, P.first, stop0)[3] === false || return false
+    order(P, facts, P.first, stop0)[P.down ? 1 : 3] === false || return false
+    # The difference is `stop - first`, or `first - stop` if descending.
+    big_end, small_end = P.down ? (res(P.first), stop) : (stop, res(P.first))
     isdiff(d) = (dop = defining_op(ir, d);
-                 iscall(ir, dop, I.sub_int, 2) && same_value(ir, res(operands(ir, dop, :args)[1]), stop) &&
-                 same_value(ir, res(operands(ir, dop, :args)[2]), res(P.first)))
+                 iscall(ir, dop, I.sub_int, 2) && same_value(ir, res(operands(ir, dop, :args)[1]), big_end) &&
+                 same_value(ir, res(operands(ir, dop, :args)[2]), small_end))
     function isstep(@nospecialize(s))
         s = uncast(s)
         c = something(typed_const(ir, s, T), typed_const(ir, s, unsigned(T)), Some(nothing))
@@ -624,7 +667,7 @@ function remainder_leaf(P::RangeProof, facts::Vector{Fact}, @nospecialize(u))
     rop = defining_op(ir, x)
     if operand_type(ir, x) in (T, unsigned(T)) &&
        (iscall(ir, rop, I.urem_int, 2) || iscall(ir, rop, I.checked_urem_int, 2))
-        # Since `first <= stop`, the exact difference fits in the unsigned type.
+        # The exact difference is nonnegative and fits in the unsigned type.
         return isdiff(uncast(operands(ir, rop, :args)[1])) && isstep(operands(ir, rop, :args)[2])
     elseif T <: Signed && x === r &&
            (iscall(ir, rop, I.srem_int, 2) || iscall(ir, rop, I.checked_srem_int, 2))
@@ -636,15 +679,16 @@ function remainder_leaf(P::RangeProof, facts::Vector{Fact}, @nospecialize(u))
 end
 
 # Substitute `u` for `upper` in the entry facts. Prove `first <= u` and
-# divisibility of `u - first` by the step on every feasible path.
+# divisibility of `u - first` by the step on every feasible path, or
+# `first >= u` and divisibility of `first - u` for a descending range.
 function on_grid(P::RangeProof, entry::Vector{Fact}, path::Vector{Fact}, @nospecialize(u))
     ir = P.ir
     at(o) = same_value(ir, o, P.upper) ? u : o
     facts = assume(P, path, [Atom(a.f, at(a.a), at(a.b)) => v for (a, v) in entry])
     inconsistent(P, facts) && return true
-    _, eq, gt = order(P, facts, P.first, u)
+    lt, eq, gt = order(P, facts, P.first, u)
     eq === true && return true
-    P.step == one(P.T) && gt === false && return true
+    P.step == one(P.T) && (P.down ? lt : gt) === false && return true
     remainder_leaf(P, facts, u) && return true
     # Follow the known arm of the defining `if`, or both arms if unknown.
     # Require a single use below `upper` to avoid revisiting shared results.
@@ -668,7 +712,8 @@ end
 """
 Use the guard from Julia's inlined `iterate` to prove that `lower <= upper`
 on entry and that adding the positive constant `step` reaches `upper`
-exactly. The loop exits on `iv === upper`.
+exactly. The loop exits on `iv === upper`. With `down`, prove instead that
+`lower >= upper` and that subtracting `step` reaches `upper` exactly.
 
     %g... = if %empty                         # the range's emptiness test
               yield true, #undef, ...
@@ -685,7 +730,7 @@ test and the branches that define `upper` to prove the range contract.
 Return `g` and its nonempty arm number, or `nothing` if the proof fails.
 """
 function range_entry(ir::IR, lp::Op, @nospecialize(lower), @nospecialize(upper), T::DataType,
-                     @nospecialize(step))
+                     @nospecialize(step), down::Bool = false)
     g = defining_op(ir, lower)
     ys = if_yields(ir, g)
     ys === nothing && return nothing
@@ -701,7 +746,7 @@ function range_entry(ir::IR, lp::Op, @nospecialize(lower), @nospecialize(upper),
         entered = fl[1] ? 2 : 1
         first = operands(ir, ys[entered])[respos(ir, lower)]
         operand_type(ir, first) === T || return nothing
-        P = RangeProof(ir, T, first, upper, step)
+        P = RangeProof(ir, T, first, upper, step, down)
         for entry in cases(P, operand(ir, g, :cond), entered == 1; split = true)
             on_grid(P, entry, Fact[], upper) || return nothing
         end
@@ -712,13 +757,19 @@ end
 
 """
 Check whether a loop that exits on `iv === upper` before incrementing can
-become an inclusive `scf.for`. The induction variable, bounds and positive
-constant step must share a fixed-width integer type `T`. The body runs at
-least once, so require ordered endpoints and a step that reaches `upper`
-exactly. Check constant endpoints directly or use `range_entry`.
+become an inclusive `scf.for`. The induction variable, bounds and constant
+step must share a fixed-width integer type `T`. The body runs at least
+once, so require ordered endpoints and a step that reaches `upper` exactly.
+Check constant endpoints directly or use `range_entry`.
 
-Return `(T, step, guard)` on success and `nothing` on failure. The guard
-is the result of `range_entry`, or `nothing` for constant endpoints.
+A range counts up by a positive step or down by a negative one. Wrapping
+addition of an unsigned step `s` is subtraction of `-s`, so try both
+directions for an unsigned type. A signed step of `typemin(T)` has no
+positive distance in `T` and stays a loop.
+
+Return `(T, distance, guard, down)` on success and `nothing` on failure.
+The distance between elements is positive. The guard is the result of
+`range_entry`, or `nothing` for constant endpoints.
 """
 function iterate_legal(ir::IR, lp::Op, @nospecialize(T), @nospecialize(lower), @nospecialize(upper),
                        @nospecialize(step))
@@ -726,16 +777,21 @@ function iterate_legal(ir::IR, lp::Op, @nospecialize(T), @nospecialize(lower), @
     T === nothing && return nothing
     operand_type(ir, lower) === T && operand_type(ir, upper) === T || return nothing
     st = typed_const(ir, step, T)
-    st !== nothing && st > zero(T) || return nothing
+    (st === nothing || st == zero(T)) && return nothing
     lo, up = typed_const(ir, lower, T), typed_const(ir, upper, T)
-    if lo !== nothing && up !== nothing
-        lo <= up || return nothing
-        (big(up) - big(lo)) % big(st) == 0 || return nothing
-        return (T, st, nothing)
+    for down in (false, true)
+        ok = down ? T <: Unsigned || st < zero(T) && st != typemin(T) : st > zero(T)
+        ok || continue
+        d = down ? -st : st                 # wraps to `2^w - st` for unsigned `T`
+        if lo !== nothing && up !== nothing
+            (down ? lo >= up : lo <= up) || continue
+            abs(big(up) - big(lo)) % big(d) == 0 || continue
+            return (T, d, nothing, down)
+        end
+        guard = range_entry(ir, lp, lower, upper, T, d, down)
+        guard === nothing || return (T, d, guard, down)
     end
-    guard = range_entry(ir, lp, lower, upper, T, st)
-    guard === nothing && return nothing
-    return (T, st, guard)
+    return nothing
 end
 
 function for_from_loop!(ir::IR, lp::Op)
@@ -818,7 +874,7 @@ function for_from_loop!(ir::IR, lp::Op)
         return false
     legal = iterate_legal(ir, lp, type(ir, iv), lower, upper, step)
     legal === nothing && return false
-    T, st, guard = legal
+    T, st, guard, down = legal
     # The upper bound must be invariant or safe to move before the loop.
     hoist = nothing
     if inside(ir, upper, body)
@@ -906,20 +962,37 @@ function for_from_loop!(ir::IR, lp::Op)
     hoist === nothing || move!(ir, hoist, before(lp))
     b = Builder(ir, before(lp); loc)
     types = Any[Any[type(ir, args[j]) for j in carried]; Any[type(ir, r) for (r, _) in last]]
+    # A descending range counts from `upper` up to `start` and computes the
+    # induction variable as `start + upper - counter`. Wrapping arithmetic
+    # gives the exact value, which lies between the two endpoints.
+    if down
+        a, z = typed_const(ir, start, T), typed_const(ir, upper, T)
+        sum = a !== nothing && z !== nothing ? Literal(Core.Intrinsics.add_int(a, z)) :
+              jl_call!(b, Core.Intrinsics.add_int, start, upper; type = T)
+    end
     # Preserve source locations through expansion by putting the loop at
     # the exit test and its yield at the increment.
-    fo = add!(b, K_SCF_FOR, start, upper, Literal(st), init[carried]..., (Absent() for _ in last)...;
+    fo = add!(b, K_SCF_FOR, (down ? (upper, start) : (start, upper))..., Literal(st), init[carried]...,
+              (Absent() for _ in last)...;
               types, regions = 1, region_args = (Any[T, types...],),
               attributes = (; inclusive = true), loc = ir.op_loc[c.id])
     fbody = region(ir, fo, :body)
-    swap_bindings!(ir, entry(body), pushfirst!(copy(carried), k), entry(fbody), 1:length(carried)+1)
+    fb = Builder(ir, at_end(fbody); loc)
+    if down
+        swap_bindings!(ir, entry(body), carried, entry(fbody), 2:length(carried)+1)
+        # Keep the induction variable's identity and facts for the computed value.
+        x = add!(fb, K_JL_CALL, Literal(Core.Intrinsics.sub_int), sum, first(arguments(ir, fbody));
+                 types = (T,), loc = ir.op_loc[inc.id])
+        swap_bindings!(ir, entry(body), (k,), completion(x), (1,))
+    else
+        swap_bindings!(ir, entry(body), pushfirst!(copy(carried), k), entry(fbody), 1:length(carried)+1)
+    end
     for (j, r) in adopted
         swap_bindings!(ir, completion(lp), (def(ir, r).k,), completion(fo), (j,))
     end
     for (i, (r, _)) in enumerate(last)
         swap_bindings!(ir, completion(lp), (def(ir, r).k,), completion(fo), (length(carried) + i,))
     end
-    fb = Builder(ir, at_end(fbody); loc)
     # Move the code before the exit test followed by the next arm.
     move_ops!(ir, first_op(ir, body), g, fb)
     move_ops!(ir, else_r, fb)
@@ -994,6 +1067,110 @@ function while_from_loop!(ir::IR, lp::Op)
     bargs = collect(arguments(ir, after_r))
     substitute!(ir, Dict{Value, Any}(zip(args, bargs)),
                        after_r)
+    discard!(ir, lp)
+    return wh
+end
+
+
+## Converting a bottom-tested core.loop to scf.while
+#
+# The body runs before the test, for example in a range with an unknown step,
+# a loop with a `break` or `while c1 && c2`. Move the body up to the final
+# branch to the before region. If the break arm holds only the `break`, the
+# continue arm becomes the after region. The condition passes the values it
+# reads from the before region, followed by those of the `break`.
+#
+#     loop %init { (%a...):                 while %init { (%a...):
+#       body...                                body...
+#       if %c {                                condition %c, %r..., %y...
+#         stay...; continue %x...    ->      } after { (%r'..., %y'...):
+#       } else { break %y... }                 stay...; yield %x...
+#       unreachable                          }
+#     }
+#
+# Here `%r...` are the values of the before region that `stay` and `%x...`
+# read, and the after region reads `%r'...` instead. A loop whose body ends in
+# `continue` never completes. Its condition is `true` and its after region is
+# empty but for the yield.
+#
+# If the break arm holds operations too, or an operand of the `break` reads a
+# binding, the loop stays a `core.loop`. The single-exit lift does not make
+# such a loop: it moves the code of a break arm after the loop.
+
+function while_from_tail!(ir::IR, lp::Op)
+    body = region(ir, lp, :body)
+    t = terminator(ir, body)
+    t === nothing && return nothing
+    args = collect(arguments(ir, body))
+    init = collect(operands(ir, lp))
+    lres = collect(results(ir, lp))
+    if ir.op_kind[t.id] == K_CONTINUE
+        target(ir, only(edges(ir, t))) == entry(body) && leaves(ir, lp) == [t] || return nothing
+        disp = stay = leave = nothing
+        ct = t
+        brk = Any[Absent() for _ in lres]
+        stay_first = true
+    else
+        tail = loop_tail(ir, lp; bare_leave = false)
+        tail === nothing && return nothing
+        (; disp, stay, leave, stay_first) = tail
+        ct = terminator(ir, stay)
+        brk = edge_args(ir, terminator(ir, leave))
+        # The condition evaluates its payload on both paths.
+        first_op(ir, leave) == terminator(ir, leave) && !any(o -> evaluated(ir, o), brk) || return nothing
+    end
+    cont = edge_args(ir, ct)
+    # The condition continues on true. Negate the test if the first arm
+    # breaks.
+    c = disp === nothing ? Literal(true) : operand(ir, disp, :cond)
+    # A slot can serve two purposes if they pass the same operand with the
+    # same type, but each result needs a slot of its own.
+    payload = Any[]
+    ptypes = Any[]
+    function slot!(o, T, taken = ())
+        if !(o isa Absent)
+            for j in eachindex(payload)
+                payload[j] == o && ptypes[j] == T && !(j in taken) && return j
+            end
+        end
+        push!(payload, o)
+        push!(ptypes, T)
+        return length(payload)
+    end
+    # The values of the before region that the continue arm reads.
+    reads = Value[]
+    function note!(op)
+        for i in 1:ir.op_nopnd[op.id]
+            o = ir.operands[ir.op_opnd[op.id] + i]
+            isvalue(o) || continue
+            v = value(o)
+            def_region(ir, v) == body && !(v in reads) && push!(reads, v)
+        end
+    end
+    stay === nothing ? note!(ct) : walk(note!, ir, stay)
+    foreach(v -> slot!(v, type(ir, v)), reads)
+    rpos = Int[]
+    for (o, r) in zip(brk, lres)
+        push!(rpos, slot!(o, type(ir, r), rpos))
+    end
+
+    loc = ir.op_loc[lp.id]
+    b = Builder(ir, before(lp); loc)
+    wh = add!(b, K_SCF_WHILE, init...; types = ptypes, regions = 2,
+              region_args = (Any[type(ir, a) for a in args], ptypes))
+    before_r, after_r = region(ir, wh, :before), region(ir, wh, :after)
+    swap_bindings!(ir, entry(body), eachindex(args), entry(before_r), eachindex(args))
+    swap_bindings!(ir, completion(lp), eachindex(lres), completion(wh), rpos)
+    bb = Builder(ir, at_end(before_r); loc)
+    move_ops!(ir, first_op(ir, body), something(disp, t), bb)
+    cloc = disp === nothing ? ir.op_loc[t.id] : ir.op_loc[disp.id]
+    ab = Builder(ir, at_end(after_r); loc)
+    p = collect(arguments(ir, after_r))
+    stay === nothing || move_ops!(ir, stay, ab)
+    add!(ab, K_YIELD, cont...; loc = ir.op_loc[ct.id])
+    substitute!(ir, Dict{Value, Any}(v => p[j] for (j, v) in enumerate(reads)), after_r)
+    cond = stay_first ? c : jl_call!(bb, Core.Intrinsics.not_int, c; type = Bool)
+    add!(bb, K_SCF_CONDITION, cond, payload...; loc = cloc)
     discard!(ir, lp)
     return wh
 end
