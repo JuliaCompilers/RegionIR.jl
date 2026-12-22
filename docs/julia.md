@@ -263,10 +263,23 @@ To copy code without turning its returns into a value, use
 
 Promotion replaces a `core.loop` with `scf.for` only when it can prove the
 iteration sequence. It recognizes constant ranges, some constant-bound
-`while` loops and positive constant steps with Julia's emptiness and
-last-element checks. The first element must be a literal or a visible value.
-A runtime step or `while k <= n` with unknown `n` does not establish a
-counted range. A loop may still qualify for `scf.while`.
+`while` loops and constant steps with Julia's emptiness and last-element
+checks. The first element must be a literal or a visible value. A range
+with a negative step counts from its last element up to its first, and the
+body computes `first + last - counter`. A runtime step or `while k <= n`
+with unknown `n` does not establish a counted range.
+
+A loop tested at the bottom becomes an `scf.while`: its body ends in a
+branch between `continue` and `break`, or in a `continue` if the loop never
+completes. The before region holds the body up to that branch and ends in
+the condition. If the `break` arm holds nothing else, the `continue` arm
+becomes the after region, and the condition passes the values that arm
+reads, followed by those of the `break`. These stay `core.loop`: a loop
+whose `break` arm holds other operations or passes a binding (the lift moves
+such code after the loop), a loop whose `break` lies inside an `if` that does
+not end the body, as in `while a || b`, a loop left by `core.return`, and a
+loop that is, or contains, an operation named by a token (for example a `try`
+in its body).
 
 The promoted [`scf.for`](kinds.md#scffor) visits its inclusive upper bound
 and never wraps. To target signed loops with an exclusive upper bound, call

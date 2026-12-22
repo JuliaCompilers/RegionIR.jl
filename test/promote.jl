@@ -62,6 +62,8 @@ const pr_zero = 0
 # Reading the deprecated alias can warn. Leave `pr_undefined` undefined.
 const pr_deprecated_identical = Core.:(===)
 Base.deprecate(@__MODULE__, :pr_deprecated_identical)
+# A constant binding that the continue arm of a hand-built loop reads.
+const pr_late = 1000
 
 # Count effects in both the exit and advance arms of `iterate`.
 struct PrEffectIter{OnExit} end
@@ -349,7 +351,7 @@ end
     native = visits(wrap_visits)
     @test native == ([0xfe, 0xff, 0x00], nothing)
     ir = promoted(wrap_visits, Tuple{})
-    @test pr_count(ir) == (fors = 0, whiles = 0, loops = 1)
+    @test pr_count(ir) == (fors = 0, whiles = 1, loops = 0)
     expand_loops!(ir)
     @test visits(rt_lower(CC.IRCode(ir))) == native
 end
@@ -385,11 +387,11 @@ end
     end
     # The exit compares against a bound the guard never checked.
     ir = structurize(unit_range_guard_ir(; bound = 4); profile = :single_exit)
-    @test pr_count(ir) == (fors = 0, whiles = 0, loops = 1)
+    @test pr_count(ir) == (fors = 0, whiles = 1, loops = 0)
     @test run_promoted(ir, 1, 5, 5) == 5
     # The guard uses the wrong signedness for the induction variable.
     ir = structurize(unit_range_guard_ir(; cmp = :ult_int); profile = :single_exit)
-    @test pr_count(ir) == (fors = 0, whiles = 0, loops = 1)
+    @test pr_count(ir) == (fors = 0, whiles = 1, loops = 0)
     @test run_promoted(ir, 1, 5, 5) == 5
 end
 
@@ -489,7 +491,7 @@ end
     cmp = only(op for op in pr_ops(ir, K_JL_CALL)
                if callee_is(ir, op, Core.:(===)) && operands(ir, op, :args)[2] == Literal(5))
     RegionIR.setoperand!(ir, RegionIR.Use(cmp, 3), GlobalRef(Main, :pr_undefined))
-    @test promote_loops!(ir) == (; whiles = 0, fors = 0)
+    @test promote_loops!(ir) == (; whiles = 1, fors = 0)
     # A deprecated alias for `===` can warn even though its value is
     # constant. Check the callee, arguments and values yielded by the arm
     # that promotion would remove.
@@ -726,7 +728,7 @@ end
     iron_neg(n::Int8, ::Int8) = (h = 0; for k in PrRange{:iron}(Int8(-5), Int8(2), n); h = seq(h, k); end; h)
     iron_down(a::Int8, n::Int8) = (h = 0; for k in PrRange{:iron}(a, Int8(-3), n); h = seq(h, k); end; h)
     # For a signed difference that may wrap, Base can call an opaque
-    # `overflow_case`. Keep the original loop when the proof stops there.
+    # `overflow_case`. The loop becomes an `scf.while` when the proof stops there.
     i8_var(a::Int8, n::Int8) = (h = 0; for k in a:Int8(3):n; h = seq(h, k); end; h)
     i8_neg(n::Int8, ::Int8) = (h = 0; for k in Int8(-3):Int8(3):n; h = seq(h, k); end; h)
     # Julia 1.14's emptiness test also checks `start != stop`.
@@ -738,11 +740,11 @@ end
     @test last(0x00:0x05:0xff) == last(0x01:0x02:0xff) == typemax(UInt8)
     for (f, T, nfor) in ((i8_one, Int8, 1), (i8_top, Int8, 1), (u8_one, UInt8, 1),
                          (u8_var, UInt8, 1), (tile_i8, Int8, 1), (tile_u8, UInt8, 1),
-                         (iron_i8, Int8, 1), (iron_neg, Int8, 1), (iron_down, Int8, 0),
+                         (iron_i8, Int8, 1), (iron_neg, Int8, 1), (iron_down, Int8, 1),
                          (i8_var, Int8, 0), (i8_neg, Int8, 0), (b14_one, Int8, 1),
                          (b14_u8, UInt8, 1), (b14_var, Int8, 0))
         ir = promoted(f, Tuple{T, T})
-        @test pr_count(ir) == (fors = nfor, whiles = 0, loops = 1 - nfor)
+        @test pr_count(ir) == (fors = nfor, whiles = 1 - nfor, loops = 0)
         @test all(inclusive_flags(ir))
         @test promoted_matches(f, [(a, n) for a in typemin(T):typemax(T) for n in typemin(T):typemax(T)])
     end
@@ -773,10 +775,10 @@ end
     oc = rt_lower(CC.IRCode(ir))
     @test all(args -> oc(args...) == iron_max(args...), inputs)
 
-    # Keep these as `core.loop` and preserve wraparound and errors.
+    # Keep these as `scf.while` and preserve wraparound and errors.
     dyn(a::Int8, s::Int8, n::Int8) = (h = 0; for k in a:s:n; h = seq(h, k); end; h)
     ir = promoted(dyn, Tuple{Int8, Int8, Int8})
-    @test pr_count(ir) == (fors = 0, whiles = 0, loops = 1)
+    @test pr_count(ir) == (fors = 0, whiles = 1, loops = 0)
     expand_loops!(ir)
     oc = rt_lower(CC.IRCode(ir))
     ends = Int8[-128, -127, -1, 0, 1, 2, 126, 127]
@@ -785,10 +787,11 @@ end
     end
     down(n::Int8) = (h = 0; for k in n:Int8(-2):Int8(1); h = seq(h, k); end; h)
     opaque(r::StepRange{Int8, Int8}) = (h = 0; for k in r; h = seq(h, k); end; h)
-    for (f, inputs) in ((down, [(n,) for n in ends]),
-                        (opaque, [(a:Int8(3):n,) for a in ends for n in ends]))
+    # A descending range counts up to its first element.
+    for (f, inputs, nfor) in ((down, [(n,) for n in ends], 1),
+                              (opaque, [(a:Int8(3):n,) for a in ends for n in ends], 0))
         ir = promoted(f, Tuple{typeof(inputs[1][1])})
-        @test pr_count(ir) == (fors = 0, whiles = 0, loops = 1)
+        @test pr_count(ir) == (fors = nfor, whiles = 1 - nfor, loops = 0)
         @test promoted_matches(f, inputs)
     end
     # A malformed endpoint or an inverted guard can make the loop wrap.
@@ -803,7 +806,7 @@ end
         @test native[2] == :threw
         T = typeof(a)
         ir = promoted(f, Tuple{T, T})
-        @test pr_count(ir) == (fors = 0, whiles = 0, loops = 1)
+        @test pr_count(ir) == (fors = 0, whiles = 1, loops = 0)
         expand_loops!(ir)
         oc = rt_lower(CC.IRCode(ir))
         @test visits(oc, a, n) == native
@@ -1502,6 +1505,311 @@ end
     @test isempty(verify(ir; throw = false))
     oc = rt_lower(CC.IRCode(ir))
     @test oc(3) == 3 && oc(10) == -1
+end
+
+# Compare outcomes, including what a call throws.
+pr_outcome(f, args...) = try (:ok, f(args...)) catch e; (:threw, typeof(e), sprint(showerror, e)) end
+
+# Compare every input with Julia, after verifying the promoted IR and again
+# after lowering it to exclusive bounds.
+function promoted_agrees(f, inputs; counts = nothing)
+    ok = true
+    for exclusive in (false, true)
+        ir = promoted(f, Tuple{map(typeof, first(inputs))...})
+        counts === nothing || exclusive || (ok &= pr_count(ir) == counts)
+        exclusive && exclusive_loops!(ir)
+        verify(ir; profile = :single_exit)
+        expand_loops!(ir)
+        oc = rt_lower(CC.IRCode(ir))
+        ok &= all(args -> isequal(pr_outcome(oc, args...), pr_outcome(f, args...)), inputs)
+    end
+    return ok
+end
+
+@noinline pr_note(x) = x
+
+@testset "loops tested at the bottom" begin
+    step_ends = [typemin(Int), typemin(Int) + 1, -7, -1, 0, 1, 2, 7, typemax(Int) - 1, typemax(Int)]
+    # A step known at run time, including zero (Julia throws when it builds
+    # the range, before the loop) and negative steps.
+    dyn(a, s, b) = (h = 0; for k in a:s:b; h = 31h + k; end; h)
+    small = -4:4
+    @test promoted_agrees(dyn, [(a, s, b) for a in small for s in small for b in small];
+                          counts = (fors = 0, whiles = 1, loops = 0))
+    # Keep at most 30 elements. A wrapping difference makes Base call a helper.
+    @test promoted_agrees(dyn, [(a, s, b) for a in step_ends for s in (typemin(Int), -3, 3, typemax(Int))
+                                for b in step_ends if length(big(a):big(s):big(b)) <= 30])
+    ir = promoted(dyn, Tuple{Int, Int, Int})
+    expand_loops!(ir)
+    @test pr_outcome(rt_lower(CC.IRCode(ir)), 1, 0, 3)[2] == ArgumentError
+
+    # A `break`, a `return` with a value, a `return` from an `if` with code
+    # after it, and `&&` or `||` in the condition of a `while`.
+    brk(v::Vector{Int}) = (s = 0; for x in v; x < 0 && break; s += x; end; s)
+    ret(v::Vector{Int}, y) = (for (i, x) in enumerate(v); x == y && return i; end; 0)
+    function ret_if(v::Vector{Int}, n)
+        s = 0
+        for i in 1:n
+            if v[i] > 5
+                s += 100
+                return s
+            end
+            s += v[i]
+        end
+        return -s
+    end
+    wand(v::Vector{Int}, n) = (i = 0; while i < n && v[i+1] != 7; i += 1; end; i)
+    wor(v::Vector{Int}, n) = (i = 0; while i < n && (v[i+1] == 1 || v[i+1] == 2); i += 1; end; i)
+    vs = [Int[], [1, 2, 3], [1, -2, 3], [7, 1], [1, 2, 9, 7], [-1]]
+    for (f, inputs) in ((brk, [(v,) for v in vs]),
+                        (ret, [(v, y) for v in vs for y in (-1, 3, 7)]),
+                        (ret_if, [(v, n) for v in vs for n in 0:3]),
+                        (wand, [(v, n) for v in vs for n in 0:4]),
+                        (wor, [(v, n) for v in vs for n in 0:4]))
+        ir = promoted(f, Tuple{map(typeof, first(inputs))...})
+        @test pr_count(ir).loops == 0
+        @test promoted_agrees(f, inputs)
+    end
+
+    # A test that breaks on true. The condition negates it.
+    brk_first(n) = (i = 0; while true; i += 1; i > n && break; end; i)
+    ir = promoted(brk_first, Tuple{Int})
+    @test pr_count(ir) == (fors = 0, whiles = 1, loops = 0)
+    @test promoted_agrees(brk_first, [(n,) for n in (-3, 0, 1, 5)])
+    # The lift puts the code after `c && break` in the continue arm. It
+    # becomes the after region, which receives the values it reads from the
+    # before region through the payload.
+    w1(n) = (i = 0; s = 0; p = 1; while true; i += 1; s += i; i >= n && break; p *= 2; end; (s, p))
+    ir = promoted(w1, Tuple{Int})
+    wh = only(pr_ops(ir, K_SCF_WHILE))
+    after_r = regions(ir, wh)[2]
+    @test any(op -> callee_is(ir, op, Base.mul_int), ops(ir, after_r))
+    @test promoted_agrees(w1, [(n,) for n in -1:6])
+
+    # A `break` below an `if` that is not the last operation of the body
+    # stays a `core.loop`: `while a || b`, or `c && break` inside an `if`.
+    w28(n) = (i = 0; while i < n || pr_note(i) < 3; i += 1; end; i)
+    w28b(n) = (i = 0; while true; i += 1; if i > n; pr_note(i) > 5 && break; end; end; i)
+    for f in (w28, w28b)
+        @test promoted_agrees(f, [(n,) for n in -1:8]; counts = (fors = 0, whiles = 0, loops = 1))
+    end
+
+    # Nested loops, and a loop whose results are used after it. An outer
+    # range around an inner `scf.while` stays an `scf.while` too.
+    nest(n, m) = (s = 0; for i in n:-2:1; for j in i:m:20; j > 10 && break; s = 31s + i * j; end; end; s)
+    nest_for(n, m) = (s = 0; for i in n:-2:1; for j in 1:m; s = 31s + i * j; end; end; s)
+    for (f, nfor) in ((nest, 0), (nest_for, 2))
+        @test promoted_agrees(f, [(n, m) for n in -1:7 for m in (-2, 1, 3)];
+                              counts = (fors = nfor, whiles = 2 - nfor, loops = 0))
+    end
+    function after(v::Vector{Int})
+        i = 0
+        s = 0
+        while true
+            i += 1
+            i > length(v) && break
+            s += v[i]
+            s > 10 && break
+        end
+        return (i, s)
+    end
+    @test promoted_agrees(after, [(v,) for v in vs])
+
+    # A loop that never completes.
+    forever(n) = (i = 0; while true; visit!(i); i += n; end)
+    ir = promoted(forever, Tuple{Int})
+    @test pr_count(ir) == (fors = 0, whiles = 1, loops = 0)
+    wh = only(pr_ops(ir, K_SCF_WHILE))
+    @test operand(ir, terminator(ir, regions(ir, wh)[1]), :cond) == Literal(true)
+    expand_loops!(ir)
+    @test visits(rt_lower(CC.IRCode(ir)), 2) == visits(forever, 2)
+end
+
+# A hand-built `core.loop` whose final test has operations in its continue
+# arm, which reads the counter or the binding `pr_late`, and with `leave_ops`
+# in its break arm too, which divides by the counter and can throw. With
+# `global_in_break`, the `break` passes `pr_late`.
+function pr_arms_ir(; stay_first::Bool, global_in_stay::Bool, leave_ops::Bool = true,
+                    global_in_break::Bool = false)
+    ir = IR([Any, Int])
+    n = arguments(ir, ROOT)[2]
+    b = Builder(ir)
+    lp = add!(b, K_LOOP, Literal(-2), Literal(0); types = (Int, Int), regions = 1,
+              region_args = ((Int, Int),))
+    body = only(regions(ir, lp))
+    i, s = arguments(ir, body)
+    bb = Builder(ir, body)
+    I = Core.Intrinsics
+    call(b, f, xs...; T = Int) = value!(b, K_JL_CALL, Literal(f), xs...; type = T)
+    add!(bb, K_JL_CALL, Literal(visit!), i; types = (Nothing,))
+    i1 = call(bb, I.add_int, i, Literal(1))
+    c = call(bb, stay_first ? I.slt_int : I.sle_int, stay_first ? i1 : n, stay_first ? n : i1; T = Bool)
+    test = add!(bb, K_IF, c; regions = 2)
+    stay, leave = regions(ir, test)[stay_first ? 1 : 2], regions(ir, test)[stay_first ? 2 : 1]
+    sb = Builder(ir, stay)
+    s1 = call(sb, I.add_int, s, global_in_stay ? GlobalRef(@__MODULE__, :pr_late) : i)
+    add!(sb, K_CONTINUE; edges = ((entry(body), Any[i1, s1]),))
+    lb = Builder(ir, leave)
+    q = leave_ops ? call(lb, Base.checked_sdiv_int, Literal(100), i) : i
+    add!(lb, K_BREAK; edges = ((completion(lp), Any[q, global_in_break ? GlobalRef(@__MODULE__, :pr_late) : s]),))
+    add!(bb, K_UNREACHABLE)
+    r = add!(b, K_JL_CALL, Literal(Core.tuple), results(ir, lp)...; types = (Tuple{Int, Int},))
+    return!(b, only(results(ir, r)))
+    ir.ext = fresh_info(Any[Tuple{}, Int])
+    verify(ir; profile = :single_exit)
+    return ir
+end
+
+@testset "operations in the arms of the final test" begin
+    for stay_first in (true, false), global_in_stay in (false, true), leave_ops in (true, false),
+        global_in_break in (false, true)
+        # Julia 1.14 takes no binding of `Main` as an operand. There a read of
+        # `pr_late` is a `julia.value`, an operation in its arm as `leave_ops` is.
+        (global_in_stay || global_in_break) &&
+            !RegionIR.value_binding(GlobalRef(@__MODULE__, :pr_late), nothing) && continue
+        kw = (; stay_first, global_in_stay, leave_ops, global_in_break)
+        ref = rt_lower(CC.IRCode(pr_arms_ir(; kw...)))
+        ir = pr_arms_ir(; kw...)
+        # Without a range of worlds, Julia 1.12 and later treat `pr_late` as a
+        # read where it is used. Julia 1.11 checks bindings in the current
+        # world, where `pr_late` is a constant.
+        worlds = ir.ext.valid_worlds
+        global_in_break && (ir.ext.valid_worlds = nothing)
+        # Operations in the break arm, or a `break` that reads a binding,
+        # would run on both paths in the condition: the loop stays.
+        stays = leave_ops || global_in_break && VERSION >= v"1.12-"
+        @test promote_loops!(ir) == (whiles = stays ? 0 : 1, fors = 0)
+        ir.ext.valid_worlds = worlds
+        verify(ir; profile = :single_exit)
+        @test length(pr_ops(ir, K_LOOP)) == (stays ? 1 : 0)
+        if !stays
+            wh = only(pr_ops(ir, K_SCF_WHILE))
+            @test !isempty(ops(ir, regions(ir, wh)[2]))
+        end
+        expand_loops!(ir)
+        oc = rt_lower(CC.IRCode(ir))
+        # `n = 1` divides by zero when the loop ends at 0.
+        for n in (-2, 0, 1, 2)
+            @test visits(oc, n) == visits(ref, n)
+        end
+    end
+end
+
+@testset "descending ranges" begin
+    seq(h, k) = 31h + (k % Int) + 1
+    # Constant endpoints.
+    f(a::Ptr{Int32}) = (s = Int32(0); for i in 10:-1:1; s += unsafe_load(a, i); end; s)
+    ir = promoted(f, Tuple{Ptr{Int32}})
+    @test pr_count(ir) == (fors = 1, whiles = 0, loops = 0)
+    fo = only(pr_ops(ir, K_SCF_FOR))
+    @test operands(ir, fo)[1:3] == [Literal(1), Literal(10), Literal(1)]
+    v = Int32.(1:10) .^ 2
+    @test GC.@preserve v run_promoted(promoted(f, Tuple{Ptr{Int32}}), pointer(v)) == f(pointer(v))
+
+    i8(n::Int8, ::Int8) = (h = 0; for k in n:Int8(-1):Int8(1); h = seq(h, k); end; h)
+    i8_3(n::Int8, ::Int8) = (h = 0; for k in n:Int8(-3):Int8(10); h = seq(h, k); end; h)
+    i8_zero(n::Int8, ::Int8) = (h = 0; for k in n:Int8(-2):Int8(0); h = seq(h, k); end; h)
+    i8_max(n::Int8, ::Int8) = (h = 0; for k in typemax(Int8):Int8(-1):n; h = seq(h, k); end; h)
+    u8(a::UInt8, n::UInt8) = (h = 0; for k in a:-1:n; h = seq(h, k); end; h)
+    iron_down(a::Int8, n::Int8) = (h = 0; for k in PrRange{:iron}(a, Int8(-3), n); h = seq(h, k); end; h)
+    # Base calls an opaque helper when `first - stop` may wrap, as it may for
+    # a negative constant stop. Those ranges stay `scf.while`, as do the
+    # ascending ones with a negative constant start.
+    i8_var(a::Int8, n::Int8) = (h = 0; for k in a:Int8(-3):n; h = seq(h, k); end; h)
+    i8_max3(n::Int8, ::Int8) = (h = 0; for k in typemax(Int8):Int8(-3):n; h = seq(h, k); end; h)
+    i8_neg(n::Int8, ::Int8) = (h = 0; for k in n:Int8(-3):Int8(-100); h = seq(h, k); end; h)
+    i8_min(n::Int8, ::Int8) = (h = 0; for k in n:Int8(-2):typemin(Int8); h = seq(h, k); end; h)
+    for (f, T, nfor) in ((i8, Int8, 1), (i8_3, Int8, 1), (i8_zero, Int8, 1), (i8_max, Int8, 1),
+                         (u8, UInt8, 1), (iron_down, Int8, 1), (i8_var, Int8, 0), (i8_max3, Int8, 0),
+                         (i8_neg, Int8, 0), (i8_min, Int8, 0))
+        @test promoted_agrees(f, [(a, n) for a in typemin(T):typemax(T) for n in typemin(T):typemax(T)];
+                              counts = (fors = nfor, whiles = 1 - nfor, loops = 0))
+    end
+    # Wider counters near their limits, signed and unsigned. An unsigned
+    # range with the step -1 iterates in `Int` up to 32 bits and in `UInt64`
+    # with the step `typemax(UInt64)` for 64 bits.
+    down1(a::T, n::T) where {T} = (h = 0; for k in a:(T <: Signed ? -one(T) : -1):n; h = seq(h, k); end; h)
+    down3(n::T) where {T} = (h = 0; for k in n:T(-3):T(2); h = seq(h, k); end; h)
+    for T in (Int16, Int32, Int64, UInt16, UInt32, UInt64)
+        ends = T[typemin(T), typemin(T) + 1, typemin(T) + 2, 1, 2, 5, typemax(T) - 2, typemax(T) - 1, typemax(T)]
+        T <: Signed && append!(ends, T[-5, -1, 0])
+        @test promoted_agrees(down1, [(a, n) for a in ends for n in ends if 0 <= big(a) - big(n) <= 30 || n > a];
+                              counts = (fors = 1, whiles = 0, loops = 0))
+        T <: Signed || continue
+        @test promoted_agrees(down3, [(n,) for n in [ends; T[8, 9, 10, 11, 12, 13, 14]] if big(n) <= 40];
+                              counts = (fors = 1, whiles = 0, loops = 0))
+    end
+    # A descending counted loop keeps its results: the final carry, the
+    # last element and a value of the last iteration.
+    function last_k(n::Int)
+        k = 0
+        y = -1
+        for outer k in n:-2:1
+            y = 3k
+        end
+        return (k, y)
+    end
+    @test promoted_agrees(last_k, [(n,) for n in -1:6]; counts = (fors = 1, whiles = 0, loops = 0))
+    # A `UInt64` range with the step -1, which Base stores as `typemax(UInt64)`.
+    c5(a::UInt64, n::UInt64) = (s = 0; for i in a:-1:n; s += i % Int; end; s)
+    u64 = UInt64[0, 1, 2, 5, typemax(UInt64) - 2, typemax(UInt64) - 1, typemax(UInt64)]
+    @test promoted_agrees(c5, [(a, n) for a in u64 for n in u64 if a < n || a - n <= 30];
+                          counts = (fors = 1, whiles = 0, loops = 0))
+end
+
+# Hand-build `core.loop`s that count down from constant endpoints, as the
+# lift would for a range whose bounds inference knows. The increment adds
+# `step`, which is negative or, for an unsigned counter, wraps.
+function pr_down_ir(T, lo, up, step)
+    ir = IR([Any])
+    b = Builder(ir)
+    lp = add!(b, K_LOOP, Literal(T(lo)), Literal(0); types = (Int,), regions = 1, region_args = ((T, Int),))
+    body = only(regions(ir, lp))
+    i, h = arguments(ir, body)
+    bb = Builder(ir, body)
+    I = Core.Intrinsics
+    call(b, f, xs...; T) = value!(b, K_JL_CALL, Literal(f), xs...; type = T)
+    w = call(bb, I.mul_int, h, Literal(31); T = Int)
+    x = sizeof(T) == 8 ? call(bb, I.bitcast, Literal(Int), i; T = Int) :
+        call(bb, T <: Signed ? I.sext_int : I.zext_int, Literal(Int), i; T = Int)
+    h1 = call(bb, I.add_int, w, x; T = Int)
+    c = call(bb, Core.:(===), i, Literal(T(up)); T = Bool)
+    g = add!(bb, K_IF, c; types = (T, Bool), regions = 2)
+    yield!(Builder(ir, regions(ir, g)[1]), RegionIR.Absent(), Literal(true))
+    nb = Builder(ir, regions(ir, g)[2])
+    yield!(nb, call(nb, I.add_int, i, Literal(step % T); T), Literal(false))
+    nd = call(bb, I.not_int, results(ir, g)[2]; T = Bool)
+    d = add!(bb, K_IF, nd; regions = 2)
+    add!(Builder(ir, regions(ir, d)[1]), K_CONTINUE; edges = ((entry(body), Any[results(ir, g)[1], h1]),))
+    add!(Builder(ir, regions(ir, d)[2]), K_BREAK; edges = ((completion(lp), Any[h1]),))
+    add!(bb, K_UNREACHABLE)
+    return!(b, only(results(ir, lp)))
+    ir.ext = fresh_info(Any[Tuple{}])
+    verify(ir; profile = :single_exit)
+    return ir
+end
+pr_down_ref(T, lo, up, step) = (h = 0; i = T(lo); while true; h = 31h + i % Int; i === T(up) && return h; i += step % T; end)
+
+@testset "descending constant endpoints" begin
+    for T in (Int8, UInt8, Int64, UInt64), (lo, up, step) in (
+            (typemax(T), typemin(T), -1), (typemin(T) + 4, typemin(T), -2), (typemax(T), typemax(T) - 6, -3),
+            (5, 5, -1), (9, 1, -4))
+        ir = pr_down_ir(T, lo, up, step)
+        @test promote_loops!(ir) == (whiles = 0, fors = 1)
+        fo = only(pr_ops(ir, K_SCF_FOR))
+        @test operand(ir, fo, :lower) == Literal(T(up)) && operand(ir, fo, :upper) == Literal(T(lo))
+        # A full range of 64 bits has too many elements to run.
+        sizeof(T) == 8 && lo == typemax(T) && step == -1 && continue
+        @test run_promoted(ir) == pr_down_ref(T, lo, up, step)
+    end
+    # Off the grid, the counter would pass `upper` and wrap. A step of
+    # `typemin` has no positive distance in the signed type.
+    for (T, lo, up, step) in ((Int8, 9, 2, -4), (UInt8, 9, 2, -4), (Int8, 0, -128, -128), (Int8, 1, 2, -1))
+        ir = pr_down_ir(T, lo, up, step)
+        @test promote_loops!(ir) == (whiles = 1, fors = 0)
+        # These two end: `0:-128:-128` and an empty `1:-1:2`.
+        T == Int8 && (lo, up) in ((0, -128), (1, 2)) && @test run_promoted(ir) == pr_down_ref(T, lo, up, step)
+    end
 end
 
 @testset "options" begin
