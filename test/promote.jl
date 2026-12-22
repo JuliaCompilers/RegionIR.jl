@@ -1663,6 +1663,10 @@ end
 @testset "operations in the arms of the final test" begin
     for stay_first in (true, false), global_in_stay in (false, true), leave_ops in (true, false),
         global_in_break in (false, true)
+        # Julia 1.14 takes no binding of `Main` as an operand. There a read of
+        # `pr_late` is a `julia.value`, an operation in its arm as `leave_ops` is.
+        (global_in_stay || global_in_break) &&
+            !RegionIR.value_binding(GlobalRef(@__MODULE__, :pr_late), nothing) && continue
         kw = (; stay_first, global_in_stay, leave_ops, global_in_break)
         ref = rt_lower(CC.IRCode(pr_arms_ir(; kw...)))
         ir = pr_arms_ir(; kw...)
