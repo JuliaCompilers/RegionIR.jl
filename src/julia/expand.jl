@@ -44,13 +44,13 @@ function for_problems(ir::IR, op::Op)
     isempty(args) && return problems           # The kind check reports missing arguments.
     T = type(ir, first(args))
     counted_type(T) ||
-        push!(problems, "the induction variable's type $T is not a fixed-width integer")
+        push!(problems, "the induction variable's type $(latest_string(T)) is not a fixed-width integer")
     for name in (:lower, :upper, :step)
         o = operand(ir, op, name)
         o isa Absent && continue
         S = operand_type(ir, o)
         S isa Type && T isa Type && S !== Any && T !== Any && S != T &&
-            push!(problems, "`$name` has type $S, the induction variable $T")
+            push!(problems, "`$name` has type $(latest_string(S)), the induction variable $(latest_string(T))")
     end
     return problems
 end

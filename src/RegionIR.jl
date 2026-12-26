@@ -34,6 +34,12 @@ public IR, Op, Value, Region, Use, Edge, Target, Kind, Literal, Absent, Token, O
        LiftError, expand_loops!, exclusive_loops!, promote_loops!, add_carry!, add_payload!,
        add_loop_state!, form_ifelse!, inline!
 
+# Print `x` for an error message in the latest world, by a call that inference does not
+# follow. Code that prints a type, or a value with the default `show` of a struct, depends
+# on every `show(::IO, ::Type{...})` method otherwise, and a package that defines one for a
+# type of its own invalidates the compiled code of every caller.
+latest_string(@nospecialize(x)) = Base.invokelatest(sprint, print, x)::String
+
 # The core is independent of Julia's compiler.
 include("core/ids.jl")
 include("core/operands.jl")

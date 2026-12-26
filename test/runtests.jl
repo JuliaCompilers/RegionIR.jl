@@ -31,3 +31,6 @@ end
 
 # Run the documentation examples with the package defaults.
 include("docs.jl")
+
+# Compiled code that a later `show` method must not end.
+include("latency.jl")

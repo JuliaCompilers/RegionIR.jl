@@ -290,7 +290,7 @@ function import_block!(st::Importer, blk::Int, r::Region, rs, region_of, phis, l
         loc = stmt_loc(code, i)
         b.loc = loc
         if stmt isa Union{Core.GotoNode, Core.GotoIfNot, Core.ReturnNode, Core.EnterNode}
-            i == last(range) || import_error(st, "$(typeof(stmt)) in the middle of a block")
+            i == last(range) || import_error(st, "$(latest_string(typeof(stmt))) in the middle of a block")
             term = i
             break
         end
@@ -309,7 +309,7 @@ function import_block!(st::Importer, blk::Int, r::Region, rs, region_of, phis, l
             ids = Int[]
             for x in stmt.values
                 x isa Core.SSAValue && stmts.stmt[x.id] isa Core.UpsilonNode ||
-                    import_error(st, "PhiCNode names $x, which is not an UpsilonNode")
+                    import_error(st, "PhiCNode names $(latest_string(x)), which is not an UpsilonNode")
                 live_stmt(x.id) && push!(ids, x.id)
             end
             op = add!(b, K_JL_PHIC, (Token(NO_OP) for _ in ids)...; types = (W,), flags)
@@ -430,7 +430,7 @@ function import_expr!(st::Importer, b::Builder, e::Expr, @nospecialize(W), flags
         length(e.args) == 1 || import_error(st, "`pop_exception` takes one enter")
         v = import_operand(st, e.args[1])
         (v isa Value && (d = st.ir.val_def[v.id]; d > 0 && st.ir.op_kind[d] == K_JL_ENTER)) ||
-            import_error(st, "`pop_exception` names $(e.args[1]), which is not an enter")
+            import_error(st, "`pop_exception` names $(latest_string(e.args[1])), which is not an enter")
         return add!(b, K_JL_POP_EXCEPTION, Token(Op(st.ir.val_def[v.id])); types = (W,), flags)
     end
     codec = get(CODECS, head, nothing)
