@@ -220,10 +220,10 @@ end
 end
 
 # Build `scf.for a, b, step` over `T` with runtime bounds and a literal
-# or runtime step. Force endpoint peeling even when `exclusive_loops!`
-# would choose a simpler form. Check each resulting loop's increment on
+# or runtime step. Force endpoint peeling, or counting the iterations with
+# `count`, even when `exclusive_loops!` would choose a simpler form. Check each resulting loop's increment on
 # every iteration and record the original body's values and trip count.
-function peel_ir(T, st; inclusive)
+function peel_ir(T, st; inclusive, count = false)
     nargs = st === :arg ? 3 : 2
     ir = IR(Any[Any; fill(T, nargs)])
     args = arguments(ir, ROOT)[2:end]
@@ -237,10 +237,10 @@ function peel_ir(T, st; inclusive)
     yield!(bb, value!(bb, K_JL_CALL, Literal(Core.Intrinsics.add_int), n, Literal(1); type = Int))
     return!(b, only(results(ir, fo)))
     ir.ext = fresh_info(Any[Tuple{}; fill(T, nargs)])
-    RegionIR.batch!(() -> RegionIR.peel_for!(ir, fo), ir)
+    RegionIR.batch!(() -> count ? RegionIR.count_for!(ir, fo, T(st)) : RegionIR.peel_for!(ir, fo), ir)
     verify(ir; profile = :single_exit)
     fors = pr_ops(ir, K_SCF_FOR)
-    @test length(fors) == (inclusive ? 2 : 1)
+    @test length(fors) == (inclusive && !count ? 2 : 1)
     @test all(fors) do op
         !attributes(ir, op).inclusive && type(ir, first(arguments(ir, region(ir, op, :body)))) <: Signed
     end
@@ -1278,6 +1278,116 @@ end
         end
     end
     @test BAD_INCREMENTS[] == 0
+end
+
+@testset "the iteration count of a stepped range" begin
+    # `exclusive_loops!` counts the iterations of ranges with at least 64 bits.
+    # Counting itself works at any width. Test all signed and unsigned 8-bit
+    # endpoint pairs, then the limits of each width. The largest step of an
+    # unsigned type exceeds the signed maximum.
+    BAD_INCREMENTS[] = 0
+    steps(T) = [one(T) << p for p in 2:8sizeof(T) - (T <: Signed ? 2 : 1)]
+    for T in (Int8, UInt8)
+        pairs = [(a, b) for a in typemin(T):typemax(T) for b in typemin(T):typemax(T)]
+        for s in steps(T)
+            @test peel_matches(peel_ir(T, s; inclusive = true, count = true), T, s, pairs;
+                               inclusive = true, runtime_step = false) == 0
+        end
+    end
+    for T in (Int16, UInt16, Int32, UInt32, Int64, UInt64, Int128, UInt128)
+        ends = T[x for d in 0:10 for x in (typemin(T) + T(d), typemax(T) - T(d), T(d), typemax(T) ÷ T(2) + T(d))]
+        T <: Signed && append!(ends, -T.(0:10))
+        pairs = [(a, b) for a in ends for b in ends]
+        for s in (T(4), T(16), last(steps(T)))
+            @test peel_matches(peel_ir(T, s; inclusive = true, count = true), T, s, pairs;
+                               inclusive = true, runtime_step = false) == 0
+        end
+    end
+    @test BAD_INCREMENTS[] == 0
+
+    printed(ir) = sprint(show, MIME"text/plain"(), ir)
+    function counted(f, tt)
+        ir = promoted(f, tt)
+        exclusive_loops!(ir)
+        verify(ir; profile = :single_exit)
+        once = printed(ir)
+        exclusive_loops!(ir)
+        @test printed(ir) == once
+        return ir
+    end
+    counters(ir) = [type(ir, first(arguments(ir, region(ir, op, :body)))) for op in pr_ops(ir, K_SCF_FOR)]
+    function matches(ir, f, inputs)
+        expand_loops!(ir)
+        oc = rt_lower(CC.IRCode(ir))
+        return all(x -> oc(x...) === f(x...), inputs)
+    end
+    seq(h, k) = 31h + (k % Int) + 1
+
+    # The body computes `i` from a counter that starts at 0.
+    by16(n) = (h = 0; for i in 1:16:n; h = seq(h, i); end; h)
+    ir = counted(by16, Tuple{Int})
+    str = printed(ir)
+    k = match(r"scf\.for 0, %\d+, 1, 0 \{inclusive = false\} :: Int64 \{\n.*\((%\d+)::Int64, ", str)[1]
+    offset = match(Regex("(%\\d+) = julia\\.call Core\\.Intrinsics\\.mul_int, $k, 16 :: Int64"), str)[1]
+    @test occursin("julia.call Core.Intrinsics.add_int, 1, $offset :: Int64", str)
+    @test counters(ir) == [Int]
+    @test matches(ir, by16, [(n,) for n in (typemin(Int), -1, 0, 1, 2, 16, 17, 32, 33, 1000)])
+    # The value of the last iteration, `nothing` for an empty range.
+    last_i(n) = (x = nothing; for i in 1:16:n; x = i; end; x)
+    ir = counted(last_i, Tuple{Int})
+    @test counters(ir) == [Int]
+    @test matches(ir, last_i, [(n,) for n in (typemin(Int), 0, 1, 16, 17, 40)])
+
+    # Runtime bounds, on the step's grid and off it. Narrower counters are
+    # widened as before.
+    step4(a, b) = (h = 0; for k in PrRange{:tile}(a, oftype(a, 4), b); h = seq(h, k); end; h)
+    for (T, C) in ((Int8, Int16), (UInt8, Int16), (Int16, Int32), (UInt16, Int32), (Int32, Int64),
+                   (UInt32, Int64), (Int64, Int64), (UInt64, Int64), (Int128, Int128), (UInt128, Int128))
+        ir = counted(step4, Tuple{T, T})
+        @test counters(ir) == [C]
+        ends = T[x for d in 0:9 for x in (typemin(T) + T(d), T(20 + d), typemax(T) - T(d))]
+        @test matches(ir, step4, [(a, b) for a in ends for b in ends if big(b) - big(a) <= 300])
+    end
+    # Other steps still take a second loop, and a constant bound still suffices.
+    step2(a, b) = (h = 0; for k in PrRange{:tile}(a, oftype(a, 2), b); h = seq(h, k); end; h)
+    step6(a, b) = (h = 0; for k in PrRange{:tile}(a, oftype(a, 6), b); h = seq(h, k); end; h)
+    @test counters(counted(step2, Tuple{Int, Int})) == counters(counted(step6, Tuple{Int, Int})) == [Int, Int]
+    to97() = (h = 0; for k in 1:4:97; h = seq(h, k); end; h)
+    ir = counted(to97, Tuple{})
+    @test occursin("scf.for 1, 98, 4, 0 {inclusive = false}", printed(ir))
+    @test matches(ir, to97, [()])
+    # Each loop of a nest counts, and the inner one starts at the outer `i`.
+    nested(n, m) = (h = 0; for i in 1:4:n, j in PrRange{:tile}(i, 8, m); h = seq(h, j); end; h)
+    ir = counted(nested, Tuple{Int, Int})
+    @test counters(ir) == [Int, Int]
+    @test matches(ir, nested, [(n, m) for n in (0, 1, 5, 12) for m in (-1, 1, 9, 30)])
+
+    # The body changes the global that holds the lower bound. Read it once,
+    # on entry. Only the last iteration yields a `Float64`, so the carry must
+    # hold it, and an empty range returns the initial `0.5`.
+    global excl_upper = 1
+    ir = IR(Any[Any, Int])
+    b = Builder(ir)
+    U = arguments(ir, ROOT)[2]
+    fo = add!(b, K_SCF_FOR, GlobalRef(@__MODULE__, :excl_upper), U, Literal(4), Literal(0.5);
+              types = (Float64,), regions = 1, region_args = ((Int, Union{Float64, Int}),),
+              attributes = (; inclusive = true))
+    iv, _ = arguments(ir, region(ir, fo, :body))
+    bb = Builder(ir, region(ir, fo, :body))
+    jc(f, args...; type) = value!(bb, K_JL_CALL, Literal(f), args...; type)
+    jc(excl_lower_bound!, Literal(100); type = Nothing)
+    jc(peel_visit!, iv; type = Nothing)
+    yield!(bb, jc(Core.ifelse, jc(===, iv, U; type = Bool), Literal(1.5), iv; type = Union{Float64, Int}))
+    return!(b, only(results(ir, fo)))
+    ir.ext = fresh_info(Any[Tuple{}, Int])
+    exclusive_loops!(ir)
+    verify(ir; profile = :single_exit)
+    @test counters(ir) == [Int]
+    expand_loops!(ir)
+    oc = rt_lower(CC.IRCode(ir))
+    empty!(PEELED)
+    @test oc(9) === 1.5 && PEELED == [1, 5, 9]
+    @test oc(9) === 0.5 && excl_upper == 100
 end
 
 # Give the test and increment separate source lines.
