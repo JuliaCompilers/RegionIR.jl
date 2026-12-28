@@ -92,9 +92,9 @@ end
 # protects its contents, including a literal `SSAValue` or `Argument`.
 function reference_problem(@nospecialize(x))
     if x isa Union{Core.SSAValue, Core.Argument}
-        return "holds $x where no operand is declared"
+        return "holds $(latest_string(x)) where no operand is declared"
     elseif x isa Union{Core.SlotNumber, Core.NewvarNode}
-        return "holds $x, which is not valid in IRCode"
+        return "holds $(latest_string(x)), which is not valid in IRCode"
     end
     return nothing
 end

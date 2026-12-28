@@ -23,7 +23,7 @@ result. The multiplexer calls this hook with `ext = ir.ext`. See `julia/facts.jl
 for the Julia implementation.
 """
 discriminator_test!(@nospecialize(ext), b::Builder, d::Value, k::Int) =
-    error("the multiplexer needs `discriminator_test!` for $(typeof(ext))")
+    error("the multiplexer needs `discriminator_test!` for $(latest_string(typeof(ext)))")
 
 ## Multiplexer
 

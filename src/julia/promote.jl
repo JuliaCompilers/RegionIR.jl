@@ -596,12 +596,14 @@ function remainder_leaf(P::RangeProof, facts::Vector{Fact}, @nospecialize(u))
     ir, T = P.ir, P.T
     I = Core.Intrinsics
     res(o) = resolve(P, facts, o)
+    # `S in (T, unsigned(T))` compares with `==`, whose fallback for values of unknown type
+    # promotes and can print a type: that makes this code depend on `show` methods.
+    wide(@nospecialize(S)) = S === T || S === unsigned(T)
     function uncast(@nospecialize(x))
         x = res(x)
         while (op = defining_op(ir, x); iscall(ir, op, I.bitcast, 2))
             y = res(operands(ir, op, :args)[2])
-            operand_type(ir, x) in (T, unsigned(T)) && operand_type(ir, y) in (T, unsigned(T)) ||
-                break
+            wide(operand_type(ir, x)) && wide(operand_type(ir, y)) || break
             x = y
         end
         return x
@@ -622,7 +624,7 @@ function remainder_leaf(P::RangeProof, facts::Vector{Fact}, @nospecialize(u))
     end
     x = uncast(r)
     rop = defining_op(ir, x)
-    if operand_type(ir, x) in (T, unsigned(T)) &&
+    if wide(operand_type(ir, x)) &&
        (iscall(ir, rop, I.urem_int, 2) || iscall(ir, rop, I.checked_urem_int, 2))
         # Since `first <= stop`, the exact difference fits in the unsigned type.
         return isdiff(uncast(operands(ir, rop, :args)[1])) && isstep(operands(ir, rop, :args)[2])

@@ -179,7 +179,7 @@ edge_lens(ir::IR, op::Op) =
 # Update the use index but leave layer facts intact. Lifts use this when a new definition
 # names the same value.
 function write_word!(ir::IR, u::Use, o::Operand)
-    isalive(ir, u.op) && 1 <= u.index <= ir.op_nopnd[u.op.id] || error("$u does not exist")
+    isalive(ir, u.op) && 1 <= u.index <= ir.op_nopnd[u.op.id] || error("$(latest_string(u)) does not exist")
     p = Int32(ir.op_opnd[u.op.id] + u.index)
     idx = ir.useindex
     if idx !== nothing
