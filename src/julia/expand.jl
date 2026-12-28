@@ -258,9 +258,9 @@ requires the first value past the end to fit. After conversion every
 increment fits. The pass leaves `scf.while` unchanged and introduces no
 `core.loop` operations.
 
-The pass tries these transformations in order. The second and third apply
-to inclusive loops with signed counters or unsigned counters of at least
-64 bits.
+The pass tries these transformations in order. The second, third
+and fifth apply to inclusive loops with signed counters or unsigned
+counters of at least 64 bits.
 
 1. Keep an exclusive loop with a signed counter.
 2. Given a constant upper bound `u` and constant positive step `s`, use
@@ -270,7 +270,12 @@ to inclusive loops with signed counters or unsigned counters of at least
 4. For counters up to 32 bits, sign- or zero-extend the bounds and step
    to a signed type at least two bits wider. Add one to an inclusive
    upper bound and truncate the counter to its original type in the body.
-5. For remaining inclusive loops, put the original loop inside a counted
+5. For an inclusive loop with a constant step `s > 2` that is a power of
+   two, count the iterations. The loop visits `k` in `[0, n)`, where `n` is
+   `(upper - lower) >>> log2(s) + 1`, or 0 for an empty range, and the body
+   uses `lower + k * s`. Later compilers can still see that `i - lower` is a
+   multiple of `s`.
+6. For remaining inclusive loops, put the original loop inside a counted
    loop with one or two iterations. When `upper + step` fits, the inner
    loop visits `[lower, upper + 1)` in one pass. Otherwise it visits
    `[lower, upper)` first and then `upper` alone if the range is nonempty.
@@ -278,18 +283,20 @@ to inclusive loops with signed counters or unsigned counters of at least
    Both iterations share the body and pass along the loop-carried values.
 
 For unsigned counters of at least 64 bits, `bitcast` and `xor_int` flip
-the high bit to preserve order in signed coordinates. An exclusive loop
-needs only one loop in these coordinates. If the step exceeds the signed
-maximum, at most two elements fit. Each pass then uses `[0, 1)` or `[0, 0)`.
+the high bit to preserve order in signed coordinates, except in the fifth
+form, whose counter starts at 0. An exclusive loop needs only one loop in
+these coordinates. If the step exceeds the signed maximum, at most two
+elements fit. Each pass then uses `[0, 1)` or `[0, 0)`.
 
-For example, `for i in 1:n` stays a single counted loop. With runtime
-64-bit bounds, `for i in m:n` becomes two nested loops.
+For example, `for i in 1:n` stays a single counted loop, as does
+`for i in 1:16:n`. With runtime 64-bit bounds, `for i in m:n` becomes two
+nested loops.
 
-Before widening or peeling a loop, evaluate operands such as binding reads
-once in their original order. The new calls are total and need no effect
-flags (see [`effects`](@ref)). A rewritten loop computes the original
-induction value at the start of its body and widens carry types as needed
-to cover its result types. Carries and results keep their IDs. After
+Before widening, counting or peeling a loop, evaluate operands such as
+binding reads once in their original order. The new calls are total and
+need no effect flags (see [`effects`](@ref)). A rewritten loop computes the
+original induction value at the start of its body and widens carry types as
+needed to cover its result types. Carries and results keep their IDs. After
 peeling, the outer loop owns the original results.
 
 Running the pass twice has the same effect as running it once. It requires
@@ -309,7 +316,8 @@ function exclusive_loops!(ir::IR)
             form === :keep && continue
             form === :shift ? shift_for!(ir, op, c) :
             form === :bound ? bound_for!(ir, op, c) :
-            form === :widen ? widen_for!(ir, op) : nothing
+            form === :widen ? widen_for!(ir, op) :
+            form === :count ? count_for!(ir, op, c) : nothing
             # Unsigned counters still need conversion to signed coordinates.
             unsigned = (form === :shift || form === :bound) && !(c isa Signed)
             outer = form === :peel || unsigned ? peel_for!(ir, op) : nothing
@@ -345,7 +353,7 @@ end
 for_const(ir::IR, @nospecialize(o), ::Type{T}) where {T} =
     evaluated(ir, o) ? nothing : typed_const(ir, o, T)
 
-# Choose a rewrite and record the constant bound it depends on, if any.
+# Choose a rewrite and record the constant bound or step it depends on, if any.
 function for_form(ir::IR, op::Op)
     T = type(ir, first(arguments(ir, region(ir, op, :body))))
     counted_type(T) ||
@@ -360,6 +368,7 @@ function for_form(ir::IR, op::Op)
             return (:bound, u)
         c = for_const(ir, operand(ir, op, :lower), T)
         s == one(T) && c !== nothing && c > typemin(T) && return (:shift, c)
+        !haskey(WIDER_COUNTER, T) && s !== nothing && s > 2 && ispow2(s) && return (:count, s)
     end
     haskey(WIDER_COUNTER, T) && return (:widen, nothing)
     return (:peel, nothing)
@@ -418,6 +427,37 @@ function widen_for!(ir::IR, fo::Op)
     setattributes!(ir, fo; inclusive = false)
     settype!(ir, iv, W)
     rebind_iv!(ir, fo, Core.Intrinsics.trunc_int, Literal(T); type = T, iv_first = false)
+end
+
+# Count the iterations of an inclusive range whose step `s` is a power of two
+# above 2, so that a shift can divide by it. The distance
+# `upper - lower` fits the unsigned type of the counter's width `w`. At most
+# `2^(w-2)` iterations follow, which fit the signed type. For a step of 2 there
+# can be `2^(w-1)`, which do not. `k * s` can wrap, but `lower + k * s` is
+# right modulo `2^w`, and each element fits.
+function count_for!(ir::IR, fo::Op, s)
+    materialize_operands!(ir, fo)
+    I = Core.Intrinsics
+    T = typeof(s)
+    S = signed(T)
+    lower, upper = operand(ir, fo, :lower), operand(ir, fo, :upper)
+    b = Builder(ir, before(fo); loc = ir.op_loc[fo.id])
+    distance = jl_call!(b, I.sub_int, upper, lower; type = T)
+    n = jl_call!(b, I.lshr_int, distance, Literal(T(trailing_zeros(s))); type = T)
+    n = jl_call!(b, I.add_int, n, Literal(one(T)); type = T)
+    nonempty = jl_call!(b, T <: Signed ? I.sle_int : I.ule_int, lower, upper; type = Bool)
+    n = jl_call!(b, Core.ifelse, nonempty, n, Literal(zero(T)); type = T)
+    T <: Signed || (n = jl_call!(b, I.bitcast, Literal(S), n; type = S))
+    for (role, o) in ((:lower, Literal(zero(S))), (:upper, n), (:step, Literal(one(S))))
+        setoperand!(ir, Use(ir, fo, role), o)
+    end
+    setattributes!(ir, fo; inclusive = false)
+    k = first(arguments(ir, region(ir, fo, :body)))
+    settype!(ir, k, S)
+    x = defining_op(ir, rebind_iv!(ir, fo, I.add_int, lower; type = T, iv_first = false))
+    b = Builder(ir, before(x); loc = ir.op_loc[fo.id])
+    T <: Signed || (k = jl_call!(b, I.bitcast, Literal(T), k; type = T))
+    setoperand!(ir, Use(ir, x, :args, 2), jl_call!(b, I.mul_int, k, Literal(s); type = T))
 end
 
 # Handle counters of at least 64 bits. In signed coordinates the loop counts

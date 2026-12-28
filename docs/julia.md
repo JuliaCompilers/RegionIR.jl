@@ -292,12 +292,23 @@ tries the following options in order.
    while below the upper bound. The body reads `k + 1`.
 3. For counters up to 32 bits, count in a signed type at least two bits
    wider. Truncate the counter in the body.
-4. Otherwise, separate the last iteration as described below.
+4. With a constant step `s > 2` that is a power of two, count the
+   iterations from 0. The body reads `lower + k * s`.
+5. Otherwise, separate the last iteration as described below.
 
 For a 64-bit unsigned counter, flipping the sign bit maps the unsigned order
 to signed order. The body recovers the original coordinate with
 `bitcast(UInt64, k) + 2^63`. A step above `typemax(Int64)` allows at most
 two iterations, each represented by an empty or one-trip range.
+
+### Count the iterations of a stepped range
+
+`(upper - lower) >>> log2(s) + 1` iterations fit in a signed counter of the
+same width when `s > 2`. The distance is computed as an unsigned number, and
+an empty range has 0 iterations. The loop stays a single one, and a later
+compiler can still see that `i - 1` is a multiple of 16 in `for i in 1:16:n`,
+for example to align vector accesses. Other steps would need a division,
+which a target may not have for wide integers.
 
 ### Separate the endpoint
 
@@ -313,10 +324,12 @@ bounds can use one wider counter.
 
 ```julia
 from_one(n::Int) = (s = 0; for i in 1:n; s += i; end; s)
+by_16(n::Int) = (s = 0; for i in 1:16:n; s += i; end; s)
 from_start(m::Int, n::Int) = (s = 0; for i in m:n; s += i; end; s)
 narrow(m::Int32, n::Int32) = (s = Int32(0); for i in m:n; s += i; end; s)
 
 for (f, types, nfor) in ((from_one, (Int,), 1),
+                         (by_16, (Int,), 1),                # counts the iterations
                          (from_start, (Int, Int), 2),       # the endpoint peel
                          (narrow, (Int32, Int32), 1))
     lifted = R.structurize(only(Base.code_ircode(f, types))[1]; profile = :single_exit)
